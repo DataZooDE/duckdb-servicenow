@@ -1,0 +1,27 @@
+# name: test/sql/mock/explain.test
+# description: EXPLAIN shows (the superset string filter stays as a DuckDB Filter above the scan)
+# EXPLAIN shows the ServiceNow table and the encoded query a scan sends (BR-62)
+# group: [servicenow_mock]
+
+require servicenow
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_URL}' AS sn (TYPE servicenow, SECRET 'sn');
+
+query II
+EXPLAIN SELECT number FROM sn.incident WHERE sys_mod_count = 3 AND short_description = 'VPN';
+----
+physical_plan	<REGEX>:.*Filter.*short_description = 'VPN'.*Servicenow Scan.*Table: incident.*Encoded Query:.*sys_mod_count=3.*
+
+query II
+EXPLAIN SELECT number FROM sn.incident;
+----
+physical_plan	<REGEX>:.*Servicenow Scan.*Encoded Query: none.*

@@ -651,6 +651,14 @@ void PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_
 	}
 }
 
+InsertionOrderPreservingMap<string> ToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	auto &bind = input.bind_data->Cast<ScanBind>();
+	result["Table"] = bind.schema.name;
+	result["Encoded Query"] = bind.pushed_query.empty() ? "none" : bind.pushed_query;
+	return result;
+}
+
 } // namespace
 
 unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema) {
@@ -673,6 +681,7 @@ TableFunction ScanFunction() {
 	TableFunction fn("servicenow_scan", {}, Scan, nullptr, InitGlobal);
 	fn.projection_pushdown = true;
 	fn.pushdown_complex_filter = PushdownComplexFilter;
+	fn.to_string = ToString;
 	return fn;
 }
 
