@@ -24,7 +24,7 @@ def test_post_creates_record_with_number_and_system_fields(client):
     assert got["short_description"] == "Created by test" and got["priority"] == "2"
 
 
-@pytest.mark.assumption("A-11")
+@pytest.mark.assumption("A-16")
 def test_post_accepts_client_supplied_sys_id(client):
     sid = "a" * 32
     r = client.post(f"{T}/incident", json={"sys_id": sid, "short_description": "x"})
@@ -72,7 +72,7 @@ def test_patch_through_wrong_class_is_404(client):
     assert client.patch(f"{T}/task/{prb['sys_id']}", json={"state": "2"}).status_code == 200
 
 
-@pytest.mark.assumption("A-12")
+@pytest.mark.assumption("A-20")
 def test_delete_is_204_and_writes_audit_row(client):
     rec = first(client, "incident")
     r = client.delete(f"{T}/incident/{rec['sys_id']}")
@@ -82,7 +82,7 @@ def test_delete_is_204_and_writes_audit_row(client):
     assert len(audit) == 1 and audit[0]["tablename"] == "incident"
 
 
-@pytest.mark.assumption("A-13")
+@pytest.mark.assumption("A-19")
 def test_work_notes_append_journal_entries(client):
     rec = first(client, "incident")
     client.patch(f"{T}/incident/{rec['sys_id']}", json={"work_notes": "first note"})
@@ -95,7 +95,7 @@ def test_work_notes_append_journal_entries(client):
     assert client.get(f"{T}/incident/{rec['sys_id']}").json()["result"]["work_notes"] == ""
 
 
-@pytest.mark.assumption("A-14")
+@pytest.mark.assumption("A-1")
 def test_input_display_value_resolves_references_and_choices(client):
     user = first(client, "sys_user")
     r = client.post(f"{T}/incident", params={"sysparm_input_display_value": "true"},

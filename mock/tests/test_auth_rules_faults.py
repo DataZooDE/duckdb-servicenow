@@ -12,7 +12,7 @@ def token(base_url, **form):
     return httpx.post(f"{base_url}/oauth_token.do", data=form)
 
 
-@pytest.mark.assumption("A-20")
+@pytest.mark.assumption("A-21")
 def test_password_grant_issues_bearer_token(base_url):
     r = token(base_url, grant_type="password", client_id="mock-client", client_secret="mock-secret",
               username="admin", password="mockpass")
@@ -48,7 +48,6 @@ def test_expired_token_is_401(base_url):
     assert r.status_code == 401
 
 
-@pytest.mark.assumption("A-15")
 def test_business_rule_abort_rejects_matching_write(client, base_url):
     httpx.post(f"{base_url}/__mock/rules", json=[{
         "table": "incident", "operations": ["insert", "update"], "condition": "short_descriptionLIKEforbidden",
@@ -73,7 +72,7 @@ def test_acl_denies_operation(client, base_url):
     assert r.status_code == 403 and r.json()["error"]["message"] == "User Not Authorized"
 
 
-@pytest.mark.assumption("A-18")
+@pytest.mark.assumption("A-23")
 def test_fault_429_with_retry_after_then_recovers(client, base_url):
     httpx.post(f"{base_url}/__mock/faults", json=[{"path": "/api/now/table/incident", "status": 429, "times": 2,
                                                    "headers": {"Retry-After": "1", "X-RateLimit-Limit": "100"}}]).raise_for_status()
@@ -112,7 +111,7 @@ def test_request_log_has_status(client, base_url):
     assert httpx.get(f"{base_url}/__mock/requests").json()[-1]["status"] == 404
 
 
-@pytest.mark.assumption("A-9")
+@pytest.mark.assumption("A-12")
 def test_synthetic_table_large_and_skewed(client, base_url):
     r = httpx.post(f"{base_url}/__mock/synthetic", json={"name": "u_synth_big", "rows": 200000}, timeout=120)
     assert r.status_code == 200

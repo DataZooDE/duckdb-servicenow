@@ -14,7 +14,7 @@ def incidents(client):
                                                "sysparm_fields": "priority,state,assignment_group,active"}).json()["result"]
 
 
-@pytest.mark.assumption("A-16")
+@pytest.mark.assumption("A-14")
 def test_stats_count_and_numeric_aggregates(client):
     rows = incidents(client)
     r = client.get(f"{S}/incident", params={"sysparm_count": "true", "sysparm_sum_fields": "priority",
@@ -29,7 +29,7 @@ def test_stats_count_and_numeric_aggregates(client):
     assert abs(float(st["avg"]["priority"]) - sum(pr) / len(pr)) < 1e-3
 
 
-@pytest.mark.assumption("A-16")
+@pytest.mark.assumption("A-2")
 def test_stats_group_by_with_query_and_having(client):
     rows = [x for x in incidents(client) if x["active"] == "true"]
     r = client.get(f"{S}/incident", params={"sysparm_query": "active=true", "sysparm_count": "true",
@@ -61,7 +61,7 @@ def _b64(obj):
     return base64.b64encode(json.dumps(obj).encode()).decode()
 
 
-@pytest.mark.assumption("A-17")
+@pytest.mark.assumption("A-3")
 def test_batch_runs_each_request_independently(client):
     inc = client.get(f"{T}/incident", params={"sysparm_limit": 1}).json()["result"][0]
     hdrs = [{"name": "Content-Type", "value": "application/json"}, {"name": "Accept", "value": "application/json"}]

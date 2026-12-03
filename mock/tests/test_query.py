@@ -22,7 +22,7 @@ def all_incidents(client):
              "caller_id,assigned_to,category,sys_mod_count,number")
 
 
-@pytest.mark.assumption("A-7")
+@pytest.mark.assumption("A-5")
 def test_integer_comparison_is_numeric_not_lexical(client):
     rows = all_incidents(client)
     expected = {r["sys_id"] for r in rows if int(r["priority"]) < 10 and int(r["priority"]) >= 3}
@@ -48,7 +48,7 @@ def test_in_and_not_in(client):
     assert ids(q(client, "incident", "stateNOT IN1,2")) == {r["sys_id"] for r in rows if r["state"] not in ("1", "2")}
 
 
-@pytest.mark.assumption("A-7")
+@pytest.mark.assumption("A-9")
 def test_string_equality_and_like_are_case_insensitive(client):
     rows = all_incidents(client)
     target = rows[0]["short_description"]
@@ -68,6 +68,7 @@ def test_startswith_endswith(client):
     assert ids(q(client, "incident", "numberENDSWITH1")) == {r["sys_id"] for r in rows if r["number"].endswith("1")}
 
 
+@pytest.mark.assumption("A-10")
 def test_isempty_isnotempty_on_reference(client):
     rows = all_incidents(client)
     empty = {r["sys_id"] for r in rows if r["assigned_to"] == ""}
@@ -76,7 +77,7 @@ def test_isempty_isnotempty_on_reference(client):
     assert ids(q(client, "incident", "assigned_toISNOTEMPTY")) == {r["sys_id"] for r in rows} - empty
 
 
-@pytest.mark.assumption("A-8")
+@pytest.mark.assumption("A-5")
 def test_between_on_datetime_including_dategenerate(client):
     rows = all_incidents(client)
     lo, hi = "2026-01-03 00:00:00", "2026-01-06 23:59:59"
@@ -88,7 +89,7 @@ def test_between_on_datetime_including_dategenerate(client):
     assert ids(q(client, "incident", js)) == expected
 
 
-@pytest.mark.assumption("A-9")
+@pytest.mark.assumption("A-12")
 def test_keyset_pagination_on_sys_id(client):
     every = ids(q(client, "incident", ""))
     seen, last = [], ""
@@ -128,7 +129,7 @@ def test_strict_mode_rejects_unknown_field_and_operator(client):
     assert r.status_code == 400
 
 
-@pytest.mark.assumption("A-10")
+@pytest.mark.assumption("A-5")
 def test_non_strict_mode_ignores_invalid_condition_like_an_instance(client):
     r = client.get(f"{T}/incident", params={"sysparm_query": "no_such_field=1", "sysparm_limit": 10000},
                    headers={"X-Mock-Strict": "false"})
