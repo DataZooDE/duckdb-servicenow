@@ -1,0 +1,18 @@
+[submodule "duckdb"]
+	path = duckdb
+	url = https://github.com/duckdb/duckdb.git
+[submodule "extension-ci-tools"]
+	path = extension-ci-tools
+	url = https://github.com/duckdb/extension-ci-tools.git
+[submodule "duckdb-compat"]
+	path = duckdb-compat
+	url = https://github.com/DataZooDE/duckdb-compat.git
+[submodule "datazoo-oauth2"]
+	path = datazoo-oauth2
+	url = https://github.com/DataZooDE/datazoo-oauth2.git
+[submodule "posthog-telemetry"]
+	path = posthog-telemetry
+	url = https://github.com/DataZooDE/posthog-telemetry.git
+[submodule "datazoo-banner"]
+	path = datazoo-banner
+	url = https://github.com/DataZooDE/duckdb-extension-banner.git
