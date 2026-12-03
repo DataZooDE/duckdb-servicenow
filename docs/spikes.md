@@ -42,6 +42,11 @@ catalog type, so `ATTACH … (TYPE servicenow)` gets the same rule. Consequences
 whether only `.value`, only `.display`, or both are read, and picks
 `sysparm_display_value=false|true|all` (HLD §7.1). If the planner doesn't push the extract for a
 query shape, the scan requests `all`: still correct, just a larger payload.
+**Outcome (Phase 4):** pushdown-extract is not needed. When a scan does not support it, DuckDB
+(1.5.6 and 2.0.1) still passes the read members as `ColumnIndex` children (FULL_READ), so the
+scan picks the display mode from `column_indexes` and keeps the STRUCT type. `.link` is built
+locally from the value, so it counts as a value read. `true` is used only when every non-`sys_id`
+column is a display-only struct (display values of plain columns are formatted for humans).
 **Executable test:** Phase 4, `test/sql/mock/spike_s3_struct_pushdown.test` (the request log shows
 `sysparm_display_value=false` for `SELECT priority.value …`).
 

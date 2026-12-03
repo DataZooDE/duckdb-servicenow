@@ -28,7 +28,8 @@ struct ScanBind : public TableFunctionData {
 	idx_t page_size = kDefaultPage;
 };
 
-enum class DisplayMode { RAW, ALL };
+//! RAW: sysparm_display_value=false, DISPLAY: true, ALL: all (HLD section 7.1).
+enum class DisplayMode { RAW, DISPLAY, ALL };
 
 struct ScanState : public GlobalTableFunctionState {
 	~ScanState() override {
@@ -200,6 +201,21 @@ Value Decode(const ColumnSpec &c, const string &raw, const string *display, cons
 	return Value(raw);
 }
 
+//! A reference/choice/list struct from its display value alone (sysparm_display_value=true).
+Value DisplayOnly(const ColumnSpec &c, const string &display) {
+	if (display.empty()) {
+		return Value(LogicalTypeOf(c.kind));
+	}
+	if (c.kind == SnKind::LIST) {
+		child_list_t<Value> s = {{"value", Value(LogicalType::LIST(LogicalType::VARCHAR))},
+		                         {"display", ListOf(SplitGlideList(display))},
+		                         {"link", Value(LogicalType::LIST(LogicalType::VARCHAR))}};
+		return Value::STRUCT(std::move(s));
+	}
+	child_list_t<Value> s = {{"value", Value()}, {"display", Value(display)}, {"link", Value()}};
+	return Value::STRUCT(std::move(s));
+}
+
 void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	if (state.doc) {
 		yyjson_doc_free(state.doc);
@@ -216,7 +232,9 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	auto r = state.client->Get(path, {{"sysparm_query", q},
 	                                  {"sysparm_fields", state.fields},
 	                                  {"sysparm_limit", std::to_string(bind.page_size)},
-	                                  {"sysparm_display_value", state.mode == DisplayMode::ALL ? "all" : "false"},
+	                                  {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
+	                                                           : state.mode == DisplayMode::DISPLAY ? "true"
+	                                                                                                : "false"},
 	                                  {"sysparm_exclude_reference_link", "true"},
 	                                  {"sysparm_no_count", "true"},
 	                                  {"sysparm_suppress_pagination_header", "true"}});
@@ -242,12 +260,19 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	}
 }
 
+bool IsStruct(SnKind k) {
+	return k == SnKind::REFERENCE || k == SnKind::CHOICE || k == SnKind::LIST;
+}
+
 unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<ScanBind>();
 	auto state = make_uniq<ScanState>();
 	state->client = make_uniq<SnClient>(context, bind.creds);
 	bool has_sys_id = false;
-	for (auto id : input.column_ids) {
+	bool any_raw = false;     // a column that needs the wire value
+	bool any_display = false; // a struct whose display member is read
+	for (auto &index : input.column_indexes) {
+		auto id = index.GetPrimaryIndex();
 		if (id >= bind.schema.columns.size()) { // row id
 			state->cols.push_back(DConstants::INVALID_INDEX);
 			continue;
@@ -256,13 +281,23 @@ unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFun
 		state->cols.push_back(id);
 		state->fields += (state->fields.empty() ? "" : ",") + c.name;
 		has_sys_id = has_sys_id || c.name == "sys_id";
-		if (c.kind == SnKind::REFERENCE || c.kind == SnKind::CHOICE || c.kind == SnKind::LIST) {
-			state->mode = DisplayMode::ALL;
+		if (!IsStruct(c.kind)) {
+			any_raw = any_raw || c.name != "sys_id"; // a GUID displays as itself
+			continue;
 		}
+		// The struct members read (S-3): 0 value, 1 display, 2 link (built from the value).
+		bool value = index.GetChildIndexes().empty(), display = value;
+		for (auto &child : index.GetChildIndexes()) {
+			value = value || child.GetPrimaryIndex() != 1;
+			display = display || child.GetPrimaryIndex() == 1;
+		}
+		any_raw = any_raw || value;
+		any_display = any_display || display;
 	}
 	if (!has_sys_id) {
 		state->fields += string(state->fields.empty() ? "" : ",") + "sys_id";
 	}
+	state->mode = !any_display ? DisplayMode::RAW : any_raw ? DisplayMode::ALL : DisplayMode::DISPLAY;
 	return std::move(state);
 }
 
@@ -293,6 +328,9 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 				raw = Text(yyjson_obj_get(cell, "value"));
 				disp = Text(yyjson_obj_get(cell, "display_value"));
 				has_disp = true;
+			} else if (state.mode == DisplayMode::DISPLAY && IsStruct(c.kind)) {
+				output.SetValue(i, out, DisplayOnly(c, Text(cell)));
+				continue;
 			} else {
 				raw = Text(cell);
 			}

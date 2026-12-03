@@ -1,0 +1,83 @@
+# name: test/sql/mock/spike_s3_struct_pushdown.test
+# description: S-3: the struct children a query reads choose sysparm_display_value (HLD section 7.1)
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_URL}' AS sn (TYPE servicenow, SECRET 'sn');
+
+statement ok
+CREATE MACRO modes() AS TABLE
+SELECT DISTINCT e->>'$.args.sysparm_display_value' AS mode
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/incident';
+
+# .value only (and .link, which is built from the value): raw values
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query III
+SELECT priority.value, caller_id.link IS NOT NULL, number FROM sn.incident WHERE number = 'INC0010001';
+----
+4	true	INC0010001
+
+query I
+FROM modes();
+----
+false
+
+# .display only: display values
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+SELECT priority.display, caller_id.display FROM sn.incident ORDER BY sys_id LIMIT 1;
+----
+3 - Moderate	David Wagner
+
+query I
+FROM modes();
+----
+true
+
+# both: all
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+SELECT priority.value, priority.display FROM sn.incident WHERE number = 'INC0010001';
+----
+4	4 - Low
+
+query I
+FROM modes();
+----
+all
+
+# .display with a non-struct column needs raw values for that column: all
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+SELECT priority.display, opened_at FROM sn.incident WHERE number = 'INC0010001';
+----
+4 - Low	2026-01-01 12:33:00+00
+
+query I
+FROM modes();
+----
+all
