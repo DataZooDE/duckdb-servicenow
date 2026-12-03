@@ -1,0 +1,532 @@
+// ATTACH '<instance>' AS sn (TYPE servicenow, SECRET sn, ...): an instance as a DuckDB catalog
+// (HLD section 5.2). One schema, `main`; a table's entry is built from the dictionary on first
+// lookup. Shape follows duckdb-sharepoint's catalog, which compiles against both DuckDB lines.
+#include "sn_catalog.hpp"
+#include "sn_meta.hpp"
+#include "sn_secret.hpp"
+#include "sn_url.hpp"
+
+#include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/storage/database_size.hpp"
+#include "duckdb/storage/storage_extension.hpp"
+#include "duckdb/storage/table_storage_info.hpp"
+#include "duckdb/transaction/transaction.hpp"
+#include "duckdb/transaction/transaction_manager.hpp"
+
+#include "duckdb_compat.hpp"
+
+namespace duckdb {
+namespace servicenow {
+
+namespace {
+
+namespace detail {
+template <class I>
+auto SetSchemaName(I &info, const string &name, int) -> decltype(info.schema = name, void()) {
+	info.schema = name;
+}
+template <class I>
+auto SetSchemaName(I &info, const string &name, long)
+    -> decltype(info.SetQualifiedName({{duckdb::Identifier(name)}, duckdb::Identifier()}), void()) {
+	info.SetQualifiedName({{duckdb::Identifier(name)}, duckdb::Identifier()});
+}
+} // namespace detail
+
+[[noreturn]] void NotSupported(const string &what) {
+	throw NotImplementedException(what + " is not supported on an attached ServiceNow instance; change the "
+	                                     "data model in ServiceNow");
+}
+
+struct AttachConfig {
+	string path;
+	Credentials creds;
+	bool writable = false;
+	bool allow_delete = false;
+	vector<string> include;
+	Value write_routes;
+};
+
+class SnSchema;
+
+unique_ptr<GlobalTableFunctionState> PendingInit(ClientContext &, TableFunctionInitInput &) {
+	throw NotImplementedException("reading ServiceNow tables is not implemented yet");
+}
+void PendingScan(ClientContext &, TableFunctionInput &, DataChunk &) {
+}
+
+// --- Table: one ServiceNow table, typed from its dictionary ------------------------------------
+class SnTable : public TableCatalogEntry {
+public:
+	SnTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, TableSchema sn_p)
+	    : SnTable(catalog, schema, info, info.columns.Copy(), std::move(sn_p)) {
+	}
+
+	// Pure in 2.0; a non-virtual member of the base before.
+	const ColumnList &GetColumns() const {
+		return own_columns;
+	}
+	unique_ptr<BaseStatistics> GetStatistics(ClientContext &, column_t) override {
+		return nullptr;
+	}
+	TableFunction GetScanFunction(ClientContext &, unique_ptr<FunctionData> &bind_data) override {
+		// Binding must succeed (DESCRIBE binds a scan); executing is not there yet.
+		bind_data = make_uniq<TableFunctionData>();
+		TableFunction fn("servicenow_scan", {}, PendingScan, nullptr, PendingInit);
+		return fn;
+	}
+	TableStorageInfo GetStorageInfo(ClientContext &) override {
+		return TableStorageInfo();
+	}
+
+	TableSchema sn;
+
+private:
+	SnTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, ColumnList columns, TableSchema sn_p)
+	    : TableCatalogEntry(catalog, schema, info), sn(std::move(sn_p)), own_columns(std::move(columns)) {
+	}
+	ColumnList own_columns;
+};
+
+// --- Schema `main` ----------------------------------------------------------------------------
+class SnSchema : public SchemaCatalogEntry {
+public:
+	SnSchema(Catalog &catalog, CreateSchemaInfo &info, const AttachConfig &config_p)
+	    : SchemaCatalogEntry(catalog, info), config(config_p) {
+	}
+
+	void Scan(ClientContext &context, CatalogType type, const std::function<void(CatalogEntry &)> &callback) override {
+		if (type != CatalogType::TABLE_ENTRY) {
+			return;
+		}
+		SnClient client(context, config.creds);
+		auto names = meta.List(client, config.include);
+		Ensure(client, names);
+		lock_guard<mutex> guard(lock);
+		for (auto &n : names) {
+			auto it = tables.find(n);
+			if (it != tables.end()) {
+				callback(*it->second);
+			}
+		}
+	}
+	void Scan(CatalogType type, const std::function<void(CatalogEntry &)> &callback) override {
+		if (type != CatalogType::TABLE_ENTRY) {
+			return;
+		}
+		lock_guard<mutex> guard(lock);
+		for (auto &kv : tables) {
+			callback(*kv.second);
+		}
+	}
+
+	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup) override {
+		if (lookup.GetCatalogType() != CatalogType::TABLE_ENTRY || !transaction.context) {
+			return nullptr;
+		}
+		auto table = Table(*transaction.context, StringUtil::Lower(string(lookup.GetEntryName())));
+		return table ? optional_ptr<CatalogEntry>(table.get()) : nullptr;
+	}
+
+	optional_ptr<SnTable> Table(ClientContext &context, const string &name) {
+		{
+			lock_guard<mutex> guard(lock);
+			auto it = tables.find(name);
+			if (it != tables.end()) {
+				return it->second.get();
+			}
+		}
+		if (!IsValidTableName(name)) {
+			return nullptr;
+		}
+		SnClient client(context, config.creds);
+		Ensure(client, {name});
+		lock_guard<mutex> guard(lock);
+		auto it = tables.find(name);
+		return it == tables.end() ? nullptr : it->second.get();
+	}
+
+	optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction, CreateIndexInfo &, TableCatalogEntry &) override {
+		NotSupported("CREATE INDEX");
+	}
+	optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction, CreateFunctionInfo &) override {
+		NotSupported("CREATE FUNCTION");
+	}
+	optional_ptr<CatalogEntry> CreateTable(CatalogTransaction, BoundCreateTableInfo &) override {
+		NotSupported("CREATE TABLE");
+	}
+	optional_ptr<CatalogEntry> CreateView(CatalogTransaction, CreateViewInfo &) override {
+		NotSupported("CREATE VIEW");
+	}
+	optional_ptr<CatalogEntry> CreateSequence(CatalogTransaction, CreateSequenceInfo &) override {
+		NotSupported("CREATE SEQUENCE");
+	}
+	optional_ptr<CatalogEntry> CreateType(CatalogTransaction, CreateTypeInfo &) override {
+		NotSupported("CREATE TYPE");
+	}
+	// Pure before 2.0 only: no `override`.
+	optional_ptr<CatalogEntry> CreateTableFunction(CatalogTransaction, CreateTableFunctionInfo &) {
+		NotSupported("CREATE FUNCTION");
+	}
+	optional_ptr<CatalogEntry> CreateCopyFunction(CatalogTransaction, CreateCopyFunctionInfo &) {
+		NotSupported("CREATE FUNCTION");
+	}
+	optional_ptr<CatalogEntry> CreatePragmaFunction(CatalogTransaction, CreatePragmaFunctionInfo &) {
+		NotSupported("CREATE FUNCTION");
+	}
+	optional_ptr<CatalogEntry> CreateCollation(CatalogTransaction, CreateCollationInfo &) {
+		NotSupported("CREATE COLLATION");
+	}
+	void DropEntry(ClientContext &, DropInfo &) override {
+		NotSupported("DROP");
+	}
+	void Alter(CatalogTransaction, AlterInfo &) override {
+		NotSupported("ALTER");
+	}
+
+private:
+	//! Entries for the names not loaded yet; a failed request caches nothing.
+	void Ensure(SnClient &client, const vector<string> &names) {
+		vector<string> todo;
+		{
+			lock_guard<mutex> guard(lock);
+			for (auto &n : names) {
+				if (!tables.count(n)) {
+					todo.push_back(n);
+				}
+			}
+		}
+		if (todo.empty()) {
+			return;
+		}
+		auto schemas = meta.Load(client, todo);
+		lock_guard<mutex> guard(lock);
+		for (auto &kv : schemas) {
+			if (tables.count(kv.first)) {
+				continue;
+			}
+			CreateTableInfo info(*this, duckdb_compat::FunctionName(kv.first));
+			for (auto &c : kv.second.columns) {
+				info.columns.AddColumn(ColumnDefinition(duckdb_compat::FunctionName(c.name), LogicalTypeOf(c.kind)));
+			}
+			tables[kv.first] = make_uniq<SnTable>(catalog, *this, info, kv.second);
+		}
+	}
+
+	const AttachConfig &config;
+	MetadataCache meta;
+	mutex lock;
+	std::map<string, unique_ptr<SnTable>> tables;
+};
+
+// --- Catalog ----------------------------------------------------------------------------------
+class SnCatalog : public Catalog {
+public:
+	SnCatalog(AttachedDatabase &db, AttachConfig config_p) : Catalog(db), config(std::move(config_p)) {
+	}
+
+	void Initialize(bool) override {
+		CreateSchemaInfo info;
+		detail::SetSchemaName(info, "main", 0);
+		main_schema = make_uniq<SnSchema>(*this, info, config);
+	}
+	string GetCatalogType() override {
+		return "servicenow";
+	}
+	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction, CreateSchemaInfo &) override {
+		NotSupported("CREATE SCHEMA");
+	}
+	optional_ptr<SchemaCatalogEntry> LookupSchema(CatalogTransaction, const EntryLookupInfo &lookup,
+	                                              OnEntryNotFound if_not_found) override {
+		if (StringUtil::CIEquals(string(lookup.GetEntryName()), "main")) {
+			return main_schema.get();
+		}
+		if (if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return nullptr;
+		}
+		throw CatalogException("an attached ServiceNow instance has one schema, main, not '" +
+		                       string(lookup.GetEntryName()) + "'");
+	}
+	void ScanSchemas(ClientContext &, std::function<void(SchemaCatalogEntry &)> callback) override {
+		callback(*main_schema);
+	}
+	PhysicalOperator &PlanCreateTableAs(ClientContext &, PhysicalPlanGenerator &, LogicalCreateTable &,
+	                                    PhysicalOperator &) override {
+		NotSupported("CREATE TABLE AS");
+	}
+	PhysicalOperator &PlanInsert(ClientContext &, PhysicalPlanGenerator &, LogicalInsert &,
+	                             optional_ptr<PhysicalOperator>) override {
+		throw NotImplementedException("writing to ServiceNow is not implemented yet");
+	}
+	PhysicalOperator &PlanDelete(ClientContext &, PhysicalPlanGenerator &, LogicalDelete &,
+	                             PhysicalOperator &) override {
+		throw NotImplementedException("writing to ServiceNow is not implemented yet");
+	}
+	PhysicalOperator &PlanUpdate(ClientContext &, PhysicalPlanGenerator &, LogicalUpdate &,
+	                             PhysicalOperator &) override {
+		throw NotImplementedException("writing to ServiceNow is not implemented yet");
+	}
+	DatabaseSize GetDatabaseSize(ClientContext &) override {
+		return DatabaseSize();
+	}
+	bool InMemory() override {
+		return false;
+	}
+	string GetDBPath() override {
+		return config.path;
+	}
+	void DropSchema(ClientContext &, DropInfo &) override {
+		NotSupported("DROP SCHEMA");
+	}
+
+	SnSchema &Main() {
+		return *main_schema;
+	}
+	const AttachConfig &Config() const {
+		return config;
+	}
+
+private:
+	AttachConfig config;
+	unique_ptr<SnSchema> main_schema;
+};
+
+// --- Transactions: nothing staged yet (Phase 9 adds the write buffer) --------------------------
+class SnTransaction : public Transaction {
+public:
+	SnTransaction(TransactionManager &manager, ClientContext &context) : Transaction(manager, context) {
+	}
+};
+
+class SnTransactionManager : public TransactionManager {
+public:
+	explicit SnTransactionManager(AttachedDatabase &db) : TransactionManager(db) {
+	}
+	Transaction &StartTransaction(ClientContext &context) override {
+		auto transaction = make_uniq<SnTransaction>(*this, context);
+		auto &result = *transaction;
+		lock_guard<mutex> guard(lock);
+		transactions[result] = std::move(transaction);
+		return result;
+	}
+	ErrorData CommitTransaction(ClientContext &, Transaction &transaction) override {
+		lock_guard<mutex> guard(lock);
+		transactions.erase(transaction);
+		return ErrorData();
+	}
+	void RollbackTransaction(Transaction &transaction) override {
+		lock_guard<mutex> guard(lock);
+		transactions.erase(transaction);
+	}
+	void Checkpoint(ClientContext &, bool) override {
+	}
+
+private:
+	mutex lock;
+	reference_map_t<Transaction, unique_ptr<Transaction>> transactions;
+};
+
+// --- ATTACH ------------------------------------------------------------------------------------
+const char *const kDuckOptions[] = {"type",        "read_only",     "readonly",      "read_write",
+                                    "readwrite",   "access_mode",   "recovery_mode", "default_table",
+                                    "hidden",      "block_size",    "row_group_size", "storage_version",
+                                    "vacuum_rebuild_indexes"};
+
+bool IsDuckOption(const string &key) {
+	for (auto o : kDuckOptions) {
+		if (key == o) {
+			return true;
+		}
+	}
+	return false;
+}
+
+InstanceUrl ParsePath(const string &path, bool loopback) {
+	try {
+		return ParseInstance(path, loopback);
+	} catch (std::invalid_argument &) {
+		return ParseInstance("https://" + path, loopback);
+	}
+}
+
+unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context, AttachedDatabase &db,
+                             const string &name, AttachInfo &info, AttachOptions &) {
+	AttachConfig config;
+	config.path = info.path;
+	string secret;
+	bool explicit_access = false;
+	for (auto &option : info.options) {
+		auto key = StringUtil::Lower(option.first);
+		if (key == "secret") {
+			secret = option.second.ToString();
+		} else if (key == "allow_delete") {
+			config.allow_delete = BooleanValue::Get(option.second.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "include") {
+			auto list = option.second.DefaultCastAs(LogicalType::LIST(LogicalType::VARCHAR));
+			for (auto &v : ListValue::GetChildren(list)) {
+				config.include.push_back(StringUtil::Lower(v.ToString()));
+			}
+		} else if (key == "write_routes") {
+			config.write_routes = option.second;
+		} else if (key == "read_only" || key == "readonly" || key == "read_write" || key == "readwrite" ||
+		           key == "access_mode") {
+			explicit_access = true;
+		} else if (!IsDuckOption(key)) {
+			throw BinderException("unknown ATTACH option '" + key +
+			                      "' for TYPE servicenow (known: SECRET, READ_ONLY, ALLOW_DELETE, INCLUDE, "
+			                      "WRITE_ROUTES)");
+		}
+	}
+	if (secret.empty()) {
+		throw BinderException("ATTACH ... (TYPE servicenow) needs SECRET <name> of a TYPE servicenow secret");
+	}
+	config.creds = ResolveCredentials(context, secret);
+	auto instance = ResolveInstance(context, config.creds);
+	if (!info.path.empty()) {
+		InstanceUrl wanted;
+		try {
+			wanted = ParsePath(info.path, AllowInsecureLoopback(context));
+		} catch (std::invalid_argument &e) {
+			throw BinderException(string("ATTACH '") + info.path + "': " + e.what());
+		}
+		if (wanted.base != instance.base) {
+			throw BinderException("ATTACH '" + info.path + "' does not match the instance of secret '" + secret +
+			                      "' (" + instance.base + ")");
+		}
+	}
+	// BR-6: read-only unless the ATTACH says otherwise.
+	config.writable = explicit_access && !db.IsReadOnly();
+	// One round trip: the instance answers and the credentials work.
+	SnClient client(context, config.creds);
+	client.Get(TablePath("sys_db_object"), {{"sysparm_limit", "1"},
+	                                       {"sysparm_fields", "sys_id"},
+	                                       {"sysparm_no_count", "true"},
+	                                       {"sysparm_suppress_pagination_header", "true"}});
+	(void)name;
+	return make_uniq<SnCatalog>(db, std::move(config));
+}
+
+unique_ptr<TransactionManager> SnCreateTransactionManager(optional_ptr<StorageExtensionInfo>, AttachedDatabase &db,
+                                                         Catalog &) {
+	return make_uniq<SnTransactionManager>(db);
+}
+
+class SnStorageExtension : public StorageExtension {
+public:
+	SnStorageExtension() {
+		attach = SnAttach;
+		create_transaction_manager = SnCreateTransactionManager;
+	}
+};
+
+SnCatalog &GetSnCatalog(ClientContext &context, const string &name) {
+	auto &catalog = Catalog::GetCatalog(context, duckdb_compat::Ident(name));
+	if (catalog.GetCatalogType() != "servicenow") {
+		throw InvalidInputException("'" + name + "' is not a ServiceNow catalog (ATTACH ... (TYPE servicenow))");
+	}
+	return static_cast<SnCatalog &>(catalog);
+}
+
+// --- servicenow_attach_writable(catalog) --------------------------------------------------------
+void AttachWritable(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	UnaryExecutor::Execute<string_t, bool>(args.data[0], result, args.size(), [&](string_t name) {
+		return GetSnCatalog(context, name.GetString()).Config().writable;
+	});
+}
+
+// --- servicenow_describe(catalog, table) --------------------------------------------------------
+struct DescribeBind : public TableFunctionData {
+	TableSchema schema;
+};
+struct DescribeState : public GlobalTableFunctionState {
+	idx_t offset = 0;
+};
+
+unique_ptr<FunctionData> DescribeBindFn(ClientContext &context, TableFunctionBindInput &input,
+                                        vector<LogicalType> &types, duckdb_compat::BindNames &names) {
+	auto data = make_uniq<DescribeBind>();
+	data->schema = DescribeTable(context, input.inputs[0].ToString(), input.inputs[1].ToString());
+	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BOOLEAN,
+	         LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN};
+	duckdb_compat::AssignBindNames(names, {"column_name", "label", "internal_type", "reference", "defined_on",
+	                                       "duckdb_type", "max_length", "read_only", "mandatory", "has_choices",
+	                                       "display"});
+	return std::move(data);
+}
+
+unique_ptr<GlobalTableFunctionState> DescribeInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<DescribeState>();
+}
+
+void DescribeScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &bind = input.bind_data->Cast<DescribeBind>();
+	auto &state = input.global_state->Cast<DescribeState>();
+	idx_t n = 0;
+	auto &cols = bind.schema.columns;
+	while (state.offset < cols.size() && n < STANDARD_VECTOR_SIZE) {
+		auto &c = cols[state.offset++];
+		output.SetValue(0, n, Value(c.name));
+		output.SetValue(1, n, Value(c.label));
+		output.SetValue(2, n, Value(c.internal_type));
+		output.SetValue(3, n, Value(c.reference));
+		output.SetValue(4, n, Value(c.defined_on));
+		output.SetValue(5, n, Value(LogicalTypeOf(c.kind).ToString()));
+		output.SetValue(6, n, Value::INTEGER(c.max_length));
+		output.SetValue(7, n, Value::BOOLEAN(c.read_only));
+		output.SetValue(8, n, Value::BOOLEAN(c.mandatory));
+		output.SetValue(9, n, Value::BOOLEAN(c.has_choices));
+		output.SetValue(10, n, Value::BOOLEAN(c.name == bind.schema.display_column));
+		n++;
+	}
+	duckdb_compat::SetChildCardinality(output, n);
+}
+
+} // namespace
+
+TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table) {
+	auto &sn = GetSnCatalog(context, catalog);
+	auto entry = sn.Main().Table(context, StringUtil::Lower(table));
+	if (!entry) {
+		throw CatalogException("ServiceNow table '" + table + "' does not exist on " + sn.Config().creds.instance);
+	}
+	return entry->sn;
+}
+
+void RegisterCatalog(ExtensionLoader &loader) {
+	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	StorageExtension::Register(config, "servicenow", make_shared_ptr<SnStorageExtension>());
+
+	ScalarFunction writable("servicenow_attach_writable", {LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+	                        AttachWritable);
+	writable.SetFallible();
+	loader.RegisterFunction(writable);
+
+	TableFunction describe("servicenow_describe", {LogicalType::VARCHAR, LogicalType::VARCHAR}, DescribeScan,
+	                       DescribeBindFn, DescribeInit);
+	CreateTableFunctionInfo info(describe);
+	FunctionDescription d;
+	d.description = "The ServiceNow view of an attached table's columns: internal type, reference target, "
+	                "defining ancestor, DuckDB type, flags.";
+	d.examples = {"SELECT * FROM servicenow_describe('sn', 'incident')"};
+	d.categories = {"servicenow"};
+	info.descriptions.push_back(std::move(d));
+	loader.RegisterFunction(std::move(info));
+}
+
+} // namespace servicenow
+} // namespace duckdb

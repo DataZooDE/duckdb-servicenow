@@ -1,0 +1,120 @@
+# name: test/sql/mock/attach.test
+# description: ATTACH TYPE servicenow, lazy table metadata, HLD section 6 types, INCLUDE listing
+# group: [servicenow_mock]
+
+require servicenow
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement error
+ATTACH '${SERVICENOW_MOCK_URL}' AS bad (TYPE servicenow);
+----
+needs SECRET
+
+statement error
+ATTACH '${SERVICENOW_MOCK_URL}' AS bad (TYPE servicenow, SECRET 'sn', INCLDUE ['incident']);
+----
+unknown ATTACH option 'incldue'
+
+statement error
+ATTACH 'https://other.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
+----
+does not match the instance of secret 'sn'
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_URL}' AS sn (TYPE servicenow, SECRET 'sn', INCLUDE ['incident', 'cmdb_ci*']);
+
+# read-only unless READ_ONLY false is given (BR-6)
+query I
+SELECT servicenow_attach_writable('sn');
+----
+false
+
+# listing honours INCLUDE ...
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'sn' ORDER BY ALL;
+----
+cmdb_ci
+cmdb_ci_computer
+cmdb_ci_server
+incident
+
+# ... but lookup is unrestricted
+query I
+SELECT count(*) > 0 FROM (DESCRIBE sn.problem);
+----
+true
+
+# inherited task fields come first, the table's own after; types per HLD section 6
+query II
+SELECT column_name, column_type FROM (DESCRIBE sn.incident)
+WHERE column_name IN ('sys_id', 'number', 'priority', 'active', 'opened_at', 'assigned_to', 'watch_list',
+                      'business_duration', 'due_date', 'caller_id', 'category', 'sys_mod_count')
+ORDER BY column_name;
+----
+active	BOOLEAN
+assigned_to	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+business_duration	INTERVAL
+caller_id	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+category	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+due_date	TIMESTAMP WITH TIME ZONE
+number	VARCHAR
+opened_at	TIMESTAMP WITH TIME ZONE
+priority	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+sys_id	VARCHAR
+sys_mod_count	INTEGER
+watch_list	STRUCT("value" VARCHAR[], display VARCHAR[], link VARCHAR[])
+
+query I
+SELECT max(CASE WHEN column_name = 'caller_id' THEN rn END) > max(CASE WHEN column_name = 'short_description' THEN rn END)
+FROM (SELECT column_name, row_number() OVER () AS rn FROM (DESCRIBE sn.incident));
+----
+true
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE sn.sc_req_item) WHERE column_name IN ('price', 'quantity') ORDER BY 1;
+----
+price	STRUCT(amount DECIMAL(20,4), currency VARCHAR)
+quantity	INTEGER
+
+statement error
+DESCRIBE sn.no_such_table;
+----
+no_such_table
+
+# servicenow_describe: the ServiceNow view of the columns
+query IIIIII
+SELECT internal_type, reference, defined_on, read_only, has_choices, display
+FROM servicenow_describe('sn', 'incident') WHERE column_name IN ('number', 'caller_id', 'state') ORDER BY column_name;
+----
+reference	sys_user	incident	false	false	false
+string	(empty)	task	true	false	true
+integer	(empty)	task	false	true	false
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_URL}' AS snw (TYPE servicenow, SECRET 'sn', READ_ONLY false, ALLOW_DELETE true);
+
+query I
+SELECT servicenow_attach_writable('snw');
+----
+true
+
+statement error
+SELECT * FROM servicenow_describe('memory', 'incident');
+----
+is not a ServiceNow catalog
+
+statement ok
+DETACH sn;
+
+statement ok
+DETACH snw;

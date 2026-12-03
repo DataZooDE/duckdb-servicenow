@@ -1,0 +1,85 @@
+#include <catch2/catch_test_macros.hpp>
+#include "sn_metadata.hpp"
+
+using namespace duckdb::servicenow;
+
+static DictRow Row(const char *table, const char *element, const char *type, const char *ref = "",
+                   bool display = false, bool read_only = false) {
+	DictRow r;
+	r.table = table;
+	r.element = element;
+	r.label = element;
+	r.internal_type = type;
+	r.reference = ref;
+	r.max_length = 40;
+	r.display = display;
+	r.read_only = read_only;
+	return r;
+}
+
+TEST_CASE("columns: ancestors first, own fields after, in dictionary order", "[metadata]") {
+	std::vector<DictRow> rows = {
+	    Row("incident", "caller_id", "reference", "sys_user"),
+	    Row("task", "sys_id", "GUID", "", false, true),
+	    Row("task", "number", "string", "", true, true),
+	    Row("task", "priority", "integer"),
+	    Row("incident", "category", "string"),
+	};
+	auto s = BuildTableSchema("incident", {"task", "incident"}, rows, {{"task", "priority"}, {"incident", "category"}});
+	std::vector<std::string> names;
+	for (auto &c : s.columns) {
+		names.push_back(c.name);
+	}
+	REQUIRE(names == std::vector<std::string> {"sys_id", "number", "priority", "caller_id", "category"});
+	REQUIRE(s.columns[2].kind == SnKind::CHOICE);
+	REQUIRE(s.columns[2].defined_on == "task");
+	REQUIRE(s.columns[3].kind == SnKind::REFERENCE);
+	REQUIRE(s.columns[3].reference == "sys_user");
+	REQUIRE(s.columns[4].kind == SnKind::CHOICE);
+	REQUIRE(s.columns[0].read_only);
+	REQUIRE(s.display_column == "number");
+}
+
+TEST_CASE("rows of tables outside the chain, collection rows and inactive fields are ignored", "[metadata]") {
+	auto coll = Row("task", "", "collection");
+	auto inactive = Row("task", "old_field", "string");
+	inactive.active = false;
+	std::vector<DictRow> rows = {Row("task", "sys_id", "GUID"), coll, inactive, Row("problem", "known_error", "boolean")};
+	auto s = BuildTableSchema("task", {"task"}, rows, {});
+	REQUIRE(s.columns.size() == 1);
+	REQUIRE(s.display_column == "sys_id"); // no display field: sys_id
+}
+
+TEST_CASE("a child's dictionary override keeps the parent's position", "[metadata]") {
+	auto parent = Row("task", "state", "integer");
+	auto child = Row("incident", "state", "integer");
+	child.label = "Incident state";
+	child.mandatory = true;
+	auto s = BuildTableSchema("incident", {"task", "incident"},
+	                          {Row("task", "sys_id", "GUID"), parent, Row("incident", "caller_id", "reference", "sys_user"),
+	                           child},
+	                          {{"incident", "state"}});
+	REQUIRE(s.columns.size() == 3);
+	REQUIRE(s.columns[1].name == "state");
+	REQUIRE(s.columns[1].label == "Incident state");
+	REQUIRE(s.columns[1].mandatory);
+	REQUIRE(s.columns[1].defined_on == "task");
+	REQUIRE(s.columns[1].kind == SnKind::CHOICE); // choices on the child count
+}
+
+TEST_CASE("INCLUDE globs", "[metadata]") {
+	REQUIRE(MatchGlob("incident", "incident"));
+	REQUIRE_FALSE(MatchGlob("incident", "incident_task"));
+	REQUIRE(MatchGlob("cmdb_ci*", "cmdb_ci"));
+	REQUIRE(MatchGlob("cmdb_ci*", "cmdb_ci_server"));
+	REQUIRE(MatchGlob("*_task", "incident_task"));
+	REQUIRE(MatchGlob("sc_?eq_item", "sc_req_item"));
+	REQUIRE_FALSE(MatchGlob("u_*", "sys_user"));
+}
+
+TEST_CASE("INCLUDE becomes an encoded query where exact; empty means fetch all and filter locally", "[metadata]") {
+	REQUIRE(IncludeQuery({"incident", "cmdb_ci*"}) == "name=incident^ORnameSTARTSWITHcmdb_ci");
+	REQUIRE(IncludeQuery({"*_task"}).empty());
+	REQUIRE(IncludeQuery({"incident", "sc_?eq_item"}).empty());
+	REQUIRE(IncludeQuery({}).empty());
+}
