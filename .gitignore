@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .env*
 test/sql/pdi/live/
+.cache/
