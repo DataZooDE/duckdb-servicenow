@@ -19,7 +19,7 @@ from . import registry
 
 
 def now() -> dt.datetime:
-    return dt.datetime.now(dt.UTC).replace(tzinfo=None, microsecond=0)
+    return dt.datetime.now(dt.UTC).replace(tzinfo=None)
 
 
 def stable_id(*parts: str) -> str:
@@ -138,6 +138,20 @@ class Store:
     def delete(self, table: str, sys_id: str) -> None:
         with self.lock:
             self.con.execute(f"DELETE FROM {q(registry.physical_table(table))} WHERE sys_id = ?", [sys_id])
+
+    def next_number(self, table: str) -> str | None:
+        prefix = None
+        for cls in reversed(registry.ancestors(table)):
+            prefix = registry.TABLES[cls].number_prefix
+            if prefix:
+                break
+        if prefix is None or "number" not in registry.field_map(table):
+            return None
+        with self.lock:
+            cur = self.con.execute(
+                f"SELECT max(TRY_CAST(substr(number, ?) AS BIGINT)) FROM {q(registry.physical_table(table))} "
+                f"WHERE starts_with(number, ?)", [len(prefix) + 1, prefix]).fetchone()[0]
+        return f"{prefix}{(cur or 10000) + 1:07d}"
 
     # ---------------------------------------------------------------- reads
     def class_filter(self, table: str) -> tuple[str, list[Any]]:

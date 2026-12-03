@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 from flask import Flask, Response, g, jsonify, request
 
-from . import registry
+from . import registry, writes
 from .auth import AuthConfig
 from .query import QueryError, compile_query
 from .serialize import Renderer
@@ -118,6 +118,79 @@ def create_app() -> Flask:
         if row is None:
             return envelope(404, "No Record found", "Record doesn't exist or ACL restricts the record retrieval")
         return jsonify({"result": renderer(table).render([row])[0]})
+
+    def body() -> dict[str, Any] | Response:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return envelope(400, "Exception while reading request", "Request body is not a JSON object")
+        return data
+
+    def input_display() -> bool:
+        return _truthy(request.args.get("sysparm_input_display_value"))
+
+    @app.post("/api/now/table/<table>")
+    @app.post("/api/now/v2/table/<table>")
+    def table_insert(table: str) -> Response:
+        if registry.get(table) is None:
+            return envelope(400, f"Invalid table {table}")
+        data = body()
+        if isinstance(data, Response):
+            return data
+        try:
+            values, journals = writes.prepare(store, table, data, inserting=True, input_display=input_display())
+        except QueryError as e:
+            if strict():
+                return envelope(400, "Invalid value", str(e))
+            values, journals = {}, {}
+        with store.lock:
+            if "sys_id" in values and store.get(registry.root(table), values["sys_id"]) is not None:
+                return envelope(403, "Operation Failed", "Error during insert of {} (duplicate sys_id)".format(table))
+            number = store.next_number(table)
+            if number and "number" in registry.field_map(table):
+                values["number"] = number
+            sys_id = store.insert(table, values, user=g.user)
+            writes.write_journals(store, table, sys_id, journals, g.user)
+        resp = jsonify({"result": renderer(table).render([store.get(table, sys_id)])[0]})
+        resp.status_code = 201
+        resp.headers["Location"] = f"{request.host_url.rstrip('/')}/api/now/table/{table}/{sys_id}"
+        return resp
+
+    @app.route("/api/now/table/<table>/<sys_id>", methods=["PATCH", "PUT"])
+    @app.route("/api/now/v2/table/<table>/<sys_id>", methods=["PATCH", "PUT"])
+    def table_update(table: str, sys_id: str) -> Response:
+        if registry.get(table) is None:
+            return envelope(400, f"Invalid table {table}")
+        data = body()
+        if isinstance(data, Response):
+            return data
+        row = store.get(table, sys_id)
+        if row is None:
+            return envelope(404, "No Record found", "Record doesn't exist or ACL restricts the record retrieval")
+        cls = row["sys_class_name"]
+        try:
+            values, journals = writes.prepare(store, cls, data, inserting=False, input_display=input_display())
+        except QueryError as e:
+            if strict():
+                return envelope(400, "Invalid value", str(e))
+            values, journals = {}, {}
+        with store.lock:
+            if values or journals:
+                store.update(cls, sys_id, values, user=g.user)
+            writes.write_journals(store, cls, sys_id, journals, g.user)
+        return jsonify({"result": renderer(table).render([store.get(table, sys_id)])[0]})
+
+    @app.delete("/api/now/table/<table>/<sys_id>")
+    @app.delete("/api/now/v2/table/<table>/<sys_id>")
+    def table_delete(table: str, sys_id: str) -> Response:
+        if registry.get(table) is None:
+            return envelope(400, f"Invalid table {table}")
+        with store.lock:
+            row = store.get(table, sys_id)
+            if row is None:
+                return envelope(404, "No Record found", "Record doesn't exist or ACL restricts the record retrieval")
+            store.delete(table, sys_id)
+            store.insert("sys_audit_delete", {"tablename": row["sys_class_name"], "documentkey": sys_id}, user=g.user)
+        return Response(status=204)
 
     # ------------------------------------------------------------ control
     @app.post("/__mock/reset")
