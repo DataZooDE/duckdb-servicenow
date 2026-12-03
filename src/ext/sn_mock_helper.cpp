@@ -57,9 +57,11 @@ void RegisterMockHelper(ExtensionLoader &loader) {
 	ScalarFunctionSet set("servicenow_mock_http");
 	ScalarFunction two({LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR, Fn);
 	duckdb_compat::SetStability(two, FunctionStability::VOLATILE);
+	two.SetFallible();
 	set.AddFunction(two);
 	ScalarFunction three({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR, Fn);
 	duckdb_compat::SetStability(three, FunctionStability::VOLATILE);
+	three.SetFallible();
 	set.AddFunction(three);
 	CreateScalarFunctionInfo info(set);
 	FunctionDescription d;
