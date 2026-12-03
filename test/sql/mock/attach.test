@@ -16,22 +16,22 @@ statement ok
 CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
 
 statement error
-ATTACH '${SERVICENOW_MOCK_URL}' AS bad (TYPE servicenow);
+ATTACH '' AS bad (TYPE servicenow);
 ----
 needs SECRET
 
 statement error
-ATTACH '${SERVICENOW_MOCK_URL}' AS bad (TYPE servicenow, SECRET 'sn', INCLDUE ['incident']);
+ATTACH '' AS bad (TYPE servicenow, SECRET 'sn', INCLDUE ['incident']);
 ----
 unknown ATTACH option 'incldue'
 
 statement error
-ATTACH 'https://other.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
+ATTACH 'other.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
 does not match the instance of secret 'sn'
 
 statement ok
-ATTACH '${SERVICENOW_MOCK_URL}' AS sn (TYPE servicenow, SECRET 'sn', INCLUDE ['incident', 'cmdb_ci*']);
+ATTACH '' AS sn (TYPE servicenow, SECRET 'sn', INCLUDE ['incident', 'cmdb_ci*']);
 
 # read-only unless READ_ONLY false is given (BR-6)
 query I
@@ -101,7 +101,7 @@ string	(empty)	task	true	false	true
 integer	(empty)	task	false	true	false
 
 statement ok
-ATTACH '${SERVICENOW_MOCK_URL}' AS snw (TYPE servicenow, SECRET 'sn', READ_ONLY false, ALLOW_DELETE true);
+ATTACH '' AS snw (TYPE servicenow, SECRET 'sn', READ_ONLY false, ALLOW_DELETE true);
 
 query I
 SELECT servicenow_attach_writable('snw');
