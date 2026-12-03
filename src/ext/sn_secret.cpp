@@ -106,6 +106,9 @@ void RegisterSettings(ExtensionLoader &loader) {
 	config.AddExtensionOption("servicenow_page_size",
 	                          "Rows per Table API page (sysparm_limit) for scans; instances cap it at 10000.",
 	                          LogicalType::INTEGER, Value::INTEGER(1000));
+	config.AddExtensionOption("servicenow_pushdown",
+	                          "Translate WHERE clauses into encoded queries (exact-or-refuse; false: filter locally).",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 }
 
 static string Field(const KeyValueSecret &kv, const char *key) {

@@ -1,0 +1,59 @@
+#pragma once
+// Pure: predicates -> encoded query, exact-or-refuse (HLD section 7.2).
+//
+// Every translated predicate is one of
+//   EXACT     the instance returns exactly the rows DuckDB would keep: the filter is claimed;
+//   SUPERSET  the instance returns at least those rows (e.g. case-insensitive string =): the
+//             encoded query narrows the transfer and DuckDB still applies the filter;
+//   REFUSED   not sent at all.
+#include "sn_metadata.hpp"
+
+#include <string>
+#include <vector>
+
+namespace duckdb {
+namespace servicenow {
+
+enum class PredOp {
+	EQ,
+	NE,
+	LT,
+	LE,
+	GT,
+	GE,
+	IN,
+	NOT_IN,
+	IS_NULL,
+	IS_NOT_NULL,
+	STARTSWITH,
+	ENDSWITH,
+	CONTAINS,
+	AND,
+	OR
+};
+
+//! Which part of a reference/choice/list STRUCT a predicate reads; NONE for plain columns.
+enum class Member { NONE, VALUE, DISPLAY, LINK };
+
+struct Pred {
+	PredOp op = PredOp::EQ;
+	std::string column;
+	Member member = Member::NONE;
+	std::vector<std::string> values; // wire-format literals (UTC date-times, true/false, decimal numbers)
+	std::vector<Pred> children;      // AND / OR
+};
+
+enum class Pushed { REFUSED, SUPERSET, EXACT };
+
+struct Translation {
+	Pushed pushed = Pushed::REFUSED;
+	std::string query; // empty when refused
+};
+
+Translation Translate(const Pred &pred, const TableSchema &schema);
+
+//! Joins translated conjuncts with '^'; refused ones are skipped.
+std::string JoinConjuncts(const std::vector<Translation> &parts);
+
+} // namespace servicenow
+} // namespace duckdb

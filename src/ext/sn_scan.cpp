@@ -1,10 +1,20 @@
 #include "sn_scan.hpp"
 #include "sn_http.hpp"
 #include "sn_meta.hpp"
+#include "sn_pushdown.hpp"
 #include "sn_types.hpp"
 #include "sn_url.hpp"
 
+#include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb_compat.hpp"
 #include "yyjson.hpp"
@@ -26,6 +36,8 @@ struct ScanBind : public TableFunctionData {
 	TableSchema schema;
 	string base_url;
 	idx_t page_size = kDefaultPage;
+	bool pushdown = true;
+	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
 };
 
 //! RAW: sysparm_display_value=false, DISPLAY: true, ALL: all (HLD section 7.1).
@@ -223,9 +235,9 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	}
 	state.rows.clear();
 	state.pos = 0;
-	string q;
+	string q = bind.pushed_query.empty() ? string() : bind.pushed_query + "^";
 	if (!state.last_sys_id.empty()) {
-		q = "sys_id>" + state.last_sys_id + "^";
+		q += "sys_id>" + state.last_sys_id + "^";
 	}
 	q += "ORDERBYsys_id";
 	auto path = TablePath(bind.schema.name);
@@ -344,6 +356,301 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 	duckdb_compat::SetChildCardinality(output, out);
 }
 
+
+// --- WHERE clause -> Pred (DuckDB 1.5 and 2.0 expression shapes) -----------------------------------
+namespace compat {
+template <class E>
+auto Children(const E &e, int) -> decltype((e.GetChildren())) {
+	return e.GetChildren();
+}
+template <class E>
+auto Children(const E &e, long) -> decltype((e.children)) {
+	return e.children;
+}
+template <class E>
+auto BindingOf(const E &e, int) -> decltype((e.Binding())) {
+	return e.Binding();
+}
+template <class E>
+auto BindingOf(const E &e, long) -> decltype((e.binding)) {
+	return e.binding;
+}
+inline idx_t IndexOf(idx_t i) {
+	return i;
+}
+template <class P>
+auto IndexOf(const P &p) -> decltype(p.GetIndex()) {
+	return p.GetIndex();
+}
+template <class F>
+auto FunctionName(const F &f, int) -> decltype(duckdb_compat::Str(f.Function().GetName())) {
+	return duckdb_compat::Str(f.Function().GetName());
+}
+template <class F>
+auto FunctionName(const F &f, long) -> decltype(duckdb_compat::Str(f.function.name)) {
+	return duckdb_compat::Str(f.function.name);
+}
+using Sides = std::pair<const Expression *, const Expression *>;
+// 2.0: a comparison is a BoundFunctionExpression with static helpers on BoundComparisonExpression.
+template <class C>
+auto ComparisonSides(const Expression &e, int)
+    -> decltype(C::Left(std::declval<const BoundFunctionExpression &>()), Sides()) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return {nullptr, nullptr};
+	}
+	auto &f = e.Cast<BoundFunctionExpression>();
+	return {&C::Left(f), &C::Right(f)};
+}
+// 1.5: a BoundComparisonExpression with left/right members.
+template <class C>
+auto ComparisonSides(const Expression &e, long) -> decltype(std::declval<const C &>().left, Sides()) {
+	if (e.GetExpressionClass() != C::TYPE) {
+		return {nullptr, nullptr};
+	}
+	auto &c = e.Cast<C>();
+	return {c.left.get(), c.right.get()};
+}
+} // namespace compat
+
+struct Target {
+	string column;
+	const ColumnSpec *spec = nullptr;
+	Member member = Member::NONE;
+};
+
+bool TargetOf(const Expression &e, const LogicalGet &get, const ScanBind &bind, Target &out) {
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &binding = compat::BindingOf(e.Cast<BoundColumnRefExpression>(), 0);
+		auto proj = compat::IndexOf(binding.column_index);
+		auto &ids = get.GetColumnIds();
+		if (proj >= ids.size()) {
+			return false;
+		}
+		auto col = ids[proj].GetPrimaryIndex();
+		if (col >= bind.schema.columns.size() || ids[proj].HasChildren()) {
+			return false;
+		}
+		out.spec = &bind.schema.columns[col];
+		out.column = out.spec->name;
+		return true;
+	}
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &f = e.Cast<BoundFunctionExpression>();
+		auto name = compat::FunctionName(f, 0);
+		auto &children = compat::Children(f, 0);
+		if ((name != "struct_extract" && name != "struct_extract_at") || children.size() != 2 ||
+		    children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			return false;
+		}
+		if (!TargetOf(*children[0], get, bind, out) || out.member != Member::NONE) {
+			return false;
+		}
+		auto key = duckdb_compat::ConstantValue(children[1]->Cast<BoundConstantExpression>());
+		string member = key.type().id() == LogicalTypeId::VARCHAR ? StringUtil::Lower(key.ToString())
+		                : key.ToString() == "1"                     ? "value"
+		                : key.ToString() == "2"                     ? "display"
+		                : key.ToString() == "3"                     ? "link"
+		                                                            : "";
+		out.member = member == "value" ? Member::VALUE : member == "display" ? Member::DISPLAY
+		             : member == "link"  ? Member::LINK
+		                                 : Member::NONE;
+		return out.member != Member::NONE;
+	}
+	return false;
+}
+
+//! A constant in the instance's wire format, or false.
+bool Literal(const Expression &e, string &out) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &v = duckdb_compat::ConstantValue(e.Cast<BoundConstantExpression>());
+	if (v.IsNull()) {
+		return false;
+	}
+	switch (v.type().id()) {
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP: {
+		auto ts = v.GetValueUnsafe<timestamp_t>();
+		if (ts == timestamp_t::infinity() || ts == timestamp_t::ninfinity() || Timestamp::GetEpochMicroSeconds(ts) % Interval::MICROS_PER_SEC != 0) {
+			return false; // the wire has whole seconds only
+		}
+		out = Timestamp::ToString(ts);
+		return out.size() == 19;
+	}
+	case LogicalTypeId::DATE:
+		out = Date::ToString(v.GetValueUnsafe<date_t>());
+		return out.size() == 10;
+	case LogicalTypeId::BOOLEAN:
+		out = BooleanValue::Get(v) ? "true" : "false";
+		return true;
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::VARCHAR:
+		out = v.ToString();
+		return true;
+	default:
+		return false;
+	}
+}
+
+PredOp Flip(PredOp op) {
+	switch (op) {
+	case PredOp::LT:
+		return PredOp::GT;
+	case PredOp::LE:
+		return PredOp::GE;
+	case PredOp::GT:
+		return PredOp::LT;
+	case PredOp::GE:
+		return PredOp::LE;
+	default:
+		return op;
+	}
+}
+
+bool ToPred(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pred &out) {
+	auto type = e.GetExpressionType();
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR)) {
+		out.op = type == ExpressionType::CONJUNCTION_AND ? PredOp::AND : PredOp::OR;
+		for (auto &child : compat::Children(e.Cast<BoundConjunctionExpression>(), 0)) {
+			Pred p;
+			if (!ToPred(*child, get, bind, p)) {
+				if (out.op == PredOp::OR) {
+					return false;
+				}
+				continue; // an AND keeps its translatable conjuncts; DuckDB re-checks the rest
+			}
+			out.children.push_back(std::move(p));
+		}
+		return !out.children.empty();
+	}
+	PredOp op;
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		op = PredOp::EQ;
+		break;
+	case ExpressionType::COMPARE_NOTEQUAL:
+		op = PredOp::NE;
+		break;
+	case ExpressionType::COMPARE_LESSTHAN:
+		op = PredOp::LT;
+		break;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		op = PredOp::LE;
+		break;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		op = PredOp::GT;
+		break;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		op = PredOp::GE;
+		break;
+	case ExpressionType::OPERATOR_IS_NULL:
+	case ExpressionType::OPERATOR_IS_NOT_NULL:
+	case ExpressionType::COMPARE_IN: {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
+			return false;
+		}
+		auto &children = compat::Children(e.Cast<BoundOperatorExpression>(), 0);
+		Target t;
+		if (children.empty() || !TargetOf(*children[0], get, bind, t)) {
+			return false;
+		}
+		out.column = t.column;
+		out.member = t.member;
+		if (type != ExpressionType::COMPARE_IN) {
+			out.op = type == ExpressionType::OPERATOR_IS_NULL ? PredOp::IS_NULL : PredOp::IS_NOT_NULL;
+			return children.size() == 1;
+		}
+		out.op = PredOp::IN;
+		for (idx_t i = 1; i < children.size(); i++) {
+			string lit;
+			if (!Literal(*children[i], lit)) {
+				return false;
+			}
+			out.values.push_back(lit);
+		}
+		return !out.values.empty();
+	}
+	case ExpressionType::BOUND_FUNCTION: {
+		// prefix/suffix/contains: what LIKE 'x%', '%x', '%x%' become
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		auto &f = e.Cast<BoundFunctionExpression>();
+		auto name = compat::FunctionName(f, 0);
+		auto &children = compat::Children(f, 0);
+		Target t;
+		string lit;
+		if (children.size() != 2 || !TargetOf(*children[0], get, bind, t) || !Literal(*children[1], lit)) {
+			return false;
+		}
+		out.op = name == "prefix" ? PredOp::STARTSWITH : name == "suffix" ? PredOp::ENDSWITH : PredOp::CONTAINS;
+		if (name != "prefix" && name != "suffix" && name != "contains") {
+			return false;
+		}
+		out.column = t.column;
+		out.member = t.member;
+		out.values = {lit};
+		return true;
+	}
+	default:
+		return false;
+	}
+	auto sides = compat::ComparisonSides<BoundComparisonExpression>(e, 0);
+	if (!sides.first || !sides.second) {
+		return false;
+	}
+	Target t;
+	string lit;
+	if (TargetOf(*sides.first, get, bind, t) && Literal(*sides.second, lit)) {
+		out.op = op;
+	} else if (TargetOf(*sides.second, get, bind, t) && Literal(*sides.first, lit)) {
+		out.op = Flip(op);
+	} else {
+		return false;
+	}
+	out.column = t.column;
+	out.member = t.member;
+	out.values = {lit};
+	return true;
+}
+
+void PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_data,
+                           vector<unique_ptr<Expression>> &filters) {
+	auto &bind = bind_data->Cast<ScanBind>();
+	if (!bind.pushdown) {
+		return;
+	}
+	vector<Translation> parts;
+	for (idx_t i = 0; i < filters.size();) {
+		Pred p;
+		Translation t;
+		if (ToPred(*filters[i], get, bind, p)) {
+			t = Translate(p, bind.schema);
+		}
+		parts.push_back(t);
+		if (t.pushed == Pushed::EXACT) {
+			filters.erase(filters.begin() + i); // claimed: the instance applies it exactly
+		} else {
+			i++;
+		}
+	}
+	auto query = JoinConjuncts(parts);
+	if (!query.empty()) {
+		bind.pushed_query += (bind.pushed_query.empty() ? "" : "^") + query;
+	}
+}
+
 } // namespace
 
 unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema) {
@@ -355,12 +662,17 @@ unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials 
 	if (duckdb_compat::TryGetContextSetting(context, "servicenow_page_size", page) && !page.IsNull()) {
 		bind->page_size = MaxValue<idx_t>(1, page.GetValue<int64_t>());
 	}
+	Value pushdown;
+	if (duckdb_compat::TryGetContextSetting(context, "servicenow_pushdown", pushdown) && !pushdown.IsNull()) {
+		bind->pushdown = BooleanValue::Get(pushdown);
+	}
 	return std::move(bind);
 }
 
 TableFunction ScanFunction() {
 	TableFunction fn("servicenow_scan", {}, Scan, nullptr, InitGlobal);
 	fn.projection_pushdown = true;
+	fn.pushdown_complex_filter = PushdownComplexFilter;
 	return fn;
 }
 
