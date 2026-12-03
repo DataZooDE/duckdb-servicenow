@@ -1,0 +1,299 @@
+"""Table and field metadata: the single source the mock derives everything from.
+
+Storage, wire rendering and the metadata tables (sys_db_object, sys_dictionary,
+sys_choice) are all generated from these definitions, so the metadata an
+extension reads always describes the data it then gets.
+
+Hierarchies are stored table-per-hierarchy, as ServiceNow does: all classes
+under a root (task, cmdb_ci, ...) share one physical table and are told apart
+by sys_class_name.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# internal_type -> DuckDB storage type
+STORAGE = {
+    "GUID": "VARCHAR",
+    "string": "VARCHAR",
+    "translated_text": "VARCHAR",
+    "html": "VARCHAR",
+    "email": "VARCHAR",
+    "url": "VARCHAR",
+    "sys_class_name": "VARCHAR",
+    "journal_input": "VARCHAR",
+    "reference": "VARCHAR",
+    "glide_list": "VARCHAR",
+    "integer": "INTEGER",
+    "longint": "BIGINT",
+    "boolean": "BOOLEAN",
+    "decimal": "DOUBLE",
+    "float": "DOUBLE",
+    "currency": "DECIMAL(18,2)",
+    "glide_date_time": "TIMESTAMP",
+    "due_date": "TIMESTAMP",
+    "glide_date": "DATE",
+    "glide_duration": "BIGINT",  # seconds
+}
+
+NUMERIC = {"integer", "longint", "decimal", "float", "currency", "glide_duration"}
+TEMPORAL = {"glide_date_time", "due_date", "glide_date"}
+STRINGY = {"GUID", "string", "translated_text", "html", "email", "url", "sys_class_name",
+           "journal_input", "reference", "glide_list"}
+
+
+@dataclass(frozen=True)
+class Field:
+    name: str
+    internal_type: str
+    label: str = ""
+    reference: str | None = None
+    choices: tuple[tuple[str, str], ...] = ()
+    max_length: int = 40
+    read_only: bool = False
+    mandatory: bool = False
+    display: bool = False
+
+    def choice_label(self, raw: str) -> str:
+        for value, label in self.choices:
+            if value == raw:
+                return label
+        return raw
+
+
+@dataclass
+class Table:
+    name: str
+    label: str
+    super_class: str | None = None
+    fields: list[Field] = field(default_factory=list)  # own fields only
+    number_prefix: str | None = None
+    extendable: bool = False
+
+
+TABLES: dict[str, Table] = {}
+
+
+def define(table: Table) -> Table:
+    TABLES[table.name] = table
+    return table
+
+
+def get(name: str) -> Table | None:
+    return TABLES.get(name)
+
+
+def ancestors(name: str) -> list[str]:
+    """[root, ..., name]"""
+    chain = []
+    t = TABLES.get(name)
+    while t is not None:
+        chain.append(t.name)
+        t = TABLES.get(t.super_class) if t.super_class else None
+    return list(reversed(chain))
+
+
+def root(name: str) -> str:
+    return ancestors(name)[0]
+
+
+def descendants(name: str) -> list[str]:
+    """name and every class extending it."""
+    out = [name]
+    for t in TABLES.values():
+        if t.super_class == name:
+            out.extend(descendants(t.name))
+    return out
+
+
+def fields(name: str) -> list[Field]:
+    """All fields visible on a table: inherited first, then own."""
+    seen: dict[str, Field] = {}
+    for cls in ancestors(name):
+        for f in TABLES[cls].fields:
+            seen[f.name] = f
+    return list(seen.values())
+
+
+def field_map(name: str) -> dict[str, Field]:
+    return {f.name: f for f in fields(name)}
+
+
+def hierarchy_fields(root_name: str) -> dict[str, Field]:
+    """Union of the fields of every class under a root: the physical columns."""
+    out: dict[str, Field] = {}
+    for cls in descendants(root_name):
+        for f in fields(cls):
+            out.setdefault(f.name, f)
+    return out
+
+
+def display_field(name: str) -> str:
+    for f in fields(name):
+        if f.display:
+            return f.name
+    return "sys_id"
+
+
+def physical_table(name: str) -> str:
+    return "t_" + root(name)
+
+
+# ------------------------------------------------------------ definitions ----
+
+def _sys(extendable: bool) -> list[Field]:
+    fs = [
+        Field("sys_id", "GUID", "Sys ID", max_length=32, read_only=True),
+        Field("sys_created_on", "glide_date_time", "Created", read_only=True),
+        Field("sys_created_by", "string", "Created by", read_only=True),
+        Field("sys_updated_on", "glide_date_time", "Updated", read_only=True),
+        Field("sys_updated_by", "string", "Updated by", read_only=True),
+        Field("sys_mod_count", "integer", "Updates", read_only=True),
+    ]
+    if extendable:
+        fs.append(Field("sys_class_name", "sys_class_name", "Class", max_length=80))
+    return fs
+
+
+STATE_TASK = (("1", "New"), ("2", "In Progress"), ("3", "On Hold"), ("6", "Resolved"), ("7", "Closed"), ("8", "Canceled"))
+PRIORITY = (("1", "1 - Critical"), ("2", "2 - High"), ("3", "3 - Moderate"), ("4", "4 - Low"), ("5", "5 - Planning"))
+IMPACT = (("1", "1 - High"), ("2", "2 - Medium"), ("3", "3 - Low"))
+INSTALL_STATUS = (("1", "Installed"), ("2", "On Order"), ("6", "In Stock"), ("7", "Retired"), ("100", "Absent"))
+CATEGORY = (("inquiry", "Inquiry / Help"), ("software", "Software"), ("hardware", "Hardware"),
+            ("network", "Network"), ("database", "Database"))
+CHANGE_TYPE = (("normal", "Normal"), ("standard", "Standard"), ("emergency", "Emergency"))
+RISK = (("2", "High"), ("3", "Moderate"), ("4", "Low"))
+
+
+def _install() -> None:
+    # metadata tables (not extendable)
+    define(Table("sys_db_object", "Table", fields=_sys(False) + [
+        Field("name", "string", "Name", max_length=80, display=True),
+        Field("label", "string", "Label", max_length=80),
+        Field("super_class", "reference", "Extends table", reference="sys_db_object", max_length=32),
+        Field("is_extendable", "boolean", "Extensible"),
+    ]))
+    define(Table("sys_dictionary", "Dictionary Entry", fields=_sys(False) + [
+        Field("name", "string", "Table", max_length=80),
+        Field("element", "string", "Column name", max_length=80),
+        Field("column_label", "string", "Column label", max_length=80, display=True),
+        Field("internal_type", "string", "Type", max_length=40),
+        Field("reference", "string", "Reference", max_length=80),
+        Field("max_length", "integer", "Max length"),
+        Field("read_only", "boolean", "Read only"),
+        Field("mandatory", "boolean", "Mandatory"),
+        Field("display", "boolean", "Display"),
+        Field("active", "boolean", "Active"),
+    ]))
+    define(Table("sys_choice", "Choice", fields=_sys(False) + [
+        Field("name", "string", "Table", max_length=80),
+        Field("element", "string", "Element", max_length=80),
+        Field("value", "string", "Value", max_length=80),
+        Field("label", "string", "Label", max_length=80, display=True),
+        Field("sequence", "integer", "Sequence"),
+        Field("inactive", "boolean", "Inactive"),
+        Field("language", "string", "Language", max_length=10),
+    ]))
+    define(Table("sys_journal_field", "Journal Entry", fields=_sys(False) + [
+        Field("name", "string", "Table", max_length=80),
+        Field("element", "string", "Element", max_length=80),
+        Field("element_id", "GUID", "Element ID", max_length=32),
+        Field("value", "string", "Value", max_length=4000, display=True),
+    ]))
+    define(Table("sys_audit_delete", "Deleted Record", fields=_sys(False) + [
+        Field("tablename", "string", "Table", max_length=80, display=True),
+        Field("documentkey", "GUID", "Document key", max_length=32),
+    ]))
+
+    # people
+    define(Table("sys_user", "User", fields=_sys(False) + [
+        Field("name", "string", "Name", max_length=151, display=True),
+        Field("user_name", "string", "User ID", max_length=100),
+        Field("email", "email", "Email", max_length=100),
+        Field("active", "boolean", "Active"),
+        Field("department", "string", "Department", max_length=80),
+    ]))
+    define(Table("sys_user_group", "Group", fields=_sys(False) + [
+        Field("name", "string", "Name", max_length=80, display=True),
+        Field("description", "string", "Description", max_length=1000),
+        Field("manager", "reference", "Manager", reference="sys_user", max_length=32),
+        Field("active", "boolean", "Active"),
+    ]))
+
+    # CMDB
+    define(Table("cmdb_ci", "Configuration Item", extendable=True, fields=_sys(True) + [
+        Field("name", "string", "Name", max_length=255, display=True),
+        Field("serial_number", "string", "Serial number", max_length=255),
+        Field("asset_tag", "string", "Asset tag", max_length=40),
+        Field("install_status", "integer", "Status", choices=INSTALL_STATUS),
+        Field("cost_center", "string", "Cost center", max_length=40),
+        Field("u_sap_asset", "string", "SAP asset", max_length=40),
+    ]))
+    define(Table("cmdb_ci_computer", "Computer", super_class="cmdb_ci", extendable=True, fields=[
+        Field("ram", "integer", "RAM (MB)"),
+        Field("os", "string", "Operating System", max_length=100),
+    ]))
+    define(Table("cmdb_ci_server", "Server", super_class="cmdb_ci_computer", fields=[
+        Field("classification", "string", "Classification", max_length=40),
+    ]))
+
+    # tasks
+    define(Table("task", "Task", extendable=True, number_prefix="TASK", fields=_sys(True) + [
+        Field("number", "string", "Number", display=True, read_only=True),
+        Field("short_description", "string", "Short description", max_length=160),
+        Field("description", "string", "Description", max_length=4000),
+        Field("state", "integer", "State", choices=STATE_TASK),
+        Field("impact", "integer", "Impact", choices=IMPACT),
+        Field("urgency", "integer", "Urgency", choices=IMPACT),
+        Field("priority", "integer", "Priority", choices=PRIORITY),
+        Field("active", "boolean", "Active"),
+        Field("assignment_group", "reference", "Assignment group", reference="sys_user_group", max_length=32),
+        Field("assigned_to", "reference", "Assigned to", reference="sys_user", max_length=32),
+        Field("opened_by", "reference", "Opened by", reference="sys_user", max_length=32),
+        Field("cmdb_ci", "reference", "Configuration item", reference="cmdb_ci", max_length=32),
+        Field("opened_at", "glide_date_time", "Opened"),
+        Field("closed_at", "glide_date_time", "Closed"),
+        Field("due_date", "due_date", "Due date"),
+        Field("correlation_id", "string", "Correlation ID", max_length=100),
+        Field("business_duration", "glide_duration", "Business duration"),
+        Field("watch_list", "glide_list", "Watch list", reference="sys_user", max_length=4000),
+        Field("work_notes", "journal_input", "Work notes", max_length=4000),
+        Field("comments", "journal_input", "Additional comments", max_length=4000),
+    ]))
+    define(Table("incident", "Incident", super_class="task", number_prefix="INC", fields=[
+        Field("caller_id", "reference", "Caller", reference="sys_user", max_length=32),
+        Field("category", "string", "Category", choices=CATEGORY),
+        Field("close_code", "string", "Resolution code", max_length=40),
+        Field("resolved_at", "glide_date_time", "Resolved"),
+        Field("u_sap_equipment", "string", "SAP equipment", max_length=18),
+    ]))
+    define(Table("problem", "Problem", super_class="task", number_prefix="PRB", fields=[
+        Field("known_error", "boolean", "Known error"),
+    ]))
+    define(Table("change_request", "Change Request", super_class="task", number_prefix="CHG", fields=[
+        Field("type", "string", "Type", choices=CHANGE_TYPE),
+        Field("risk", "integer", "Risk", choices=RISK),
+        Field("start_date", "glide_date_time", "Planned start date"),
+        Field("end_date", "glide_date_time", "Planned end date"),
+    ]))
+    define(Table("sc_req_item", "Requested Item", super_class="task", number_prefix="RITM", fields=[
+        Field("quantity", "integer", "Quantity"),
+        Field("price", "currency", "Price"),
+        Field("u_sap_po", "string", "SAP purchase order", max_length=10),
+    ]))
+
+
+_install()
+
+
+def define_synthetic(name: str) -> Table:
+    """A flat custom table for scale tests (u_synth_*)."""
+    t = Table(name, name, fields=_sys(False) + [
+        Field("u_name", "string", "Name", max_length=80, display=True),
+        Field("u_value", "integer", "Value"),
+        Field("u_amount", "decimal", "Amount"),
+        Field("u_flag", "boolean", "Flag"),
+        Field("u_ts", "glide_date_time", "Timestamp"),
+    ])
+    return define(t)

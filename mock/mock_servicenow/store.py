@@ -1,0 +1,184 @@
+"""DuckDB-backed record store, one physical table per hierarchy root.
+
+Every physical table carries a hidden sys_class_name column, so non-extendable
+tables and hierarchies are queried the same way. Metadata tables are written
+as ordinary records, generated from the registry.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import secrets
+import threading
+from typing import Any, Iterable
+
+import duckdb
+
+from . import registry
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC).replace(tzinfo=None, microsecond=0)
+
+
+def stable_id(*parts: str) -> str:
+    return hashlib.md5(":".join(parts).encode()).hexdigest()
+
+
+def new_id() -> str:
+    return secrets.token_hex(16)
+
+
+def q(ident: str) -> str:
+    return '"' + ident.replace('"', '""') + '"'
+
+
+class Store:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.con: duckdb.DuckDBPyConnection | None = None
+        self.reset()
+
+    # ---------------------------------------------------------------- setup
+    def reset(self, seed: bool = True) -> None:
+        from . import seed as seed_mod
+
+        with self.lock:
+            for name in [n for n in registry.TABLES if n.startswith("u_synth_")]:
+                del registry.TABLES[name]
+            if self.con is not None:
+                self.con.close()
+            self.con = duckdb.connect()
+            for t in list(registry.TABLES.values()):
+                if t.super_class is None:
+                    self._create_physical(t.name)
+            for name in list(registry.TABLES):
+                self.register_metadata(name)
+            if seed:
+                seed_mod.load(self)
+
+    def _create_physical(self, root_name: str) -> None:
+        cols = registry.hierarchy_fields(root_name)
+        ddl = [f"{q(f.name)} {registry.STORAGE[f.internal_type]}" for f in cols.values()]
+        if "sys_class_name" not in cols:
+            ddl.append('"sys_class_name" VARCHAR')
+        self.con.execute(f"CREATE TABLE {q(registry.physical_table(root_name))} ({', '.join(ddl)})")
+
+    def add_table(self, table: registry.Table) -> None:
+        """Register a table defined at runtime (synthetic scale tables)."""
+        with self.lock:
+            self._create_physical(table.name)
+            self.register_metadata(table.name)
+
+    def register_metadata(self, name: str) -> None:
+        t = registry.TABLES[name]
+        self.insert("sys_db_object", {
+            "sys_id": stable_id("sys_db_object", name),
+            "name": name,
+            "label": t.label,
+            "super_class": stable_id("sys_db_object", t.super_class) if t.super_class else None,
+            "is_extendable": t.extendable,
+        }, user="system")
+        # the collection row describes the table itself
+        self.insert("sys_dictionary", {
+            "sys_id": stable_id("sys_dictionary", name, ""),
+            "name": name, "element": None, "column_label": t.label,
+            "internal_type": "collection", "max_length": 40,
+            "read_only": False, "mandatory": False, "display": False, "active": True,
+        }, user="system")
+        for f in t.fields:  # own fields only, as on an instance
+            self.insert("sys_dictionary", {
+                "sys_id": stable_id("sys_dictionary", name, f.name),
+                "name": name, "element": f.name, "column_label": f.label or f.name,
+                "internal_type": f.internal_type, "reference": f.reference,
+                "max_length": f.max_length, "read_only": f.read_only,
+                "mandatory": f.mandatory, "display": f.display, "active": True,
+            }, user="system")
+            for seq, (value, label) in enumerate(f.choices):
+                self.insert("sys_choice", {
+                    "sys_id": stable_id("sys_choice", name, f.name, value),
+                    "name": name, "element": f.name, "value": value, "label": label,
+                    "sequence": seq * 10, "inactive": False, "language": "en",
+                }, user="system")
+
+    # ---------------------------------------------------------------- writes
+    def insert(self, table: str, values: dict[str, Any], user: str = "admin") -> str:
+        fmap = registry.field_map(table)
+        row = {k: v for k, v in values.items() if k in fmap}
+        ts = row.get("sys_created_on") or now()
+        row.setdefault("sys_id", new_id())
+        row.setdefault("sys_created_on", ts)
+        row.setdefault("sys_updated_on", ts)
+        row.setdefault("sys_created_by", user)
+        row.setdefault("sys_updated_by", user)
+        row.setdefault("sys_mod_count", 0)
+        row["sys_class_name"] = table
+        cols = list(row)
+        with self.lock:
+            self.con.execute(
+                f"INSERT INTO {q(registry.physical_table(table))} ({', '.join(map(q, cols))}) "
+                f"VALUES ({', '.join('?' for _ in cols)})",
+                [row[c] for c in cols],
+            )
+        return row["sys_id"]
+
+    def update(self, table: str, sys_id: str, values: dict[str, Any], user: str = "admin") -> None:
+        values = dict(values)
+        values["sys_updated_on"] = now()
+        values["sys_updated_by"] = user
+        sets = ", ".join(f"{q(c)} = ?" for c in values)
+        with self.lock:
+            self.con.execute(
+                f"UPDATE {q(registry.physical_table(table))} SET {sets}, sys_mod_count = sys_mod_count + 1 "
+                f"WHERE sys_id = ?",
+                [*values.values(), sys_id],
+            )
+
+    def delete(self, table: str, sys_id: str) -> None:
+        with self.lock:
+            self.con.execute(f"DELETE FROM {q(registry.physical_table(table))} WHERE sys_id = ?", [sys_id])
+
+    # ---------------------------------------------------------------- reads
+    def class_filter(self, table: str) -> tuple[str, list[Any]]:
+        classes = registry.descendants(table)
+        return f"sys_class_name IN ({', '.join('?' for _ in classes)})", classes
+
+    def select(self, table: str, where: str = "TRUE", params: Iterable[Any] = (),
+               order: str = "sys_id", limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        cf, cp = self.class_filter(table)
+        sql = f"SELECT * FROM {q(registry.physical_table(table))} WHERE {cf} AND ({where}) ORDER BY {order}"
+        args = [*cp, *params]
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            args += [limit, offset]
+        with self.lock:
+            cur = self.con.execute(sql, args)
+            names = [d[0] for d in cur.description]
+            return [dict(zip(names, r)) for r in cur.fetchall()]
+
+    def count(self, table: str, where: str = "TRUE", params: Iterable[Any] = ()) -> int:
+        cf, cp = self.class_filter(table)
+        with self.lock:
+            return self.con.execute(
+                f"SELECT count(*) FROM {q(registry.physical_table(table))} WHERE {cf} AND ({where})",
+                [*cp, *params],
+            ).fetchone()[0]
+
+    def get(self, table: str, sys_id: str) -> dict[str, Any] | None:
+        rows = self.select(table, "sys_id = ?", [sys_id], limit=1)
+        return rows[0] if rows else None
+
+    def displays(self, table: str, ids: set[str]) -> dict[str, str]:
+        """sys_id -> display value for a referenced table, in one query."""
+        ids = {i for i in ids if i}
+        if not ids or registry.get(table) is None:
+            return {}
+        dfield = registry.display_field(table)
+        with self.lock:
+            rows = self.con.execute(
+                f"SELECT sys_id, {q(dfield)} FROM {q(registry.physical_table(table))} "
+                f"WHERE sys_id IN ({', '.join('?' for _ in ids)})",
+                list(ids),
+            ).fetchall()
+        return {r[0]: "" if r[1] is None else str(r[1]) for r in rows}
