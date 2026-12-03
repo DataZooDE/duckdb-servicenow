@@ -1,0 +1,110 @@
+# name: test/sql/mock/scan.test
+# description: servicenow_scan: keyset paging, projection, display mode, typed decoding, NULLs
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_URL}' AS sn (TYPE servicenow, SECRET 'sn');
+
+# a hierarchy root returns the rows of its children too
+query II
+SELECT (SELECT count(*) FROM sn.incident), (SELECT count(*) FROM sn.task);
+----
+60	90
+
+# typed decoding of one seeded record
+query IIIIIIIII
+SELECT number, state.value, state.display, state.link IS NULL, priority.value, priority.display, active, opened_at,
+       business_duration
+FROM sn.incident WHERE number = 'INC0010001';
+----
+INC0010001	6	Resolved	true	4	4 - Low	false	2026-01-01 12:33:00+00	4 days 13:29:53
+
+query III
+SELECT caller_id.value, caller_id.display, caller_id.link = '${SERVICENOW_MOCK_URL}/api/now/table/sys_user/' || caller_id.value
+FROM sn.incident WHERE number = 'INC0010001';
+----
+bdd640fb06671ad11c80317fa3b1799d	Anna Schmidt	true
+
+# empty on the wire is NULL in DuckDB, for strings, references and date-times alike
+query IIII
+SELECT u_sap_equipment IS NULL, closed_at IS NULL, watch_list IS NULL, sys_mod_count
+FROM sn.incident WHERE number = 'INC0010001';
+----
+true	true	true	0
+
+query II
+SELECT count(*) FILTER (WHERE assigned_to IS NULL), count(*) FILTER (WHERE state.value = '7') FROM sn.incident;
+----
+15	17
+
+query III
+SELECT price.amount, price.currency IS NULL, quantity FROM sn.sc_req_item WHERE number = 'RITM0010001';
+----
+1135.1300	true	2
+
+# keyset pagination over 10k rows: every row once, never sysparm_offset
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_scan", "rows": 10000}');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query III
+SELECT count(*), count(DISTINCT sys_id), sum(u_value) FROM sn.u_synth_scan;
+----
+10000	10000	4995000
+
+query III
+SELECT count(*) >= 10,
+       bool_and(e->>'$.args.sysparm_offset' IS NULL),
+       bool_and(e->>'$.args.sysparm_query' LIKE '%ORDERBYsys_id')
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/u_synth_scan';
+----
+true	true	true
+
+# projection: only the read columns (plus sys_id for the keyset) are requested; no struct -> raw values
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT u_name FROM sn.u_synth_scan;
+
+query II
+SELECT DISTINCT e->>'$.args.sysparm_fields', e->>'$.args.sysparm_display_value'
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/u_synth_scan';
+----
+u_name,sys_id	false
+
+# a whole STRUCT column needs both value and display
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT priority FROM sn.incident;
+
+query I
+SELECT DISTINCT e->>'$.args.sysparm_display_value'
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/incident';
+----
+all
+
+statement ok
+DETACH sn;

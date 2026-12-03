@@ -3,6 +3,7 @@
 // lookup. Shape follows duckdb-sharepoint's catalog, which compiles against both DuckDB lines.
 #include "sn_catalog.hpp"
 #include "sn_meta.hpp"
+#include "sn_scan.hpp"
 #include "sn_secret.hpp"
 #include "sn_url.hpp"
 
@@ -62,17 +63,14 @@ struct AttachConfig {
 
 class SnSchema;
 
-unique_ptr<GlobalTableFunctionState> PendingInit(ClientContext &, TableFunctionInitInput &) {
-	throw NotImplementedException("reading ServiceNow tables is not implemented yet");
-}
-void PendingScan(ClientContext &, TableFunctionInput &, DataChunk &) {
-}
 
 // --- Table: one ServiceNow table, typed from its dictionary ------------------------------------
 class SnTable : public TableCatalogEntry {
 public:
-	SnTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, TableSchema sn_p)
+	SnTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, TableSchema sn_p,
+	        const Credentials &creds_p)
 	    : SnTable(catalog, schema, info, info.columns.Copy(), std::move(sn_p)) {
+		creds = creds_p;
 	}
 
 	// Pure in 2.0; a non-virtual member of the base before.
@@ -82,17 +80,16 @@ public:
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &, column_t) override {
 		return nullptr;
 	}
-	TableFunction GetScanFunction(ClientContext &, unique_ptr<FunctionData> &bind_data) override {
-		// Binding must succeed (DESCRIBE binds a scan); executing is not there yet.
-		bind_data = make_uniq<TableFunctionData>();
-		TableFunction fn("servicenow_scan", {}, PendingScan, nullptr, PendingInit);
-		return fn;
+	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
+		bind_data = MakeScanBind(context, creds, sn);
+		return ScanFunction();
 	}
 	TableStorageInfo GetStorageInfo(ClientContext &) override {
 		return TableStorageInfo();
 	}
 
 	TableSchema sn;
+	Credentials creds;
 
 private:
 	SnTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, ColumnList columns, TableSchema sn_p)
@@ -222,7 +219,7 @@ private:
 			for (auto &c : kv.second.columns) {
 				info.columns.AddColumn(ColumnDefinition(duckdb_compat::FunctionName(c.name), LogicalTypeOf(c.kind)));
 			}
-			tables[kv.first] = make_uniq<SnTable>(catalog, *this, info, kv.second);
+			tables[kv.first] = make_uniq<SnTable>(catalog, *this, info, kv.second, config.creds);
 		}
 	}
 

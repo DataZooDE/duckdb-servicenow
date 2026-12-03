@@ -103,6 +103,9 @@ void RegisterSettings(ExtensionLoader &loader) {
 	config.AddExtensionOption("servicenow_ca_cert_file",
 	                          "CA bundle for TLS verification (default: SSL_CERT_FILE, else the system store).",
 	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption("servicenow_page_size",
+	                          "Rows per Table API page (sysparm_limit) for scans; instances cap it at 10000.",
+	                          LogicalType::INTEGER, Value::INTEGER(1000));
 }
 
 static string Field(const KeyValueSecret &kv, const char *key) {
