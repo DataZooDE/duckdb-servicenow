@@ -1,20 +1,28 @@
-"""Flask app: Table API plus /__mock control endpoints."""
+"""Flask app: Table, Aggregate, Batch and OAuth APIs plus /__mock control endpoints."""
 
 from __future__ import annotations
 
+import base64
+import secrets
 import time
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
 
 from flask import Flask, Response, g, jsonify, request
 
-from . import registry, writes
+from . import registry, stats, writes
 from .auth import AuthConfig
 from .query import QueryError, compile_query
 from .serialize import Renderer
 from .store import Store
 
-MAX_LIMIT = 10000
+NOT_FOUND = "Record doesn't exist or ACL restricts the record retrieval"
+
+
+class Abort(Exception):
+    def __init__(self, response: Response) -> None:
+        self.response = response
 
 
 def envelope(status: int, message: str, detail: str | None = None) -> Response:
@@ -27,27 +35,81 @@ def _truthy(v: str | None) -> bool:
     return (v or "").lower() == "true"
 
 
+@dataclass
+class Control:
+    """Everything a test can configure; cleared by /__mock/reset."""
+    max_limit: int = 10000
+    token_ttl: int = 1800
+    clients: dict[str, str] = field(default_factory=lambda: {"mock-client": "mock-secret"})
+    client_users: dict[str, str] = field(default_factory=lambda: {"mock-client": "admin"})
+    refresh: dict[str, tuple[str, str]] = field(default_factory=dict)  # token -> (client, user)
+    rules: list[dict[str, Any]] = field(default_factory=list)
+    acls: list[dict[str, Any]] = field(default_factory=list)
+    faults: list[dict[str, Any]] = field(default_factory=list)
+    log: list[dict[str, Any]] = field(default_factory=list)
+
+
 def create_app() -> Flask:
     app = Flask(__name__)
     app.json.sort_keys = False
     store = Store()
     auth = AuthConfig()
-    log: list[dict[str, Any]] = []
-    app.config.update(store=store, auth=auth, log=log)
+    ctl = Control()
+    app.config.update(store=store, auth=auth, control=ctl)
 
     # ------------------------------------------------------------ plumbing
+    def _fault() -> dict[str, Any] | None:
+        for f in ctl.faults:
+            if f.get("times", 1) <= 0:
+                continue
+            if not request.path.startswith(f.get("path", "/")):
+                continue
+            if f.get("method") and f["method"].upper() != request.method:
+                continue
+            f["times"] = f.get("times", 1) - 1
+            return f
+        return None
+
+    def _broken() -> Response:
+        # headers promise a body that never arrives, then the connection closes
+        def stream():
+            yield b'{"result": '
+            raise ConnectionAbortedError("mock fault: connection dropped")
+        resp = Response(stream(), status=200, mimetype="application/json")
+        resp.headers["Content-Length"] = "4096"
+        resp.headers["Connection"] = "close"
+        return resp
+
     @app.before_request
     def _before() -> Response | None:
+        g.drop = False
         if request.path.startswith("/__mock"):
             return None
-        log.append({
+        entry = {
             "ts": time.time(), "method": request.method, "path": request.path,
-            "args": {k: request.args.getlist(k) if len(request.args.getlist(k)) > 1 else request.args[k]
+            "args": {k: (request.args.getlist(k) if len(request.args.getlist(k)) > 1 else request.args[k])
                      for k in request.args},
             "headers": {k: v for k, v in request.headers.items()
-                        if k.lower() in ("user-agent", "x-useragent", "content-type", "accept")},
+                        if k.lower() in ("user-agent", "x-useragent", "content-type", "accept", "x-mock-batch")},
             "body": request.get_data(as_text=True) or None,
-        })
+        }
+        ctl.log.append(entry)
+        g.entry = entry
+        f = _fault()
+        if f:
+            if f.get("delay_ms"):
+                time.sleep(f["delay_ms"] / 1000)
+            if f.get("drop"):
+                if not f.get("apply"):
+                    return _broken()
+                g.drop = True
+            elif f.get("status"):
+                resp = envelope(f["status"], f.get("message", "Mock fault"), f.get("detail"))
+                for k, v in (f.get("headers") or {}).items():
+                    resp.headers[k] = v
+                return resp
+        if request.path == "/oauth_token.do":
+            return None
         g.user = auth.check(request.headers.get("Authorization"))
         if request.path.startswith("/api/") and g.user is None:
             resp = envelope(401, "User Not Authenticated", "Required to provide Auth information")
@@ -55,8 +117,38 @@ def create_app() -> Flask:
             return resp
         return None
 
+    @app.after_request
+    def _after(resp: Response) -> Response:
+        entry = getattr(g, "entry", None)
+        if entry is not None:
+            entry["status"] = resp.status_code
+        if getattr(g, "drop", False):
+            return _broken()
+        return resp
+
+    @app.errorhandler(Abort)
+    def _abort(e: Abort) -> Response:
+        return e.response
+
     def strict() -> bool:
         return request.headers.get("X-Mock-Strict", "true").lower() != "false"
+
+    def check_table(table: str) -> None:
+        if registry.get(table) is None:
+            raise Abort(envelope(400, f"Invalid table {table}"))
+
+    def check_acl(table: str, op: str) -> None:
+        for a in ctl.acls:
+            if a["table"] in registry.ancestors(table) and op in a.get("operations", []):
+                raise Abort(envelope(403, "User Not Authorized", f"ACL denies {op} on {table}"))
+
+    def check_rules(table: str, op: str, sys_id: str) -> None:
+        for r in ctl.rules:
+            if r["table"] not in registry.ancestors(table) or op not in r.get("operations", []):
+                continue
+            cq = compile_query(table, r.get("condition"))
+            if store.count(table, f"sys_id = ? AND ({cq.where})", [sys_id, *cq.params]):
+                raise Abort(envelope(403, "Operation Failed", r.get("message", "Rejected by business rule")))
 
     def renderer(table: str) -> Renderer:
         fields = request.args.get("sysparm_fields")
@@ -67,7 +159,7 @@ def create_app() -> Flask:
             fields=[f.strip() for f in fields.split(",") if f.strip()] if fields else None,
         )
 
-    def link_header(table: str, limit: int, offset: int, total: int) -> str:
+    def link_header(limit: int, offset: int, total: int) -> str:
         def url(off: int) -> str:
             args = {k: v for k, v in request.args.items() if k not in ("sysparm_offset", "sysparm_limit")}
             args |= {"sysparm_limit": limit, "sysparm_offset": off}
@@ -81,12 +173,27 @@ def create_app() -> Flask:
         parts.append(f'{url(last)};rel="last"')
         return ",".join(parts)
 
+    def body() -> dict[str, Any]:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise Abort(envelope(400, "Exception while reading request", "Request body is not a JSON object"))
+        return data
+
+    def prepare(table: str, inserting: bool) -> tuple[dict[str, Any], dict[str, str]]:
+        try:
+            return writes.prepare(store, table, body(), inserting=inserting,
+                                  input_display=_truthy(request.args.get("sysparm_input_display_value")))
+        except QueryError as e:
+            if strict():
+                raise Abort(envelope(400, "Invalid value", str(e))) from None
+            return {}, {}
+
     # ------------------------------------------------------------ table api
     @app.get("/api/now/table/<table>")
     @app.get("/api/now/v2/table/<table>")
     def table_list(table: str) -> Response:
-        if registry.get(table) is None:
-            return envelope(400, f"Invalid table {table}")
+        check_table(table)
+        check_acl(table, "read")
         try:
             cq = compile_query(table, request.args.get("sysparm_query"))
         except QueryError as e:
@@ -94,62 +201,45 @@ def create_app() -> Flask:
                 return envelope(400, "Invalid query", str(e))
             cq = compile_query(table, None)
         try:
-            limit = min(int(request.args.get("sysparm_limit", MAX_LIMIT)), MAX_LIMIT)
+            limit = min(int(request.args.get("sysparm_limit", ctl.max_limit)), ctl.max_limit)
             offset = int(request.args.get("sysparm_offset", 0))
         except ValueError:
             return envelope(400, "Invalid sysparm_limit or sysparm_offset")
         rows = store.select(table, cq.where, cq.params, cq.order_sql(), limit, offset)
         resp = jsonify({"result": renderer(table).render(rows)})
-        need_total = not _truthy(request.args.get("sysparm_no_count"))
-        total = store.count(table, cq.where, cq.params) if need_total else None
+        total = None if _truthy(request.args.get("sysparm_no_count")) else store.count(table, cq.where, cq.params)
         if total is not None:
             resp.headers["X-Total-Count"] = str(total)
         if not _truthy(request.args.get("sysparm_suppress_pagination_header")):
             known = total if total is not None else offset + len(rows) + (1 if len(rows) == limit else 0)
-            resp.headers["Link"] = link_header(table, max(limit, 1), offset, known)
+            resp.headers["Link"] = link_header(max(limit, 1), offset, known)
         return resp
 
     @app.get("/api/now/table/<table>/<sys_id>")
     @app.get("/api/now/v2/table/<table>/<sys_id>")
     def table_get(table: str, sys_id: str) -> Response:
-        if registry.get(table) is None:
-            return envelope(400, f"Invalid table {table}")
+        check_table(table)
+        check_acl(table, "read")
         row = store.get(table, sys_id)
         if row is None:
-            return envelope(404, "No Record found", "Record doesn't exist or ACL restricts the record retrieval")
+            return envelope(404, "No Record found", NOT_FOUND)
         return jsonify({"result": renderer(table).render([row])[0]})
-
-    def body() -> dict[str, Any] | Response:
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return envelope(400, "Exception while reading request", "Request body is not a JSON object")
-        return data
-
-    def input_display() -> bool:
-        return _truthy(request.args.get("sysparm_input_display_value"))
 
     @app.post("/api/now/table/<table>")
     @app.post("/api/now/v2/table/<table>")
     def table_insert(table: str) -> Response:
-        if registry.get(table) is None:
-            return envelope(400, f"Invalid table {table}")
-        data = body()
-        if isinstance(data, Response):
-            return data
-        try:
-            values, journals = writes.prepare(store, table, data, inserting=True, input_display=input_display())
-        except QueryError as e:
-            if strict():
-                return envelope(400, "Invalid value", str(e))
-            values, journals = {}, {}
-        with store.lock:
+        check_table(table)
+        check_acl(table, "create")
+        values, journals = prepare(table, inserting=True)
+        with store.txn():
             if "sys_id" in values and store.get(registry.root(table), values["sys_id"]) is not None:
-                return envelope(403, "Operation Failed", "Error during insert of {} (duplicate sys_id)".format(table))
+                raise Abort(envelope(403, "Operation Failed", f"Error during insert of {table} (duplicate sys_id)"))
             number = store.next_number(table)
-            if number and "number" in registry.field_map(table):
+            if number:
                 values["number"] = number
             sys_id = store.insert(table, values, user=g.user)
             writes.write_journals(store, table, sys_id, journals, g.user)
+            check_rules(table, "insert", sys_id)
         resp = jsonify({"result": renderer(table).render([store.get(table, sys_id)])[0]})
         resp.status_code = 201
         resp.headers["Location"] = f"{request.host_url.rstrip('/')}/api/now/table/{table}/{sys_id}"
@@ -158,55 +248,149 @@ def create_app() -> Flask:
     @app.route("/api/now/table/<table>/<sys_id>", methods=["PATCH", "PUT"])
     @app.route("/api/now/v2/table/<table>/<sys_id>", methods=["PATCH", "PUT"])
     def table_update(table: str, sys_id: str) -> Response:
-        if registry.get(table) is None:
-            return envelope(400, f"Invalid table {table}")
-        data = body()
-        if isinstance(data, Response):
-            return data
+        check_table(table)
+        check_acl(table, "write")
         row = store.get(table, sys_id)
         if row is None:
-            return envelope(404, "No Record found", "Record doesn't exist or ACL restricts the record retrieval")
+            return envelope(404, "No Record found", NOT_FOUND)
         cls = row["sys_class_name"]
-        try:
-            values, journals = writes.prepare(store, cls, data, inserting=False, input_display=input_display())
-        except QueryError as e:
-            if strict():
-                return envelope(400, "Invalid value", str(e))
-            values, journals = {}, {}
-        with store.lock:
+        values, journals = prepare(cls, inserting=False)
+        with store.txn():
             if values or journals:
                 store.update(cls, sys_id, values, user=g.user)
             writes.write_journals(store, cls, sys_id, journals, g.user)
+            check_rules(cls, "update", sys_id)
         return jsonify({"result": renderer(table).render([store.get(table, sys_id)])[0]})
 
     @app.delete("/api/now/table/<table>/<sys_id>")
     @app.delete("/api/now/v2/table/<table>/<sys_id>")
     def table_delete(table: str, sys_id: str) -> Response:
-        if registry.get(table) is None:
-            return envelope(400, f"Invalid table {table}")
-        with store.lock:
+        check_table(table)
+        check_acl(table, "delete")
+        with store.txn():
             row = store.get(table, sys_id)
             if row is None:
-                return envelope(404, "No Record found", "Record doesn't exist or ACL restricts the record retrieval")
+                raise Abort(envelope(404, "No Record found", NOT_FOUND))
+            check_rules(row["sys_class_name"], "delete", sys_id)
             store.delete(table, sys_id)
             store.insert("sys_audit_delete", {"tablename": row["sys_class_name"], "documentkey": sys_id}, user=g.user)
         return Response(status=204)
+
+    # ------------------------------------------------------------ aggregate api
+    @app.get("/api/now/stats/<table>")
+    @app.get("/api/now/v1/stats/<table>")
+    def stats_api(table: str) -> Response:
+        check_table(table)
+        check_acl(table, "read")
+        try:
+            return jsonify({"result": stats.run(store, table, request.args)})
+        except QueryError as e:
+            return envelope(400, "Invalid aggregate request", str(e))
+
+    # ------------------------------------------------------------ batch api
+    @app.post("/api/now/v1/batch")
+    @app.post("/api/now/batch")
+    def batch_api() -> Response:
+        req = request.get_json(silent=True) or {}
+        client = app.test_client()
+        served = []
+        for sub in req.get("rest_requests", []):
+            headers = {h["name"]: h["value"] for h in sub.get("headers", [])}
+            headers["Authorization"] = request.headers.get("Authorization", "")
+            headers["X-Mock-Batch"] = str(req.get("batch_request_id", ""))
+            data = base64.b64decode(sub["body"]) if sub.get("body") else None
+            t0 = time.monotonic()
+            r = client.open(sub["url"], method=sub.get("method", "GET"), headers=headers, data=data)
+            served.append({
+                "id": sub.get("id"), "status_code": r.status_code, "status_text": r.status.partition(" ")[2],
+                "headers": [{"name": k, "value": v} for k, v in r.headers.items()],
+                "body": base64.b64encode(r.get_data()).decode() if r.get_data() else "",
+                "execution_time": int((time.monotonic() - t0) * 1000),
+            })
+        return jsonify({"batch_request_id": req.get("batch_request_id"), "serviced_requests": served,
+                        "unserviced_requests": []})
+
+    # ------------------------------------------------------------ oauth
+    def _token_response(client_id: str, user: str) -> Response:
+        access = auth.issue(user, ttl=ctl.token_ttl)
+        refresh = secrets.token_urlsafe(32)
+        ctl.refresh[refresh] = (client_id, user)
+        return jsonify({"access_token": access, "refresh_token": refresh, "scope": "useraccount",
+                        "token_type": "Bearer", "expires_in": ctl.token_ttl})
+
+    def _oauth_error(status: int, error: str, desc: str) -> Response:
+        resp = jsonify({"error": error, "error_description": desc})
+        resp.status_code = status
+        return resp
+
+    @app.post("/oauth_token.do")
+    def oauth_token() -> Response:
+        f = request.form
+        client_id = f.get("client_id", "")
+        if ctl.clients.get(client_id) != f.get("client_secret") or not client_id:
+            return _oauth_error(401, "access_denied", "Client authentication failed")
+        grant = f.get("grant_type")
+        if grant == "password":
+            if auth.users.get(f.get("username", "")) != f.get("password") or not f.get("username"):
+                return _oauth_error(401, "access_denied", "Invalid user credentials")
+            return _token_response(client_id, f["username"])
+        if grant == "client_credentials":
+            return _token_response(client_id, ctl.client_users.get(client_id, "admin"))
+        if grant == "refresh_token":
+            entry = ctl.refresh.pop(f.get("refresh_token", ""), None)
+            if entry is None or entry[0] != client_id:
+                return _oauth_error(401, "access_denied", "Invalid refresh token")
+            return _token_response(client_id, entry[1])
+        return _oauth_error(400, "unsupported_grant_type", f"Grant type {grant} is not supported by the mock")
 
     # ------------------------------------------------------------ control
     @app.post("/__mock/reset")
     def mock_reset() -> Response:
         store.reset()
-        log.clear()
         auth.tokens.clear()
+        fresh = Control()
+        for k in fresh.__dataclass_fields__:
+            setattr(ctl, k, getattr(fresh, k))
         return jsonify({"ok": True})
 
     @app.get("/__mock/requests")
     def mock_requests() -> Response:
-        return jsonify(log)
+        return jsonify(ctl.log)
 
     @app.delete("/__mock/requests")
     def mock_requests_clear() -> Response:
-        log.clear()
+        ctl.log.clear()
         return jsonify({"ok": True})
+
+    @app.post("/__mock/config")
+    def mock_config() -> Response:
+        for k, v in (request.get_json() or {}).items():
+            if k in ("max_limit", "token_ttl"):
+                setattr(ctl, k, int(v))
+        return jsonify({"ok": True})
+
+    @app.post("/__mock/rules")
+    def mock_rules() -> Response:
+        ctl.rules = list(request.get_json() or [])
+        return jsonify({"ok": True})
+
+    @app.post("/__mock/acls")
+    def mock_acls() -> Response:
+        ctl.acls = list(request.get_json() or [])
+        return jsonify({"ok": True})
+
+    @app.post("/__mock/faults")
+    def mock_faults() -> Response:
+        ctl.faults = [dict(f) for f in (request.get_json() or [])]
+        return jsonify({"ok": True})
+
+    @app.post("/__mock/synthetic")
+    def mock_synthetic() -> Response:
+        spec = request.get_json() or {}
+        name = spec.get("name", "")
+        if not name.startswith("u_synth_"):
+            return envelope(400, "Synthetic table names must start with u_synth_")
+        store.add_synthetic(name, int(spec.get("rows", 1000)), float(spec.get("skew", 0.0)))
+        return jsonify({"ok": True, "name": name})
 
     return app

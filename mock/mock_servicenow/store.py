@@ -7,6 +7,7 @@ as ordinary records, generated from the registry.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import secrets
@@ -38,15 +39,25 @@ class Store:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.con: duckdb.DuckDBPyConnection | None = None
+        self._snapshot: list[str] = []
         self.reset()
 
     # ---------------------------------------------------------------- setup
     def reset(self, seed: bool = True) -> None:
+        """Restore the seeded state. The first call builds it; later calls copy a snapshot."""
         from . import seed as seed_mod
 
         with self.lock:
             for name in [n for n in registry.TABLES if n.startswith("u_synth_")]:
                 del registry.TABLES[name]
+            if self.con is not None and seed and self._snapshot:
+                tables = [r[0] for r in self.con.execute(
+                    "SELECT table_name FROM duckdb_tables() WHERE database_name = 'memory'").fetchall()]
+                for t in tables:
+                    self.con.execute(f"DROP TABLE memory.main.{q(t)}")
+                for t in self._snapshot:
+                    self.con.execute(f"CREATE TABLE memory.main.{q(t)} AS SELECT * FROM snap.main.{q(t)}")
+                return
             if self.con is not None:
                 self.con.close()
             self.con = duckdb.connect()
@@ -57,6 +68,11 @@ class Store:
                 self.register_metadata(name)
             if seed:
                 seed_mod.load(self)
+                self.con.execute("ATTACH ':memory:' AS snap")
+                self._snapshot = [r[0] for r in self.con.execute(
+                    "SELECT table_name FROM duckdb_tables() WHERE database_name = 'memory'").fetchall()]
+                for t in self._snapshot:
+                    self.con.execute(f"CREATE TABLE snap.main.{q(t)} AS SELECT * FROM memory.main.{q(t)}")
 
     def _create_physical(self, root_name: str) -> None:
         cols = registry.hierarchy_fields(root_name)
@@ -101,6 +117,37 @@ class Store:
                     "name": name, "element": f.name, "value": value, "label": label,
                     "sequence": seq * 10, "inactive": False, "language": "en",
                 }, user="system")
+
+    @contextlib.contextmanager
+    def txn(self):
+        """All-or-nothing unit for one API write (used for business-rule aborts)."""
+        with self.lock:
+            self.con.execute("BEGIN TRANSACTION")
+            try:
+                yield
+            except BaseException:
+                self.con.execute("ROLLBACK")
+                raise
+            self.con.execute("COMMIT")
+
+    def add_synthetic(self, name: str, rows: int, skew: float = 0.0) -> None:
+        with self.lock:
+            if name in registry.TABLES:
+                self.con.execute(f"DROP TABLE IF EXISTS {q(registry.physical_table(name))}")
+            t = registry.define_synthetic(name)
+            self._create_physical(t.name)
+            self.register_metadata(t.name)
+            self.con.execute(f"""
+                INSERT INTO {q(registry.physical_table(name))}
+                  (sys_id, sys_created_on, sys_created_by, sys_updated_on, sys_updated_by, sys_mod_count,
+                   sys_class_name, u_name, u_value, u_amount, u_flag, u_ts)
+                SELECT CASE WHEN hash(i, 'skew') % 1000000 < ? * 1000000
+                            THEN '0000' || substr(md5(? || i::VARCHAR), 5) ELSE md5(? || i::VARCHAR) END,
+                       TIMESTAMP '2025-01-01' + to_seconds(i), 'system',
+                       TIMESTAMP '2025-01-01' + to_seconds(i), 'system', 0, ?,
+                       'row ' || i, (i % 1000)::INTEGER, (i % 997) * 1.5, i % 2 = 0,
+                       TIMESTAMP '2025-01-01' + to_seconds(i * 7)
+                FROM range(?) t(i)""", [skew, name, name, name, rows])
 
     # ---------------------------------------------------------------- writes
     def insert(self, table: str, values: dict[str, Any], user: str = "admin") -> str:
