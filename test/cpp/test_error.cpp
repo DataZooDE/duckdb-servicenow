@@ -55,3 +55,14 @@ TEST_CASE("long bodies are truncated in messages", "[error]") {
 	auto e = ParseError(500, std::string(1000, 'x'));
 	REQUIRE(e.message.size() <= 220);
 }
+
+TEST_CASE("retry delay honours Retry-After, else exponential backoff with a cap", "[error]") {
+	REQUIRE(RetryDelayMs("0", 0) == 0);
+	REQUIRE(RetryDelayMs("2", 5) == 2000);
+	REQUIRE(RetryDelayMs("", 0) == 500);
+	REQUIRE(RetryDelayMs("", 1) == 1000);
+	REQUIRE(RetryDelayMs("", 3) == 4000);
+	REQUIRE(RetryDelayMs("", 20) == 30000);
+	REQUIRE(RetryDelayMs("junk", 0) == 500);
+	REQUIRE(RetryDelayMs("100000", 0) == 60000);
+}

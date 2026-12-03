@@ -1,0 +1,275 @@
+#include "sn_http.hpp"
+
+#include "duckdb_compat.hpp"
+#include "sn_url.hpp"
+#include "sn_version.hpp"
+
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#include "httplib.hpp"
+
+#include "yyjson.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+using namespace duckdb_yyjson; // NOLINT
+
+namespace duckdb {
+namespace servicenow {
+
+namespace {
+
+struct CachedToken {
+	string access_token;
+	std::chrono::steady_clock::time_point expires;
+};
+
+std::mutex token_mutex;
+std::unordered_map<string, CachedToken> token_cache;
+
+string Fingerprint(const Credentials &c) {
+	return c.instance + "|" + c.client_id + "|" + std::to_string(std::hash<string> {}(c.client_secret)) + "|" +
+	       c.oauth_scope;
+}
+
+string EnvOr(const char *name) {
+	auto v = std::getenv(name);
+	return v ? string(v) : string();
+}
+
+bool NoProxyFor(const string &host) {
+	auto list = EnvOr("NO_PROXY") + "," + EnvOr("no_proxy");
+	size_t start = 0;
+	while (start <= list.size()) {
+		auto end = list.find(',', start);
+		auto item = list.substr(start, end == string::npos ? string::npos : end - start);
+		while (!item.empty() && item[0] == ' ') {
+			item.erase(0, 1);
+		}
+		if (!item.empty() && item[0] == '.') {
+			item.erase(0, 1);
+		}
+		if (!item.empty() && (host == item || (host.size() > item.size() &&
+		                                        host.compare(host.size() - item.size(), item.size(), item) == 0 &&
+		                                        host[host.size() - item.size() - 1] == '.'))) {
+			return true;
+		}
+		if (end == string::npos) {
+			break;
+		}
+		start = end + 1;
+	}
+	return false;
+}
+
+unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instance, const string &ca_file) {
+	auto client = make_uniq<duckdb_httplib_openssl::Client>(instance.base.c_str());
+	client->set_follow_location(false);
+	client->set_keep_alive(true);
+	client->set_connection_timeout(30);
+	client->set_read_timeout(300);
+	if (instance.secure) {
+		auto ca = ca_file.empty() ? EnvOr("SSL_CERT_FILE") : ca_file;
+		if (!ca.empty()) {
+			client->set_ca_cert_path(ca.c_str());
+		}
+		auto proxy = EnvOr("HTTPS_PROXY");
+		if (proxy.empty()) {
+			proxy = EnvOr("https_proxy");
+		}
+		if (!proxy.empty() && !NoProxyFor(instance.host)) {
+			auto p = proxy;
+			auto scheme = p.find("://");
+			if (scheme != string::npos) {
+				p = p.substr(scheme + 3);
+			}
+			while (!p.empty() && p.back() == '/') {
+				p.pop_back();
+			}
+			auto at = p.rfind('@');
+			if (at != string::npos) {
+				p = p.substr(at + 1);
+			}
+			auto colon = p.rfind(':');
+			if (colon != string::npos) {
+				client->set_proxy(p.substr(0, colon), std::atoi(p.substr(colon + 1).c_str()));
+			}
+		}
+	}
+	return client;
+}
+
+HttpResponse Convert(const duckdb_httplib_openssl::Result &res) {
+	HttpResponse r;
+	r.status = res->status;
+	r.body = res->body;
+	for (auto &h : res->headers) {
+		auto name = h.first;
+		for (auto &ch : name) {
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		}
+		r.headers[name] = h.second;
+	}
+	return r;
+}
+
+string PathOnlyTarget(const string &target) {
+	auto q = target.find('?');
+	return q == string::npos ? target : target.substr(0, q);
+}
+
+HttpResponse Do(duckdb_httplib_openssl::Client &client, const string &method, const string &target,
+                const string &body, const string &content_type, const duckdb_httplib_openssl::Headers &headers) {
+	duckdb_httplib_openssl::Result res = [&]() {
+		if (method == "GET") {
+			return client.Get(target, headers);
+		} else if (method == "POST") {
+			return client.Post(target, headers, body, content_type);
+		} else if (method == "PATCH") {
+			return client.Patch(target, headers, body, content_type);
+		} else if (method == "PUT") {
+			return client.Put(target, headers, body, content_type);
+		} else if (method == "DELETE") {
+			return client.Delete(target, headers);
+		}
+		throw InvalidInputException("servicenow: unsupported HTTP method " + method);
+	}();
+	if (!res) {
+		throw IOException("ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed: " +
+		                  duckdb_httplib_openssl::to_string(res.error()));
+	}
+	return Convert(res);
+}
+
+string PathOnly(const string &target) {
+	auto q = target.find('?');
+	return q == string::npos ? target : target.substr(0, q);
+}
+
+} // namespace
+
+string SnClient::UserAgent() {
+	return "duckdb-servicenow/" + ServiceNowVersion();
+}
+
+SnClient::SnClient(ClientContext &context_p, Credentials creds_p)
+    : context(context_p), creds(std::move(creds_p)), instance(ResolveInstance(context_p, creds)), max_retries(5) {
+	Value v;
+	if (duckdb_compat::TryGetContextSetting(context, "servicenow_max_retries", v) && !v.IsNull()) {
+		max_retries = IntegerValue::Get(v);
+	}
+	if (duckdb_compat::TryGetContextSetting(context, "servicenow_ca_cert_file", v) && !v.IsNull()) {
+		ca_file = v.ToString();
+	}
+}
+
+HttpResponse SnClient::Exchange(const string &method, const string &target, const string &body,
+                                const string &content_type, const string &authorization) {
+	auto client = MakeClient(instance, ca_file);
+	duckdb_httplib_openssl::Headers headers = {
+	    {"Accept", "application/json"}, {"User-Agent", UserAgent()}, {"X-UserAgent", UserAgent()}};
+	if (!authorization.empty()) {
+		headers.emplace("Authorization", authorization);
+	}
+	for (int attempt = 0;; attempt++) {
+		auto r = Do(*client, method, target, body, content_type, headers);
+		auto kind = ParseError(r.status, "").kind;
+		if ((r.status == 429 || r.status == 502 || r.status == 503 || r.status == 504) && IsRetryable(kind) &&
+		    attempt < max_retries) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(RetryDelayMs(r.Header("retry-after"), attempt)));
+			continue;
+		}
+		return r;
+	}
+}
+
+string SnClient::AuthorizationHeader(bool force_refresh) {
+	if (creds.kind == AuthKind::BASIC) {
+		return "Basic " + duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password);
+	}
+	auto key = Fingerprint(creds);
+	{
+		std::lock_guard<std::mutex> guard(token_mutex);
+		auto it = token_cache.find(key);
+		if (!force_refresh && it != token_cache.end() && it->second.expires > std::chrono::steady_clock::now()) {
+			return "Bearer " + it->second.access_token;
+		}
+	}
+	QueryParams form = {{"grant_type", "client_credentials"},
+	                    {"client_id", creds.client_id},
+	                    {"client_secret", creds.client_secret}};
+	if (!creds.oauth_scope.empty()) {
+		form.emplace_back("scope", creds.oauth_scope);
+	}
+	auto r = Exchange("POST", "/oauth_token.do", QueryString(form), "application/x-www-form-urlencoded", "");
+	if (r.status < 200 || r.status >= 300) {
+		throw IOException(FormatError(ParseError(r.status, r.body), "POST", "/oauth_token.do"));
+	}
+	auto doc = yyjson_read(r.body.data(), r.body.size(), 0);
+	string token;
+	long expires_in = 1800;
+	if (doc) {
+		auto root = yyjson_doc_get_root(doc);
+		auto t = yyjson_obj_get(root, "access_token");
+		if (t && yyjson_is_str(t)) {
+			token = yyjson_get_str(t);
+		}
+		auto e = yyjson_obj_get(root, "expires_in");
+		if (e && yyjson_is_num(e)) {
+			expires_in = static_cast<long>(yyjson_get_num(e));
+		} else if (e && yyjson_is_str(e)) {
+			expires_in = std::atol(yyjson_get_str(e));
+		}
+		yyjson_doc_free(doc);
+	}
+	if (token.empty()) {
+		throw IOException("ServiceNow token response from " + instance.base + "/oauth_token.do has no access_token");
+	}
+	std::lock_guard<std::mutex> guard(token_mutex);
+	// refresh a minute early so a token never expires mid-request
+	token_cache[key] = {token, std::chrono::steady_clock::now() + std::chrono::seconds(expires_in > 120 ? expires_in - 60 : expires_in / 2)};
+	return "Bearer " + token;
+}
+
+HttpResponse SnClient::SendRaw(const string &method, const string &path, const QueryParams &query, const string &body,
+                               const string &content_type) {
+	auto target = query.empty() ? path : path + "?" + QueryString(query);
+	auto r = Exchange(method, target, body, content_type, AuthorizationHeader(false));
+	if (r.status == 401 && creds.kind != AuthKind::BASIC) {
+		r = Exchange(method, target, body, content_type, AuthorizationHeader(true));
+	}
+	return r;
+}
+
+HttpResponse SnClient::Send(const string &method, const string &path, const QueryParams &query,
+                            const string &json_body) {
+	auto r = SendRaw(method, path, query, json_body, "application/json");
+	auto err = ParseError(r.status, r.status >= 200 && r.status < 300 ? "" : r.body);
+	if (r.status < 200 || r.status >= 300) {
+		throw IOException(FormatError(err, method, PathOnly(path)));
+	}
+	// a 200 with an HTML body is a login or hibernation page, not data
+	auto first = r.body.find_first_not_of(" \t\r\n");
+	if (first != string::npos && r.body[first] == '<') {
+		throw IOException(FormatError(ParseError(r.status, r.body), method, PathOnly(path)));
+	}
+	return r;
+}
+
+HttpResponse SnClient::Get(const string &path, const QueryParams &query) {
+	return Send("GET", path, query, "");
+}
+
+HttpResponse PlainHttp(const InstanceUrl &instance, const string &method, const string &target, const string &body) {
+	auto client = MakeClient(instance, "");
+	duckdb_httplib_openssl::Headers headers = {{"Accept", "application/json"},
+	                                           {"User-Agent", SnClient::UserAgent()}};
+	return Do(*client, method, target, body, "application/json", headers);
+}
+
+} // namespace servicenow
+} // namespace duckdb

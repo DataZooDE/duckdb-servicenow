@@ -1,0 +1,155 @@
+#include "sn_secret.hpp"
+
+#include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb_compat.hpp"
+
+#include <stdexcept>
+
+namespace duckdb {
+namespace servicenow {
+
+static constexpr const char *SECRET_TYPE = "servicenow";
+
+static string Opt(CreateSecretInput &input, const char *key) {
+	auto it = input.options.find(key);
+	if (it == input.options.end() || it->second.IsNull()) {
+		return "";
+	}
+	return it->second.ToString();
+}
+
+static unique_ptr<KeyValueSecret> NewSecret(CreateSecretInput &input) {
+	auto instance = Opt(input, "instance");
+	if (instance.empty()) {
+		throw InvalidInputException("servicenow: INSTANCE is required");
+	}
+	InstanceUrl url;
+	try {
+		// loopback http is accepted here and re-checked against the setting at use time
+		url = ParseInstance(instance, true);
+	} catch (std::invalid_argument &e) {
+		throw InvalidInputException(e.what());
+	}
+	auto result = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+	result->secret_map["instance"] = Value(url.base);
+	return result;
+}
+
+static void Require(CreateSecretInput &input, const char *key, const char *label) {
+	if (Opt(input, key).empty()) {
+		// concatenated, not %s: DuckDB 2.0 quotes formatted string arguments
+		throw InvalidInputException(string("servicenow: ") + label + " is required for provider " + input.provider);
+	}
+}
+
+static unique_ptr<BaseSecret> CreateBasic(ClientContext &, CreateSecretInput &input) {
+	Require(input, "username", "USERNAME");
+	Require(input, "password", "PASSWORD");
+	auto result = NewSecret(input);
+	result->secret_map["username"] = Value(Opt(input, "username"));
+	result->secret_map["password"] = Value(Opt(input, "password"));
+	result->redact_keys.insert("password");
+	return std::move(result);
+}
+
+static unique_ptr<BaseSecret> CreateClientCredentials(ClientContext &, CreateSecretInput &input) {
+	Require(input, "client_id", "CLIENT_ID");
+	Require(input, "client_secret", "CLIENT_SECRET");
+	auto result = NewSecret(input);
+	result->secret_map["client_id"] = Value(Opt(input, "client_id"));
+	result->secret_map["client_secret"] = Value(Opt(input, "client_secret"));
+	auto scope = Opt(input, "oauth_scope");
+	if (!scope.empty()) {
+		result->secret_map["oauth_scope"] = Value(scope);
+	}
+	result->redact_keys.insert("client_secret");
+	return std::move(result);
+}
+
+void RegisterSecrets(ExtensionLoader &loader) {
+	SecretType type;
+	type.name = SECRET_TYPE;
+	type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+	type.default_provider = "basic";
+	loader.RegisterSecretType(type);
+
+	CreateSecretFunction basic = {SECRET_TYPE, "basic", CreateBasic, {}};
+	basic.named_parameters["instance"] = LogicalType::VARCHAR;
+	basic.named_parameters["username"] = LogicalType::VARCHAR;
+	basic.named_parameters["password"] = LogicalType::VARCHAR;
+	loader.RegisterFunction(basic);
+
+	CreateSecretFunction cc = {SECRET_TYPE, "oauth_client_credentials", CreateClientCredentials, {}};
+	cc.named_parameters["instance"] = LogicalType::VARCHAR;
+	cc.named_parameters["client_id"] = LogicalType::VARCHAR;
+	cc.named_parameters["client_secret"] = LogicalType::VARCHAR;
+	// never `scope`: DuckDB reserves SCOPE for the secret's path scope
+	cc.named_parameters["oauth_scope"] = LogicalType::VARCHAR;
+	loader.RegisterFunction(cc);
+}
+
+void RegisterSettings(ExtensionLoader &loader) {
+	auto &config = loader.GetDatabaseInstance().config;
+	config.AddExtensionOption("servicenow_allow_insecure_loopback",
+	                          "Allow http:// instance URLs on 127.0.0.1/localhost (test mocks only).",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption("servicenow_max_retries",
+	                          "Retries for 429/502/503/504 responses before a request fails.", LogicalType::INTEGER,
+	                          Value::INTEGER(5));
+	config.AddExtensionOption("servicenow_ca_cert_file",
+	                          "CA bundle for TLS verification (default: SSL_CERT_FILE, else the system store).",
+	                          LogicalType::VARCHAR, Value(""));
+}
+
+static string Field(const KeyValueSecret &kv, const char *key) {
+	Value v;
+	if (kv.TryGetValue(key, v) && !v.IsNull()) {
+		return v.ToString();
+	}
+	return "";
+}
+
+Credentials ResolveCredentials(ClientContext &context, const string &secret_name) {
+	auto &manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	auto entry = manager.GetSecretByName(transaction, secret_name);
+	if (!entry || !entry->secret || entry->secret->GetType() != SECRET_TYPE) {
+		throw InvalidInputException("servicenow: no secret named '" + secret_name + "' of TYPE servicenow");
+	}
+	auto &kv = dynamic_cast<const KeyValueSecret &>(*entry->secret);
+	Credentials c;
+	c.secret_name = secret_name;
+	c.instance = Field(kv, "instance");
+	if (kv.GetProvider() == "oauth_client_credentials") {
+		c.kind = AuthKind::OAUTH_CLIENT_CREDENTIALS;
+	}
+	c.username = Field(kv, "username");
+	c.password = Field(kv, "password");
+	c.client_id = Field(kv, "client_id");
+	c.client_secret = Field(kv, "client_secret");
+	c.oauth_scope = Field(kv, "oauth_scope");
+	return c;
+}
+
+bool AllowInsecureLoopback(ClientContext &context) {
+	Value v;
+	if (duckdb_compat::TryGetContextSetting(context, "servicenow_allow_insecure_loopback", v) && !v.IsNull()) {
+		return BooleanValue::Get(v);
+	}
+	return false;
+}
+
+InstanceUrl ResolveInstance(ClientContext &context, const Credentials &creds) {
+	try {
+		return ParseInstance(creds.instance, AllowInsecureLoopback(context));
+	} catch (std::invalid_argument &e) {
+		throw InvalidInputException(e.what());
+	}
+}
+
+} // namespace servicenow
+} // namespace duckdb

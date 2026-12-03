@@ -2,6 +2,8 @@
 
 #include "servicenow_extension.hpp"
 #include "sn_version.hpp"
+#include "sn_functions.hpp"
+#include "sn_secret.hpp"
 
 #include "datazoo_banner_duckdb.hpp"
 
@@ -52,6 +54,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 		info.descriptions.push_back(std::move(d));
 		loader.RegisterFunction(std::move(info));
 	}
+
+	servicenow::RegisterSettings(loader);
+	servicenow::RegisterSecrets(loader);
+	servicenow::RegisterPing(loader);
+	servicenow::RegisterMockHelper(loader);
 
 	datazoo::RegisterBannerOption(loader);
 	// Last, so a load that fails earlier never advertises itself.

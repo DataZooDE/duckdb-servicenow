@@ -24,5 +24,9 @@ std::string FormatError(const SnError &error, const std::string &method, const s
 
 bool IsRetryable(ErrorKind kind);
 
+//! Milliseconds to wait before retry number `attempt` (0-based): Retry-After seconds if given (max 60 s),
+//! else 500 ms * 2^attempt capped at 30 s.
+long RetryDelayMs(const std::string &retry_after, int attempt);
+
 } // namespace servicenow
 } // namespace duckdb

@@ -1,0 +1,61 @@
+#pragma once
+#include "duckdb.hpp"
+#include "sn_error.hpp"
+#include "sn_secret.hpp"
+
+#include <map>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace servicenow {
+
+using QueryParams = std::vector<std::pair<string, string>>;
+
+struct HttpResponse {
+	int status = 0;
+	string body;
+	std::map<string, string> headers; // lower-cased names
+	string Header(const string &lower_name) const {
+		auto it = headers.find(lower_name);
+		return it == headers.end() ? string() : it->second;
+	}
+};
+
+//! One ServiceNow instance, authenticated. Retries 429/502/503/504 (Retry-After honoured),
+//! refreshes an OAuth token once on 401, and throws IOException with the instance's own
+//! error text on any other non-2xx answer.
+class SnClient {
+public:
+	SnClient(ClientContext &context, Credentials creds);
+
+	HttpResponse Get(const string &path, const QueryParams &query = {});
+	HttpResponse Send(const string &method, const string &path, const QueryParams &query, const string &json_body);
+
+	//! Like Send but returns non-2xx responses instead of throwing (retries still apply).
+	HttpResponse SendRaw(const string &method, const string &path, const QueryParams &query,
+	                     const string &body, const string &content_type);
+
+	const InstanceUrl &Instance() const {
+		return instance;
+	}
+
+	static string UserAgent();
+
+private:
+	string AuthorizationHeader(bool force_refresh);
+	HttpResponse Exchange(const string &method, const string &target, const string &body,
+	                      const string &content_type, const string &authorization);
+
+	ClientContext &context;
+	Credentials creds;
+	InstanceUrl instance;
+	int max_retries;
+	string ca_file;
+};
+
+//! Plain HTTP call without credentials (used by the loopback-only mock helper).
+HttpResponse PlainHttp(const InstanceUrl &instance, const string &method, const string &target, const string &body);
+
+} // namespace servicenow
+} // namespace duckdb

@@ -7,7 +7,7 @@ BUILD="${1:-build/release}"
 GLOB="${2:-test/sql/mock/*}"
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 LOG="$(mktemp)"
-(cd mock && exec uv run --locked mock-servicenow --port "$PORT") >"$LOG" 2>&1 &
+(cd mock && exec uv run --locked python -m mock_servicenow --port "$PORT") >"$LOG" 2>&1 &
 MOCK_PID=$!
 trap 'kill "$MOCK_PID" 2>/dev/null || true; rm -f "$LOG"' EXIT
 for _ in $(seq 1 100); do
