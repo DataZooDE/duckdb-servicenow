@@ -3,13 +3,59 @@
 #include "servicenow_extension.hpp"
 #include "sn_version.hpp"
 
+#include "datazoo_banner_duckdb.hpp"
+
+#ifndef EMSCRIPTEN
+#include "telemetry.hpp"
+#endif
+
 #include "duckdb.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+
+// The version comes from ServiceNowVersionCString(), never a copied literal.
+static const datazoo::BannerInfo SERVICENOW_BANNER {"servicenow", duckdb::servicenow::ServiceNowVersionCString(),
+                                                    "https://github.com/DataZooDE/duckdb-servicenow"};
 
 namespace duckdb {
 
+static void ServiceNowVersionScalar(DataChunk &args, ExpressionState &state, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<string_t>(result)[0] = StringVector::AddString(result, servicenow::ServiceNowVersion());
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
-	// red stub: nothing registered yet
+#ifndef EMSCRIPTEN
+	// Anonymous usage telemetry, as in the sibling DataZoo extensions. Opt out with
+	// `SET servicenow_telemetry_enabled = false` or DATAZOO_DISABLE_TELEMETRY.
+	PostHogTelemetry::Instance().SetAPIKey("phc_t3wwRLtpyEmLHYaZCSszG0MqVr74J6wnCrj9D41zk2t");
+	PostHogTelemetry::Instance().SetProduct("servicenow", servicenow::ServiceNowVersion(), "oss");
+	PostHogTelemetry::Instance().AssociateGroup("deployment", PostHogTelemetry::GetDistinctId());
+	PostHogTelemetry::Instance().CaptureExtensionLoad("servicenow", servicenow::ServiceNowVersion());
+	loader.GetDatabaseInstance().config.AddExtensionOption(
+	    "servicenow_telemetry_enabled", "Enable or disable anonymous usage telemetry for the servicenow extension.",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true), [](ClientContext &, SetScope, Value &parameter) {
+		    PostHogTelemetry::Instance().SetEnabled(BooleanValue::Get(parameter));
+	    });
+#endif
+
+	{
+		CreateScalarFunctionInfo info(
+		    ScalarFunction("servicenow_version", {}, LogicalType::VARCHAR, ServiceNowVersionScalar));
+		FunctionDescription d;
+		d.description = "Returns the version of the loaded servicenow extension.";
+		d.examples = {"SELECT servicenow_version()"};
+		d.categories = {"servicenow", "meta"};
+		info.descriptions.push_back(std::move(d));
+		loader.RegisterFunction(std::move(info));
+	}
+
+	datazoo::RegisterBannerOption(loader);
+	// Last, so a load that fails earlier never advertises itself.
+	datazoo::ShowBanner(SERVICENOW_BANNER);
 }
 
 void ServicenowExtension::Load(ExtensionLoader &loader) {

@@ -4,7 +4,8 @@ namespace duckdb {
 namespace servicenow {
 
 const char *ServiceNowVersionCString() {
-	return ""; // red stub
+	// CalVer YYYY.MM.DD, matching the release tag and the sibling DataZoo extensions.
+	return "2026.12.03";
 }
 
 std::string ServiceNowVersion() {
