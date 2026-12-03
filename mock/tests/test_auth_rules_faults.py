@@ -122,3 +122,17 @@ def test_synthetic_table_large_and_skewed(client, base_url):
     assert sum(r["sys_id"].startswith("0000") for r in rows) >= 8500
     meta = client.get(f"{T}/sys_db_object", params={"sysparm_query": "name=u_synth_big"}).json()["result"]
     assert len(meta) == 1
+
+
+def test_fault_corrupt_rewrites_field_values_in_results(client, base_url):
+    httpx.post(f"{base_url}/__mock/faults", json=[{"path": "/api/now/table/incident", "times": 1,
+                                                   "corrupt": {"opened_at": "not a date"}}]).raise_for_status()
+    raw = client.get(f"{T}/incident", params={"sysparm_limit": 2, "sysparm_fields": "number,opened_at"}).json()
+    assert [r["opened_at"] for r in raw["result"]] == ["not a date", "not a date"]
+    assert raw["result"][0]["number"].startswith("INC")
+    both = client.get(f"{T}/incident", params={"sysparm_limit": 1, "sysparm_display_value": "all"}).json()
+    assert both["result"][0]["opened_at"]["value"] != "not a date"  # times: 1 used up
+    httpx.post(f"{base_url}/__mock/faults", json=[{"path": "/api/now/table/incident", "times": 1,
+                                                   "corrupt": {"opened_at": "x"}}]).raise_for_status()
+    both = client.get(f"{T}/incident", params={"sysparm_limit": 1, "sysparm_display_value": "all"}).json()
+    assert both["result"][0]["opened_at"]["value"] == "x"

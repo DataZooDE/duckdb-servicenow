@@ -507,6 +507,7 @@ TableSchema DescribeTable(ClientContext &context, const string &catalog, const s
 void RegisterCatalog(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	StorageExtension::Register(config, "servicenow", make_shared_ptr<SnStorageExtension>());
+	RegisterScanFunctions(loader);
 
 	ScalarFunction writable("servicenow_attach_writable", {LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                        AttachWritable);

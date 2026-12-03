@@ -1,0 +1,52 @@
+# name: test/sql/mock/conversion_failures.test
+# description: an unparseable wire value is NULL and logged, the scan continues (HLD section 7.3)
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_URL}' AS sn (TYPE servicenow, SECRET 'sn');
+
+query I
+SELECT count(*) FROM servicenow_conversion_failures();
+----
+0
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults',
+    '[{"path": "/api/now/table/incident", "times": 1, "corrupt": {"opened_at": "not a date", "sys_mod_count": "many"}}]');
+
+query III
+SELECT count(*), count(opened_at), count(sys_mod_count) FROM sn.incident;
+----
+60	0	0
+
+query IIII
+SELECT table_name, column_name, value, duckdb_type
+FROM servicenow_conversion_failures() WHERE column_name = 'opened_at' LIMIT 1;
+----
+incident	opened_at	not a date	TIMESTAMP WITH TIME ZONE
+
+query II
+SELECT column_name, count(*) FROM servicenow_conversion_failures() GROUP BY ALL ORDER BY ALL;
+----
+opened_at	60
+sys_mod_count	60
+
+query I
+SELECT bool_and(length(sys_id) = 32) FROM servicenow_conversion_failures();
+----
+true

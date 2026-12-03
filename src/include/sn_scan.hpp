@@ -5,10 +5,14 @@
 #include "sn_secret.hpp"
 
 namespace duckdb {
+class ExtensionLoader;
 namespace servicenow {
 
 unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema);
 TableFunction ScanFunction();
+
+//! servicenow_conversion_failures()
+void RegisterScanFunctions(ExtensionLoader &loader);
 
 } // namespace servicenow
 } // namespace duckdb

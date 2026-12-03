@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import base64
 import secrets
 import time
@@ -83,6 +85,7 @@ def create_app() -> Flask:
     @app.before_request
     def _before() -> Response | None:
         g.drop = False
+        g.corrupt = None
         if request.path.startswith("/__mock"):
             return None
         entry = {
@@ -99,7 +102,9 @@ def create_app() -> Flask:
         if f:
             if f.get("delay_ms"):
                 time.sleep(f["delay_ms"] / 1000)
-            if f.get("drop"):
+            if f.get("corrupt"):
+                g.corrupt = dict(f["corrupt"])
+            elif f.get("drop"):
                 if not f.get("apply"):
                     return _broken()
                 g.drop = True
@@ -122,6 +127,17 @@ def create_app() -> Flask:
         entry = getattr(g, "entry", None)
         if entry is not None:
             entry["status"] = resp.status_code
+        if getattr(g, "corrupt", None) and resp.is_json:
+            body = resp.get_json()
+            rows = body.get("result") if isinstance(body, dict) else None
+            for row in rows if isinstance(rows, list) else [rows] if isinstance(rows, dict) else []:
+                for k, v in g.corrupt.items():
+                    if k in row:
+                        if isinstance(row[k], dict):
+                            row[k]["value"] = v
+                        else:
+                            row[k] = v
+            resp.set_data(json.dumps(body))
         if getattr(g, "drop", False):
             return _broken()
         return resp

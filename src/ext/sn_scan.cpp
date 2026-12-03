@@ -16,10 +16,14 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb_compat.hpp"
 #include "yyjson.hpp"
 
 #include <cerrno>
+#include <deque>
 #include <cstdlib>
 
 using namespace duckdb_yyjson; // NOLINT
@@ -30,6 +34,27 @@ namespace servicenow {
 namespace {
 
 constexpr idx_t kDefaultPage = 1000;
+constexpr idx_t kMaxLoggedFailures = 10000;
+
+//! Unparseable wire values of this connection's scans (servicenow_conversion_failures()).
+struct ConversionLog : public ClientContextState {
+	struct Entry {
+		string table, column, sys_id, value, duckdb_type;
+	};
+	mutex lock;
+	std::deque<Entry> entries;
+
+	void Add(Entry e) {
+		lock_guard<mutex> guard(lock);
+		if (entries.size() >= kMaxLoggedFailures) {
+			entries.pop_front();
+		}
+		entries.push_back(std::move(e));
+	}
+	static shared_ptr<ConversionLog> Get(ClientContext &context) {
+		return context.registered_state->GetOrCreate<ConversionLog>("servicenow_conversion_log");
+	}
+};
 
 struct ScanBind : public TableFunctionData {
 	Credentials creds;
@@ -65,7 +90,7 @@ struct ScanState : public GlobalTableFunctionState {
 	vector<yyjson_val *> rows;
 	idx_t pos = 0;
 	int64_t row_id = 0;
-	idx_t conversion_failures = 0;
+	shared_ptr<ConversionLog> failures;
 };
 
 string Text(yyjson_val *v) {
@@ -280,6 +305,7 @@ unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFun
 	auto &bind = input.bind_data->Cast<ScanBind>();
 	auto state = make_uniq<ScanState>();
 	state->client = make_uniq<SnClient>(context, bind.creds);
+	state->failures = ConversionLog::Get(context);
 	bool has_sys_id = false;
 	bool any_raw = false;     // a column that needs the wire value
 	bool any_display = false; // a struct whose display member is read
@@ -348,7 +374,13 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 			}
 			bool failed;
 			output.SetValue(i, out, Decode(c, raw, has_disp ? &disp : nullptr, bind.base_url, failed));
-			state.conversion_failures += failed;
+			if (failed) {
+				auto id = yyjson_obj_get(row, "sys_id");
+				if (id && yyjson_is_obj(id)) {
+					id = yyjson_obj_get(id, "value");
+				}
+				state.failures->Add({bind.schema.name, c.name, Text(id), raw, LogicalTypeOf(c.kind).ToString()});
+			}
 		}
 		state.row_id++;
 		out++;
@@ -675,6 +707,54 @@ unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials 
 		bind->pushdown = BooleanValue::Get(pushdown);
 	}
 	return std::move(bind);
+}
+
+namespace {
+struct FailuresState : public GlobalTableFunctionState {
+	vector<ConversionLog::Entry> rows;
+	idx_t offset = 0;
+};
+
+unique_ptr<FunctionData> FailuresBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+                                      duckdb_compat::BindNames &names) {
+	types = vector<LogicalType>(5, LogicalType::VARCHAR);
+	duckdb_compat::AssignBindNames(names, {"table_name", "column_name", "sys_id", "value", "duckdb_type"});
+	return make_uniq<TableFunctionData>();
+}
+
+unique_ptr<GlobalTableFunctionState> FailuresInit(ClientContext &context, TableFunctionInitInput &) {
+	auto state = make_uniq<FailuresState>();
+	auto log = ConversionLog::Get(context);
+	lock_guard<mutex> guard(log->lock);
+	state->rows.assign(log->entries.begin(), log->entries.end());
+	return std::move(state);
+}
+
+void FailuresScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<FailuresState>();
+	idx_t n = 0;
+	for (; state.offset < state.rows.size() && n < STANDARD_VECTOR_SIZE; state.offset++, n++) {
+		auto &e = state.rows[state.offset];
+		output.SetValue(0, n, Value(e.table));
+		output.SetValue(1, n, Value(e.column));
+		output.SetValue(2, n, e.sys_id.empty() ? Value() : Value(e.sys_id));
+		output.SetValue(3, n, Value(e.value));
+		output.SetValue(4, n, Value(e.duckdb_type));
+	}
+	duckdb_compat::SetChildCardinality(output, n);
+}
+} // namespace
+
+void RegisterScanFunctions(ExtensionLoader &loader) {
+	TableFunction fn("servicenow_conversion_failures", {}, FailuresScan, FailuresBind, FailuresInit);
+	CreateTableFunctionInfo info(fn);
+	FunctionDescription d;
+	d.description = "Wire values this connection's scans could not convert (returned as NULL), newest last; "
+	                "the last 10000 are kept.";
+	d.examples = {"SELECT column_name, count(*) FROM servicenow_conversion_failures() GROUP BY ALL"};
+	d.categories = {"servicenow"};
+	info.descriptions.push_back(std::move(d));
+	loader.RegisterFunction(std::move(info));
 }
 
 TableFunction ScanFunction() {
