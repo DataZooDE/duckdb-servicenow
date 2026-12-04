@@ -145,7 +145,7 @@ class Store:
                 raise
             self.con.execute("COMMIT")
 
-    def add_synthetic(self, name: str, rows: int, skew: float = 0.0) -> None:
+    def add_synthetic(self, name: str, rows: int, skew: float = 0.0, messy: bool = False) -> None:
         with self.lock:
             if name in registry.TABLES:
                 self.con.execute(f"DROP TABLE IF EXISTS {q(registry.physical_table(name))}")
@@ -163,6 +163,17 @@ class Store:
                        'row ' || i, (i % 1000)::INTEGER, (i % 997) * 1.5, i % 2 = 0,
                        TIMESTAMP '2025-01-01' + to_seconds(i * 7)
                 FROM range(?) t(i)""", [skew, name, name, name, rows])
+            if messy:  # empty values, mixed case, characters with a meaning in encoded queries, few distinct values
+                self.con.execute(f"""
+                    UPDATE {q(registry.physical_table(name))} SET
+                      u_name = CASE hash(sys_id, 1) % 12 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'Alpha' WHEN 3 THEN 'ALPHA'
+                        WHEN 4 THEN 'alpha,beta' WHEN 5 THEN 'a^b' WHEN 6 THEN 'x@y' WHEN 7 THEN 'NULL' WHEN 8 THEN 'Ärger'
+                        WHEN 9 THEN 'ärger' WHEN 10 THEN 'javascript:1' ELSE 'beta' END,
+                      u_value = CASE hash(sys_id, 2) % 5 WHEN 0 THEN NULL ELSE (hash(sys_id, 3) % 21)::INTEGER - 10 END,
+                      u_amount = CASE hash(sys_id, 4) % 6 WHEN 0 THEN NULL ELSE ((hash(sys_id, 5) % 9)::INTEGER - 4) * 0.25 END,
+                      u_flag = CASE hash(sys_id, 6) % 4 WHEN 0 THEN NULL WHEN 1 THEN false ELSE true END,
+                      u_ts = CASE hash(sys_id, 7) % 6 WHEN 0 THEN NULL
+                        ELSE TIMESTAMP '2026-03-28 22:00:00' + to_minutes((hash(sys_id, 8) % 10)::INTEGER * 60) END""")
 
     # ---------------------------------------------------------------- writes
     def insert(self, table: str, values: dict[str, Any], user: str = "admin") -> str:

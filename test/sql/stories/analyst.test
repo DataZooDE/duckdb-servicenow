@@ -1,0 +1,99 @@
+# name: test/sql/stories/analyst.test
+# description: STORY: an analyst reports open high-priority incidents per group and joins a local equipment list
+# group: [servicenow_stories]
+# Compares ServiceNow answers with the same question asked another way, so it holds on any instance.
+
+require servicenow
+
+require icu
+
+require parquet
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+# which columns are there, and what do the codes mean?
+query III
+SELECT column_name, internal_type, reference FROM servicenow_describe('sn', 'incident')
+WHERE column_name IN ('assignment_group', 'caller_id') ORDER BY column_name;
+----
+assignment_group	reference	sys_user_group
+caller_id	reference	sys_user
+
+query I
+SELECT count(*) = count(DISTINCT v) FROM (SELECT DISTINCT priority.value AS v, priority.display AS d FROM sn.incident);
+----
+true
+
+# open P1/P2 incidents per group
+statement ok
+CREATE TABLE open_high AS
+SELECT coalesce(assignment_group.display, 'unassigned') AS team, priority.display AS prio, count(*) AS n,
+       min(opened_at) AS oldest
+FROM sn.incident WHERE active AND priority.value IN ('1', '2') GROUP BY ALL;
+
+query I
+SELECT sum(n) = (SELECT count(*) FROM sn.incident WHERE active = true AND (priority.value = '1' OR priority.value = '2')) FROM open_high;
+----
+true
+
+# the last 30 days before the newest incident: range filter in local time, months in local time
+statement ok
+SET VARIABLE until = (SELECT max(opened_at) FROM sn.incident);
+
+query I
+SELECT count(*) > 0 AND count(*) FILTER (opened_at < getvariable('until') - INTERVAL 30 DAY) = 0
+FROM sn.incident WHERE opened_at BETWEEN getvariable('until') - INTERVAL 30 DAY AND getvariable('until');
+----
+true
+
+query I
+SELECT sum(n) = (SELECT count(*) FROM sn.incident)
+FROM (SELECT date_trunc('month', opened_at) AS month, count(*) AS n FROM sn.incident GROUP BY ALL);
+----
+true
+
+# names instead of sys_ids, by joining the user table
+query I
+SELECT count(*) = 0 FROM sn.incident i JOIN sn.sys_user u ON i.caller_id.value = u.sys_id WHERE i.caller_id.display <> u.name;
+----
+true
+
+# a local CSV on one side, ServiceNow on the other
+statement ok
+CREATE TABLE equipment AS SELECT * FROM read_csv('test/data/sap_equipment.csv', all_varchar = true);
+
+query I
+SELECT count(*) >= 3 FROM equipment e LEFT JOIN (SELECT number, correlation_id FROM sn.incident WHERE active) i ON i.correlation_id = e.equnr;
+----
+true
+
+# keep a copy: every struct survives a round trip through Parquet
+statement ok
+COPY (SELECT number, opened_at, priority, caller_id, short_description FROM sn.incident) TO '{TEST_DIR}/incidents.parquet';
+
+query I
+SELECT count(*) FROM (FROM '{TEST_DIR}/incidents.parquet' EXCEPT ALL SELECT number, opened_at, priority, caller_id, short_description FROM sn.incident);
+----
+0
+
+# everything parsed
+query I
+SELECT count(*) FROM servicenow_conversion_failures();
+----
+0

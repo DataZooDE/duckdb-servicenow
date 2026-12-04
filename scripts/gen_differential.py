@@ -5,6 +5,8 @@ Each case runs a WHERE clause against the mock with servicenow_pushdown on and o
 be identical (exact-or-refuse never changes a result), and the request log must show the expected
 encoded query: the pushed part before the keyset condition, or nothing pushed (None).
 """
+import argparse
+import random
 from pathlib import Path
 
 # (table, where, expected pushed encoded query or None)
@@ -117,7 +119,203 @@ FROM sent('{table}');
 """
 
 
+# --- random WHERE clauses ----------------------------------------------------------------------------
+FUZZ_TABLE = "u_synth_messy"
+
+
+def q(v: str) -> str:
+    return "'" + v.replace("'", "''") + "'"
+
+
+def leaf(r: random.Random) -> str:
+    cmp = r.choice(["=", "<>", "<", "<=", ">", ">="])
+    kind = r.choice(["name", "name", "value", "value", "amount", "flag", "ts", "ts", "id", "null"])
+    if kind == "name":
+        words = ["Alpha", "ALPHA", "alpha,beta", "a^b", "x@y", "NULL", "Ärger", "ärger", "javascript:1", "beta", "", "a", "lph", "%", "_eta"]
+        w = r.choice(words)
+        return r.choice([
+            f"u_name {cmp} {q(w)}", f"u_name LIKE {q(w + '%')}", f"u_name LIKE {q('%' + w)}", f"u_name LIKE {q('%' + w + '%')}",
+            f"u_name ILIKE {q(w + '%')}", f"u_name NOT LIKE {q(w + '%')}",
+            f"u_name {r.choice(['IN', 'NOT IN'])} ({', '.join(q(x) for x in r.sample(words, 3))})"])
+    if kind == "value":
+        a, b = r.randint(-11, 11), r.randint(-11, 11)
+        return r.choice([f"u_value {cmp} {a}", f"{a} {cmp} u_value", f"u_value BETWEEN {min(a, b)} AND {max(a, b)}",
+                         f"u_value {r.choice(['IN', 'NOT IN'])} ({a}, {b}, 0)", f"u_value {cmp} {a}.5", f"u_value + 1 {cmp} {a}",
+                         f"u_value IN ({a}, NULL)"])
+    if kind == "amount":
+        return f"u_amount {cmp} {r.choice(['-1', '-0.25', '0', '0.25', '0.5', '0.3'])}"
+    if kind == "flag":
+        return r.choice(["u_flag", "NOT u_flag", "u_flag = false", "u_flag <> true", "u_flag IS NOT TRUE", "u_flag IS NOT DISTINCT FROM NULL"])
+    if kind == "ts":
+        def ts() -> str:
+            at = f"2026-03-{r.choice(['28 23', '29 01', '29 02', '29 03', '29 05'])}:00:00{r.choice(['', '.25', '.999999'])}"
+            return r.choice([f"TIMESTAMPTZ '{at}+00'", f"TIMESTAMP '{at}'", "DATE '2026-03-29'"])
+        return r.choice([f"u_ts {cmp} {ts()}", f"u_ts BETWEEN {ts()} AND {ts()}", f"{ts()} {cmp} u_ts"])
+    if kind == "id":
+        return f"sys_id {cmp} '{r.randrange(16):x}{r.randrange(16):x}'"
+    return f"{r.choice(['u_name', 'u_value', 'u_amount', 'u_flag', 'u_ts', 'sys_id'])} IS {r.choice(['', 'NOT '])}NULL"
+
+
+def tree(r: random.Random, depth: int) -> str:
+    if depth == 0 or r.random() < 0.35:
+        return leaf(r)
+    parts = [tree(r, depth - 1) for _ in range(r.randint(2, 3))]
+    text = "(" + r.choice([" AND ", " OR "]).join(parts) + ")"
+    return f"NOT {text}" if r.random() < 0.15 else text
+
+
+def fuzz(seed: int, n: int) -> str:
+    r = random.Random(seed)
+    out = HEADER.replace("pushdown_differential.test", "pushdown_fuzz.test").replace(
+        "identical results with and without pushdown, expected encoded queries",
+        f"{n} random WHERE clauses, identical results with and without pushdown (seed {seed})")
+    out = out.replace("require json\n", "require json\n\nrequire icu\n")
+    out += f"""
+statement ok
+SELECT servicenow_mock_http('POST', '${{SERVICENOW_MOCK_URL}}/__mock/synthetic', '{{"name": "{FUZZ_TABLE}", "rows": 1500, "skew": 0.5, "messy": true}}');
+
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+statement ok
+CREATE TABLE returned (n BIGINT);
+"""
+    for i in range(n):
+        where = tree(r, 3)
+        out += f"""
+# case {i}
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.{FUZZ_TABLE} WHERE {where};
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.{FUZZ_TABLE} WHERE {where}) got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO returned SELECT count(*) FROM ref;
+"""
+    return out + """
+# not vacuous: most clauses keep some rows and drop some, and many were pushed
+query I
+SELECT count(*) FILTER (n BETWEEN 1 AND 1499) > count(*) / 2 FROM returned;
+----
+true
+
+query I
+SELECT count(*) FILTER (q <> 'ORDERBYsys_id') > 20 FROM sent('%s');
+----
+true
+""" % FUZZ_TABLE
+
+
+# --- the PDI variant: constants come from the instance's own data -----------------------------------
+PDI_VARS = {
+    "descr": "SELECT short_description FROM sn.incident WHERE length(short_description) BETWEEN 8 AND 80 "
+             "AND NOT regexp_matches(short_description, '[\\^@,]') ORDER BY number LIMIT 1",
+    "opened": "SELECT quantile_disc(opened_at, 0.5) FROM sn.incident",
+    "opened_lo": "SELECT quantile_disc(opened_at, 0.2) FROM sn.incident",
+    "mods": "SELECT quantile_disc(sys_mod_count, 0.5) FROM sn.incident",
+    "caller": "SELECT caller_id.value FROM sn.incident WHERE caller_id IS NOT NULL ORDER BY number LIMIT 1",
+    "id": "SELECT min(sys_id) FROM sn.incident",
+}
+PDI_CASES = [
+    "active", "NOT active", "active = false", "sys_mod_count = $mods", "sys_mod_count <> $mods", "sys_mod_count > $mods",
+    "sys_mod_count BETWEEN 1 AND $mods", "opened_at = $opened", "opened_at >= $opened", "opened_at < $opened",
+    "opened_at >= $opened - INTERVAL '0.5' SECOND", "opened_at BETWEEN $opened_lo AND $opened",
+    "closed_at IS NULL", "closed_at IS NOT NULL", "closed_at <> $opened", "closed_at < $opened",
+    "short_description = $descr", "short_description = upper($descr)", "short_description LIKE left($descr, 5) || '%'",
+    "short_description LIKE '%' || right($descr, 4)", "short_description ILIKE '%' || upper(substr($descr, 3, 4)) || '%'",
+    "short_description IN ($descr, 'no such text')", "short_description IS NULL", "short_description <> $descr",
+    "priority.value = '1'", "priority.value IN ('1', '2')", "priority.value <> '1'", "caller_id.value = $caller",
+    "caller_id IS NULL", "caller_id IS NOT NULL", "assigned_to IS NULL", "correlation_id IS NULL",
+    "sys_id = $id", "sys_id > $id", "active AND (priority.value = '1' OR sys_mod_count > $mods)",
+    "short_description = 'NULL'", "short_description = 'javascript:gs.now()'", "short_description = 'a^b'",
+]
+PDI_TABLES = [("task", "sys_class_name = 'incident'"), ("sys_user", "active"), ("sys_user", "email LIKE '%@example.com'"),
+              ("cmdb_ci", "install_status.value = '1'"), ("sys_dictionary", "name = 'incident' AND max_length > 100"),
+              ("sys_choice", "name = 'incident' AND NOT inactive")]
+
+
+def pdi() -> str:
+    out = """# name: test/sql/pdi/pushdown_differential.test
+# description: the same rows with and without pushdown on a real instance (constants from its own data)
+# group: [servicenow_pdi]
+# GENERATED by scripts/gen_differential.py -- edit the generator, not this file.
+
+require servicenow
+
+require icu
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE TABLE results (clause VARCHAR, n BIGINT);
+"""
+    for name, sql in PDI_VARS.items():
+        out += f"\nstatement ok\nSET VARIABLE {name} = ({sql});\n"
+    for table, where in [("incident", c) for c in PDI_CASES] + PDI_TABLES:
+        for name in sorted(PDI_VARS, key=len, reverse=True):
+            where = where.replace(f"${name}", f"getvariable('{name}')")
+        out += f"""
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.{table} WHERE {where};
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.{table} WHERE {where}) got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO results SELECT {q(where)}, count(*) FROM ref;
+"""
+    return out + """
+# not vacuous
+query I
+SELECT count(*) FILTER (n > 0) > count(*) / 2 FROM results;
+----
+true
+"""
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--fuzz-seed", default="20261204", help="a number, or 'random' (nightly)")
+    ap.add_argument("--fuzz-cases", type=int, default=120)
+    ap.add_argument("--fuzz-out", default="test/sql/mock/pushdown_fuzz.test")
+    args = ap.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    seed = random.SystemRandom().randrange(2**31) if args.fuzz_seed == "random" else int(args.fuzz_seed)
+    (root / args.fuzz_out).write_text(fuzz(seed, args.fuzz_cases))
+    print(f"wrote {args.fuzz_out} ({args.fuzz_cases} cases, seed {seed})")
+    (root / "test/sql/pdi/pushdown_differential.test").write_text(pdi())
     body = HEADER + "".join(case(i, *c) for i, c in enumerate(CASES))
     body += "\n# the cases are not vacuous: most return rows\nquery I\nSELECT count(*) >= 20 FROM (\n"
     body += "\nUNION ALL\n".join(f"SELECT {i} FROM ref_{i} HAVING count(*) > 0" for i in range(len(CASES)))

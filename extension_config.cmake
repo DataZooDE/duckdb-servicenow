@@ -18,3 +18,7 @@ duckdb_extension_load(servicenow
 )
 # json: the mock SQL tests read the mock's request log with read_json.
 duckdb_extension_load(json)
+# icu: session time zones (linked by default on 2.0 only).
+duckdb_extension_load(icu)
+# parquet: the stories export ServiceNow tables.
+duckdb_extension_load(parquet)

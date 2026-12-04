@@ -6,6 +6,7 @@ import json
 
 import base64
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -62,17 +63,27 @@ def create_app() -> Flask:
     app.config.update(store=store, auth=auth, control=ctl)
 
     # ------------------------------------------------------------ plumbing
+    fault_lock = threading.Lock()
+
     def _fault() -> dict[str, Any] | None:
-        for f in ctl.faults:
-            if f.get("times", 1) <= 0:
-                continue
-            if not request.path.startswith(f.get("path", "/")):
-                continue
-            if f.get("method") and f["method"].upper() != request.method:
-                continue
-            f["times"] = f.get("times", 1) - 1
-            return f
-        return None
+        """The first matching fault; delay-only faults add their delay and do not shadow the others."""
+        hit, delay = None, 0
+        with fault_lock:
+            for f in ctl.faults:
+                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query"}
+                if f.get("times", 1) <= 0 or (hit and not only_delay):
+                    continue
+                if not request.path.startswith(f.get("path", "/")):
+                    continue
+                if f.get("method") and f["method"].upper() != request.method:
+                    continue
+                f["times"] = f.get("times", 1) - 1
+                delay += f.get("delay_ms", 0)
+                if not only_delay:
+                    hit = dict(f)
+        if delay:
+            time.sleep(delay / 1000)
+        return hit
 
     def _broken() -> Response:
         # headers promise a body that never arrives, then the connection closes
@@ -105,8 +116,6 @@ def create_app() -> Flask:
             return envelope(414, "Request-URI Too Long")
         f = _fault()
         if f:
-            if f.get("delay_ms"):
-                time.sleep(f["delay_ms"] / 1000)
             if f.get("ignore_query"):  # what a non-strict instance does with a condition it does not know
                 g.ignore_query = True
             elif f.get("corrupt"):
@@ -436,7 +445,7 @@ def create_app() -> Flask:
         name = spec.get("name", "")
         if not name.startswith("u_synth_"):
             return envelope(400, "Synthetic table names must start with u_synth_")
-        store.add_synthetic(name, int(spec.get("rows", 1000)), float(spec.get("skew", 0.0)))
+        store.add_synthetic(name, int(spec.get("rows", 1000)), float(spec.get("skew", 0.0)), bool(spec.get("messy")))
         return jsonify({"ok": True, "name": name})
 
     return app

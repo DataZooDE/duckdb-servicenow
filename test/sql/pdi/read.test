@@ -1,0 +1,92 @@
+# name: test/sql/pdi/read.test
+# description: secrets, metadata, types, display modes and paging on a real instance
+# group: [servicenow_pdi]
+
+require servicenow
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+query II
+SELECT http_status, ok FROM servicenow_ping('sn');
+----
+200	true
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn, INCLUDE ['incident', 'cmdb_ci_server', 'sys_user']);
+
+query I
+SHOW TABLES FROM sn;
+----
+cmdb_ci_server
+incident
+sys_user
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE sn.incident)
+WHERE column_name IN ('active', 'caller_id', 'number', 'opened_at', 'priority', 'sys_id', 'sys_mod_count') ORDER BY 1;
+----
+active	BOOLEAN
+caller_id	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+number	VARCHAR
+opened_at	TIMESTAMP WITH TIME ZONE
+priority	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+sys_id	VARCHAR
+sys_mod_count	INTEGER
+
+# every column of wide, inherited tables decodes; nothing is left unparsed
+statement ok
+CREATE TABLE incidents AS SELECT * FROM sn.incident;
+
+statement ok
+CREATE TABLE servers AS SELECT * FROM sn.cmdb_ci_server;
+
+query I
+SELECT count(*) FROM servicenow_conversion_failures();
+----
+0
+
+query II
+SELECT count(*) > 0, count(*) = count(DISTINCT sys_id) FROM incidents;
+----
+true	true
+
+# paging does not change the result
+statement ok
+SET servicenow_page_size = 7;
+
+query I
+SELECT count(*) FROM (SELECT sys_id FROM incidents EXCEPT ALL SELECT sys_id FROM sn.incident);
+----
+0
+
+statement ok
+RESET servicenow_page_size;
+
+# the three display modes agree
+query I
+SELECT count(*) FROM incidents a JOIN (SELECT sys_id, priority.value AS v FROM sn.incident) b USING (sys_id)
+WHERE a.priority.value IS DISTINCT FROM b.v;
+----
+0
+
+query I
+SELECT count(*) FROM incidents a JOIN (SELECT sys_id, caller_id.display AS d FROM sn.incident) b USING (sys_id)
+WHERE a.caller_id.display IS DISTINCT FROM b.d;
+----
+0
+
+# a parent class returns its subclasses
+query I
+SELECT count(*) = (SELECT count(*) FROM incidents) FROM sn.task WHERE sys_class_name = 'incident';
+----
+true

@@ -136,3 +136,26 @@ def test_fault_corrupt_rewrites_field_values_in_results(client, base_url):
                                                    "corrupt": {"opened_at": "x"}}]).raise_for_status()
     both = client.get(f"{T}/incident", params={"sysparm_limit": 1, "sysparm_display_value": "all"}).json()
     assert both["result"][0]["opened_at"]["value"] == "x"
+
+
+def test_delay_combines_with_other_faults(client):
+    import time
+    client.post("/__mock/faults", json=[{"path": "/api/now/table", "delay_ms": 120, "times": 1000},
+                                        {"path": "/api/now/table", "status": 429, "times": 1}])
+    t0 = time.monotonic()
+    first = client.get("/api/now/table/incident", params={"sysparm_limit": 1})
+    second = client.get("/api/now/table/incident", params={"sysparm_limit": 1})
+    assert (first.status_code, second.status_code) == (429, 200)
+    assert time.monotonic() - t0 >= 0.24
+
+
+def test_fault_counts_hold_under_concurrency(client, base_url):
+    from concurrent.futures import ThreadPoolExecutor
+    client.post("/__mock/faults", json=[{"path": "/api/now/table", "status": 503, "times": 20}])
+
+    def get(_):
+        return httpx.get(f"{base_url}/api/now/table/incident", params={"sysparm_limit": 1}, auth=("admin", "mockpass"),
+                         timeout=30).status_code
+    with ThreadPoolExecutor(16) as pool:
+        codes = list(pool.map(get, range(60)))
+    assert codes.count(503) == 20
