@@ -30,13 +30,14 @@ ATTACH 'other.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
 ATTACH path 'other.service-now.com' is not the instance of the secret
 
+# paths without a scheme: DuckDB 1.5 hands http(s):// paths to httpfs
 statement error
-ATTACH 'http://acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
+ATTACH 'acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
-ATTACH path 'http://acme.service-now.com' is not the instance of the secret. Leave it empty; the secret names the instance: ATTACH '' AS bad (TYPE servicenow, SECRET sn)
+ATTACH path 'acme.service-now.com' is not the instance of the secret. Leave it empty; the secret names the instance: ATTACH '' AS bad (TYPE servicenow, SECRET sn)
 
 statement error
-ATTACH 'https://admin:hunter2@acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
+ATTACH 'admin:hunter2@acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
 ATTACH path is not the instance of the secret. Leave it empty
 

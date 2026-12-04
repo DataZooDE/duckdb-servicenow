@@ -25,7 +25,7 @@ physical_plan	<REGEX>:.*short_description = 'VPN'.*(Servicenow Scan|SERVICENOW_S
 query II
 EXPLAIN SELECT number FROM sn.incident;
 ----
-physical_plan	<REGEX>:.*(Servicenow Scan|SERVICENOW_SCAN).*Encoded Query:.*none .reads the.*whole table.*
+physical_plan	<REGEX>:.*(Servicenow Scan|SERVICENOW_SCAN).*Encoded Query:.*none .reads the.*whole.*table.*
 
 # a scan is not estimated at one row: that looks trivial and misleads joins
 query II
