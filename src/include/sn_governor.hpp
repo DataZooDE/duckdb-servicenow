@@ -17,7 +17,7 @@ public:
 		uint64_t epoch = 0;
 	};
 	//! True: go ahead with one HTTP attempt. False: ask again after `wait_ms`.
-	//! `small`: metadata, tokens: not bound by the streams of scans, only by a throttled instance.
+	//! `small`: metadata, tokens: bound only by a throttled instance, not by the streams of scans or by slow answers.
 	bool TryAcquire(int64_t now, Permit &permit, int64_t &wait_ms, bool small = false);
 
 	enum class Outcome { SUCCESS, THROTTLED, OTHER };
@@ -43,6 +43,8 @@ private:
 	uint32_t successes = 0;
 	uint32_t throttles = 0; // in a row, for the backoff without Retry-After
 	uint64_t epoch = 0;     // raised by every cut
+	bool throttled = false; // the window comes from a 429 or 503, not from slow answers
+	int64_t cut_at = 0;
 	int64_t not_before = INT64_MIN;
 };
 

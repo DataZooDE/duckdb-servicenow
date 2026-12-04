@@ -117,3 +117,28 @@ def test_a_page_that_times_out_is_halved(server, run):
     assert out.strip().endswith("60")
     limits = [int(r["args"]["sysparm_limit"]) for r in server.requests() if r["path"].endswith("/incident")]
     assert limits[:2] == [10000, 5000]
+
+
+def test_parallel_streams_renew_a_rejected_token_once(server, run):
+    server.synthetic("u_synth_big", 20000)
+    server.faults({"path": "/api/now/table/u_synth_big", "delay_ms": 200, "times": 1000},
+                  {"path": "/api/now/table/u_synth_big", "status": 401, "skip": 5, "times": 4},
+                  {"path": "/oauth_token.do", "delay_ms": 300, "times": 10})
+    rc, out, err = run(
+        f"CREATE SECRET o (TYPE servicenow, PROVIDER oauth_client_credentials, INSTANCE '{server.url}', "
+        "CLIENT_ID 'mock-client', CLIENT_SECRET 'mock-secret'); ATTACH '' AS sn (TYPE servicenow, SECRET o); "
+        "SET threads = 8; SET servicenow_max_streams = 4; SET servicenow_partition_threshold = 0; SET servicenow_page_size = 500; "
+        "SELECT count(*) || ' ' || count(DISTINCT sys_id) FROM sn.u_synth_big;", server.url)
+    assert rc == 0, err
+    assert out.strip().endswith("20000 20000")
+    assert sum(r["path"] == "/oauth_token.do" for r in server.requests()) == 2
+
+
+def test_a_gateway_time_out_of_the_login_is_not_about_the_page(server, run):
+    server.faults({"path": "/oauth_token.do", "status": 504, "times": 2})
+    rc, out, err = run(
+        f"CREATE SECRET o (TYPE servicenow, PROVIDER oauth_client_credentials, INSTANCE '{server.url}', "
+        "CLIENT_ID 'mock-client', CLIENT_SECRET 'mock-secret'); ATTACH '' AS sn (TYPE servicenow, SECRET o); "
+        "SELECT count(*) FROM sn.incident;", server.url)
+    assert rc == 0, err
+    assert {r["args"]["sysparm_limit"] for r in server.requests() if r["path"].endswith("/incident")} == {"10000"}

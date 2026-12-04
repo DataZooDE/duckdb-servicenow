@@ -147,7 +147,7 @@ TEST_CASE("simulation: every readable row is read exactly once, whatever the key
 			                              : Hex(below(4) << 62, rng() >> 40);                         // four clusters
 			inst.rows[id] = round % 3 != 2 || below(4) != 0;
 		}
-		const uint64_t page = 1 + below(40), streams = 1 + below(6);
+		uint64_t page = 1 + below(40), streams = 1 + below(6);
 		if (below(3) == 0) {
 			inst.cap = 1 + below(20);
 		}
@@ -201,11 +201,11 @@ TEST_CASE("simulation: every readable row is read exactly once, whatever the key
 			REQUIRE(s.cursor.Advance(got.size(), page, got.empty() ? "" : got.back(), link, raw) == PageStep::OK);
 			if (s.cursor.done) {
 				s.busy = false;
-			} else if (got.size() > 1 && queue.Size() < streams &&
-			           EstimateRest(got.size(), got.front(), got.back(), s.range.hi) > 8.0 * static_cast<double>(page)) {
-				auto cuts = SkewCuts(got.front(), got.back(), s.range.hi, 8, streams);
-				splits += !cuts.empty();
-				queue.Split(s.range, cuts);
+			} else if (!got.empty()) {
+				splits += queue.Share(s.range, got.size(), got.front(), got.back(), streams);
+			}
+			if (page > 1 && below(40) == 0) { // the instance did not manage a page: all later ones are smaller
+				page = std::max<decltype(page)>(1, page / 2);
 			}
 		}
 		INFO("round " << round << " shape " << shape << " rows " << n << " page " << page << " cap " << inst.cap << " streams " << streams);
@@ -218,4 +218,14 @@ TEST_CASE("simulation: every readable row is read exactly once, whatever the key
 	}
 	CHECK(parallel > 100);
 	CHECK(splits > 100);
+}
+
+TEST_CASE("a record id that would change the next query is recognised", "[partition]") {
+	CHECK(IsSafeKey("0123456789abcdef0123456789abcdef"));
+	CHECK(IsSafeKey("global"));
+	CHECK(IsSafeKey("com.glide.x_y-1 z"));
+	CHECK_FALSE(IsSafeKey("5^ORsys_id>0"));
+	CHECK_FALSE(IsSafeKey("JavaScript:gs.sleep(1)"));
+	CHECK_FALSE(IsSafeKey(""));
+	CHECK_FALSE(IsSafeKey("a\nb"));
 }

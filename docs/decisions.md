@@ -34,8 +34,8 @@ partial ANDs; non-finite numbers; a scan without progress; vacuous contract test
   NULL, while the instance does not call it empty. ServiceNow stores these fields in typed database
   columns, so such values would point to a gap in our decoder, and `servicenow_conversion_failures()`
   lists them. Refusing `closed_at IS NULL` would transfer whole tables for a common filter.
-- *Aborting a request that is already in flight.* Cancelling waits for the running request (a page),
-  not for retries or further pages.
+- *Aborting a request that is already in flight.* (Reversed by crew review 5: with several streams, one stalled
+  request would hold up the error of another. Only connecting, at most 30 s, is still waited for.)
 
 ## Crew review 2, usability (2026-12-04)
 
@@ -76,6 +76,16 @@ per request and could double; a listing or load that overlapped a refresh publis
 two TTLs; the pool was shared across fork(); 502 to 504 were retried for writes. The pool key is hashed, the pool has a
 global cap and connections a maximum age of 5 minutes. Left for Phase 9: httplib resends any request once when a TLS peer
 closes early, so writes need a guard against that. Not built: dropping connections on DETACH (they expire).
+
+**Crew review 5 (steps 5 and 6: correctness, security, performance, testing).** No lost or repeated row found; the defects were
+in the control around the ranges. All fixed, test first: slow-answer detection timed our own queueing and could take a healthy
+instance down to one stream; a throttle never healed while no scan was registered; pages had no byte limit (64 MB now, then
+halved); a satisfied LIMIT waited out another stream's `Retry-After`; a fast 504 halved pages at once, also one of the
+token endpoint; requests in flight can be aborted; streams renew a rejected token once, together; a `sys_id` that would change
+the next query is refused; ThreadSanitizer runs nightly and on demand.
+Not tested, only fixed: the five-second limit of suggestions when a pause starts between two of its requests.
+Accepted and documented: the pause an instance asks for holds for all logins of this process on that instance; a LIMIT
+that is not directly above the scan (a local filter in between) may wait for a pausing stream; pages do not grow again.
 
 ## Open
 

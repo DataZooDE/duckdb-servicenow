@@ -42,8 +42,8 @@ class Server:
     def faults(self, *faults: dict) -> None:
         self.control.post("/__mock/faults", json=list(faults))
 
-    def synthetic(self, name: str, rows: int) -> None:
-        self.control.post("/__mock/synthetic", json={"name": name, "rows": rows})
+    def synthetic(self, name: str, rows: int, **more) -> None:
+        self.control.post("/__mock/synthetic", json={"name": name, "rows": rows, **more})
 
     def close(self) -> None:
         self.control.close()

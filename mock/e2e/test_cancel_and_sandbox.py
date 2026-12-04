@@ -106,10 +106,79 @@ def test_the_pause_an_instance_asks_for_holds_for_every_stream(server, run):
 
 def test_an_abandoned_limit_returns_soon(server, run):
     server.synthetic("u_synth_big", 50000)
-    server.faults({"path": BIG, "delay_ms": 200, "times": 1000})
+    server.faults({"path": BIG, "delay_ms": 200, "times": 1000},
+                  {"path": BIG, "status": 429, "headers": {"Retry-After": "30"}, "skip": 5, "times": 1})
     t0 = time.monotonic()
     rc, out, err = run(PARALLEL + "SELECT count(*) FROM (SELECT * FROM sn.u_synth_big LIMIT 3000);", server.url)
     assert rc == 0, err
     assert out.strip().endswith("3000")
     assert time.monotonic() - t0 < 5
     assert big(server) <= 14
+
+
+def test_a_stalled_request_holds_up_neither_ctrl_c_nor_the_error_of_another_stream(server, run):
+    server.synthetic("u_synth_big", 20000)
+    server.faults({"path": BIG, "delay_ms": 20000, "skip": 4, "times": 1},
+                  {"path": BIG, "status": 403, "message": "No more for you", "skip": 8, "times": 1})
+    t0 = time.monotonic()
+    rc, _, err = run(PARALLEL + "SELECT count(*) FROM sn.u_synth_big;", server.url)
+    assert rc != 0 and "No more for you" in err
+    assert time.monotonic() - t0 < 8
+    server.faults({"path": BIG, "delay_ms": 20000, "times": 1})
+    n = big(server)
+    p = popen(PARALLEL + "SELECT count(*) FROM sn.u_synth_big;", server.url)
+    wait_for(lambda: big(server) > n)
+    time.sleep(0.3)
+    t0 = time.monotonic()
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=40)
+    assert time.monotonic() - t0 < 2.0
+    assert p.returncode != 0
+
+
+def test_waiting_for_other_scans_is_not_a_slow_instance(server, run):
+    """Four scans share four streams: each page waits for a permit much longer than it takes."""
+    server.synthetic("u_synth_big", 25000)
+    server.faults({"path": BIG, "delay_ms": 150, "times": 10000})
+    union = " UNION ALL ".join(["SELECT sys_id FROM sn.u_synth_big"] * 4)
+    rc, out, err = run(PARALLEL + f"SET threads = 16; SELECT count(*) FROM ({union});", server.url,
+                       env={"SERVICENOW_SLOW_PAGE_MS": "100"})
+    assert rc == 0, err
+    assert out.strip().endswith("100000")
+    active = [r["active"] for r in server.requests() if r["path"] == BIG]
+    middle = active[len(active) // 2:-20]
+    assert max(active) == 4 and sum(middle) / len(middle) > 3
+
+
+def test_an_instance_that_gets_slow_is_asked_for_less(server, run):
+    server.synthetic("u_synth_big", 30000)
+    server.faults({"path": BIG, "delay_ms": 50, "times": 10000}, {"path": BIG, "delay_ms": 350, "skip": 12, "times": 10000})
+    rc, out, err = run(PARALLEL + "SELECT count(*) FROM sn.u_synth_big;", server.url, env={"SERVICENOW_SLOW_PAGE_MS": "100"})
+    assert rc == 0, err
+    assert out.strip().endswith("30000")
+    active = [r["active"] for r in server.requests() if r["path"] == BIG]
+    assert max(active[:12]) == 4 and max(active[-15:]) <= 2
+
+
+def test_a_pause_is_not_mistaken_for_a_large_table(server, run):
+    server.synthetic("u_synth_big", 5000)
+    server.faults({"path": BIG, "status": 429, "headers": {"Retry-After": "5"}, "times": 1},
+                  {"path": BIG, "delay_ms": 100, "times": 1000})
+    rc, out, err = run("ATTACH '' AS sn (TYPE servicenow, SECRET sn); SET servicenow_page_size = 500; "
+                       "SELECT count(*) FROM sn.u_synth_big;", server.url)
+    assert rc == 0, err
+    assert out.strip().endswith("5000")
+    assert max(r["active"] for r in server.requests() if r["path"] == BIG) == 1
+
+
+def test_pages_have_a_byte_limit(server, run):
+    server.synthetic("u_synth_big", 12000, wide=1000)
+    rc, out, err = run("ATTACH '' AS sn (TYPE servicenow, SECRET sn); "
+                       "SELECT count(*) || ' ' || count(DISTINCT sys_id) || ' ' || sum(length(u_name)) FROM sn.u_synth_big;",
+                       server.url, env={"SERVICENOW_MAX_PAGE_BYTES": "3000000"})
+    assert rc == 0, err
+    assert out.strip().endswith("12000 12000 12000000")
+    assert [int(r["args"]["sysparm_limit"]) for r in server.requests() if r["path"] == BIG][:4] == [10000, 5000, 2500, 2500]
+    rc, _, err = run("ATTACH '' AS sn (TYPE servicenow, SECRET sn); SELECT u_name FROM sn.u_synth_big;",
+                     server.url, env={"SERVICENOW_MAX_PAGE_BYTES": "500"})
+    assert rc != 0 and "longer than 500 bytes" in err and "fewer columns" in err

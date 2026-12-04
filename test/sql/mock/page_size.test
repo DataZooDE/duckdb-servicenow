@@ -110,11 +110,11 @@ SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-10000 5000 2500 2500 2500 2500 2500 2500
+10000 10000 5000 5000 2500 2500 2500 2500 2500 2500
 
 # in the middle of a scan: the rows so far are not read again
 statement ok
-SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "min_limit": 3000, "skip": 1, "times": 1, "status": 504}]');
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "min_limit": 3000, "skip": 1, "times": 2, "status": 504}]');
 
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
@@ -127,7 +127,7 @@ SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-10000 10000 5000 5000
+10000 10000 10000 5000 5000
 
 # it never works: give up with advice, after a few tries
 statement ok

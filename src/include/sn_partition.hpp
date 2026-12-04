@@ -18,6 +18,9 @@ struct KeyRange {
 	std::string hi;
 };
 
+//! False for an id that would change the meaning of the next query it is put into.
+bool IsSafeKey(const std::string &id);
+
 //! Encoded-query terms for the range, each ending in '^'. `last` is the last id already read ("" at the start).
 std::string RangeQuery(const KeyRange &range, const std::string &last);
 
@@ -44,6 +47,9 @@ public:
 	size_t Size() const {
 		return ranges.size();
 	}
+	//! After a page of `rows` ids in [first, last]: if a lot more is left in `current` than others find in the queue, cuts
+	//! some of it off. Says whether it did.
+	bool Share(KeyRange &current, uint64_t rows, const std::string &first, const std::string &last, uint64_t streams);
 	//! Lowers `current.hi` to the first cut and queues the rest, as one step.
 	void Split(KeyRange &current, const std::vector<std::string> &cuts);
 

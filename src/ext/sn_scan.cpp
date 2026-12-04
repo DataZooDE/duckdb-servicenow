@@ -44,9 +44,15 @@ constexpr idx_t kMaxLoggedFailures = 10000;
 constexpr double kMinRestMs = 4000;
 constexpr double kMinPages = 3;
 constexpr idx_t kRangesPerStream = 4;
-constexpr uint64_t kPagesPerCut = 8;
 constexpr double kSlowFactor = 3; // per row, against the first page
-constexpr double kSlowMs = 2000;  // and slow for a person as well
+//! ... and slow for a person as well.
+double SlowMs() {
+	static const double ms = [] {
+		auto text = std::getenv("SERVICENOW_SLOW_PAGE_MS"); // for tests
+		return text ? std::atof(text) : 2000.0;
+	}();
+	return ms;
+}
 //! Instances and proxies refuse URLs beyond about 8 KB. A filter or field list past its share (URL-encoded)
 //! is not sent: DuckDB filters locally, or the instance returns all fields. The result is the same.
 constexpr idx_t kMaxQueryBytes = 5000;
@@ -323,15 +329,15 @@ void FetchPage(const ScanBind &bind, ScanState &state, Stream &stream, idx_t lim
 			r = GetRows(*stream.client, path, params, stream.page);
 			break;
 		} catch (PageTooHeavy &e) {
-			auto smaller = SmallerPage(limit);
-			if (smaller == 0 && e.gateway) {
+			auto smaller = e.kind == PageTooHeavy::BYTES ? SmallerPage(limit, 1) : SmallerPage(limit);
+			if (smaller == 0 && e.kind == PageTooHeavy::TIMEOUT) {
 				stream.client->ReportHeavy(false); // cannot be the size: the usual retries
 				continue;
 			}
 			if (smaller == 0) {
-				throw IOException(e.text + ". Even a page of " + std::to_string(limit) +
-				                  " rows was too much: use a narrower filter or fewer columns");
+				throw IOException(e.text + ". Even a page of " + std::to_string(limit) + " row" + (limit == 1 ? "" : "s") + " was too much: use a narrower filter or fewer columns");
 			}
+			stream.client->Sleep(250);
 			limit = smaller; // from the same record on
 			idx_t now = state.page_size;
 			while (now > limit && !state.page_size.compare_exchange_weak(now, limit)) {
@@ -340,12 +346,19 @@ void FetchPage(const ScanBind &bind, ScanState &state, Stream &stream, idx_t lim
 	}
 	stream.client->ReportHeavy(true);
 	auto &rows = stream.page.rows;
+	auto previous = stream.cursor.last_sys_id;
 	for (auto row : rows) {
-		if (!InRange(stream.range, SysId(row))) {
+		auto id = SysId(row);
+		const bool in_order = !IsHexId(previous) || !IsHexId(id) || previous < id;
+		previous = id;
+		if (!InRange(stream.range, id) || !in_order) {
 			throw IOException("ServiceNow table " + bind.schema.name +
 			                  " returned records outside the key range it was asked for; SET servicenow_max_streams = 1 to read it "
 			                  "with one stream");
 		}
+	}
+	if (!rows.empty() && !IsSafeKey(previous)) { // it goes into the next query
+		throw IOException("ServiceNow table " + bind.schema.name + " has a record whose sys_id cannot be used in a query");
 	}
 	CheckStep(stream.cursor.Advance(rows.size(), limit, rows.empty() ? string() : SysId(rows.back()), r.Header("link"),
 	                                ParseCount(r.Header("x-total-count"))),
@@ -359,11 +372,8 @@ void ShareWork(ScanState &state, Stream &stream) {
 		return;
 	}
 	auto from = SysId(rows.front()), to = SysId(rows.back());
-	auto pages = EstimateRest(rows.size(), from, to, stream.range.hi) / static_cast<double>(rows.size());
 	lock_guard<mutex> guard(state.lock);
-	if (pages > kPagesPerCut && state.ranges.Size() < state.streams) {
-		state.ranges.Split(stream.range, SkewCuts(from, to, stream.range.hi, kPagesPerCut, state.streams));
-	}
+	state.ranges.Share(stream.range, rows.size(), from, to, state.streams);
 }
 
 //! Reads the first page and decides from it whether several streams are worth it.
@@ -379,9 +389,8 @@ void Plan(ClientContext &context, const ScanBind &bind, ScanState &state) {
 		state.governor->governor.AddScan(static_cast<uint32_t>(state.announced));
 	}
 	stream.client->ServeScan(state.stop);
-	const auto t0 = std::chrono::steady_clock::now();
 	FetchPage(bind, state, stream, bind.first_page);
-	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	const double ms = stream.client->LastMs();
 	auto &rows = stream.page.rows;
 	if (bind.max_streams < 2 || stream.cursor.done || rows.size() < 2) {
 		return;
@@ -487,12 +496,11 @@ bool NextPage(ClientContext &context, const ScanBind &bind, ScanState &state, un
 			stream->client->ReportHeavy(true);
 			stream->client->ServeScan(state.stop);
 		}
-		const auto t0 = std::chrono::steady_clock::now();
 		FetchPage(bind, state, *stream);
 		const auto n = stream->page.rows.size();
 		if (state.streams > 1 && n * 2 >= state.page_size) {
-			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-			const bool slow = ms > kSlowMs && ms > kSlowFactor * state.ms_per_row * static_cast<double>(n);
+			const double ms = stream->client->LastMs();
+			const bool slow = ms > SlowMs() && ms > kSlowFactor * state.ms_per_row * static_cast<double>(n);
 			stream->slow_pages = slow ? stream->slow_pages + 1 : 0;
 			if (stream->slow_pages == 2) {
 				stream->client->ReportSlow();
@@ -528,6 +536,9 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 	auto &stream = *local.stream;
 	const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, stream.page.rows.size() - stream.pos);
 	const auto row_id = state.row_id.fetch_add(static_cast<int64_t>(count));
+	if (bind.first_page > 0 && static_cast<idx_t>(row_id) + count >= bind.first_page) {
+		state.stop = true; // the LIMIT directly above needs no more: do not wait for streams that pause
+	}
 	for (idx_t out = 0; out < count; out++) {
 		auto row = stream.page.rows[stream.pos++];
 		for (idx_t i = 0; i < state.cols.size(); i++) {

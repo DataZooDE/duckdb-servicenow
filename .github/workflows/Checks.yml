@@ -96,6 +96,21 @@ jobs:
       - run: make sanitize_build
       - run: scripts/run_sanitized_tests.sh build/sanitize
 
+  tsan:
+    name: ThreadSanitizer (nightly and on demand)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/native-setup
+        with:
+          cache-key: tsan
+      - run: make tsan_build
+      - run: scripts/run_tsan_tests.sh build/tsan
+
   pdi:
     name: Contract and SQL against the PDI
     if: github.event_name == 'workflow_dispatch' && inputs.pdi

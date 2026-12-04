@@ -6,6 +6,8 @@ require servicenow
 
 require json
 
+require parquet
+
 require-env SERVICENOW_MOCK_URL
 
 statement ok
@@ -120,6 +122,31 @@ statement ok
 RESET servicenow_partition_threshold;
 
 statement ok
+RESET servicenow_max_streams;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_", "delay_ms": 400, "times": 100000}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(DISTINCT sys_id) FROM sn.u_synth_even;
+----
+30000
+
+query I
+SELECT max((e->>'$.active')::INTEGER) FROM entries('u_synth_even');
+----
+2
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+statement ok
+SET servicenow_max_streams = 4;
+
+statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 query IIII
@@ -131,6 +158,9 @@ query I
 SELECT max((e->>'$.active')::INTEGER) = 1 FROM entries('u_synth_even');
 ----
 true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_", "delay_ms": 60, "times": 100000}]');
 
 statement ok
 SET servicenow_partition_threshold = 5000;
@@ -155,10 +185,23 @@ SELECT count(*) < 110 FROM entries('u_synth_skew');
 true
 
 # the same content as one stream reads, for a filtered scan as well
-query I
-SELECT count(*) FROM ((SELECT * FROM sn.u_synth_skew WHERE u_flag) EXCEPT ALL (SELECT * FROM sn.u_synth_skew)) ;
+statement ok
+SET servicenow_max_streams = 1;
+
+statement ok
+CREATE TABLE one_stream AS SELECT * FROM sn.u_synth_skew WHERE u_flag;
+
+statement ok
+SET servicenow_max_streams = 4;
+
+statement ok
+CREATE TABLE four_streams AS SELECT * FROM sn.u_synth_skew WHERE u_flag;
+
+query III
+SELECT (SELECT count(*) FROM (FROM one_stream EXCEPT ALL FROM four_streams)), (SELECT count(*) FROM (FROM four_streams EXCEPT ALL FROM one_stream)),
+       (SELECT count(*) FROM one_stream) > 10000;
 ----
-0
+0	0	true
 
 query II
 SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_even WHERE u_value < 500;
@@ -296,6 +339,54 @@ statement error
 SET servicenow_partition_threshold = -1;
 ----
 servicenow_partition_threshold must be 0 or more, got -1
+
+# scans that run more than once, with few threads
+statement ok
+SET threads = 2;
+
+query I
+SELECT count(*) FROM (SELECT sys_id FROM sn.u_synth_even INTERSECT SELECT sys_id FROM sn.u_synth_even WHERE u_flag);
+----
+15000
+
+statement ok
+PREPARE twice AS SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_even WHERE u_value < $1;
+
+query II
+EXECUTE twice(500);
+----
+15000	15000
+
+query II
+EXECUTE twice(1000);
+----
+30000	30000
+
+query II
+WITH RECURSIVE r(n, c) AS (SELECT 1, 0::BIGINT UNION ALL SELECT n + 1, (SELECT count(DISTINCT sys_id) FROM sn.u_synth_even) FROM r WHERE n < 3)
+SELECT max(n), max(c) FROM r;
+----
+3	30000
+
+query I
+SELECT count(*) FROM range(3) t(i), LATERAL (SELECT sys_id FROM sn.u_synth_even WHERE u_value = i) x;
+----
+90
+
+statement ok
+SET threads = 8;
+
+# a file written from a throttled table
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_even", "skip": 5, "times": 2, "status": 429, "headers": {"Retry-After": "1"}}]');
+
+statement ok
+COPY (SELECT * FROM sn.u_synth_even) TO '{TEST_DIR}/even.parquet';
+
+query II
+SELECT (SELECT count(*) FROM (FROM '{TEST_DIR}/even.parquet' EXCEPT ALL FROM loaded)), (SELECT count(*) FROM (FROM loaded EXCEPT ALL FROM '{TEST_DIR}/even.parquet'));
+----
+0	0
 
 # several connections at once
 statement ok

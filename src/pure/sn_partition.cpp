@@ -1,5 +1,7 @@
 #include "sn_partition.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace duckdb {
@@ -85,6 +87,22 @@ Key Div(const Key &a, uint32_t n, uint32_t &rest) {
 
 bool IsHexId(const std::string &id) {
 	return id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+bool IsSafeKey(const std::string &id) {
+	if (id.empty()) {
+		return false;
+	}
+	std::string start;
+	for (unsigned char c : id) {
+		if (c == '^' || c < 0x20) {
+			return false;
+		}
+		if (start.size() < 11) {
+			start.push_back(static_cast<char>(std::tolower(c)));
+		}
+	}
+	return start != "javascript:";
 }
 
 std::string RangeQuery(const KeyRange &r, const std::string &last) {
@@ -180,6 +198,18 @@ bool RangeQueue::Take(KeyRange &out) {
 	out = std::move(ranges.front());
 	ranges.pop_front();
 	return true;
+}
+
+bool RangeQueue::Share(KeyRange &current, uint64_t rows, const std::string &first, const std::string &last,
+                       uint64_t streams) {
+	constexpr uint64_t kPagesPerCut = 8;
+	if (ranges.size() >= streams ||
+	    EstimateRest(rows, first, last, current.hi) <= static_cast<double>(kPagesPerCut * rows)) {
+		return false;
+	}
+	auto cuts = SkewCuts(first, last, current.hi, kPagesPerCut, streams);
+	Split(current, cuts);
+	return !cuts.empty();
 }
 
 void RangeQueue::Split(KeyRange &current, const std::vector<std::string> &cuts) {

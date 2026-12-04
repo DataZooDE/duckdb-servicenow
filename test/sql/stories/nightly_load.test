@@ -32,6 +32,9 @@ statement ok
 SET servicenow_partition_threshold = 0;
 
 statement ok
+SET servicenow_page_size = 10;
+
+statement ok
 CREATE TABLE incidents (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, state VARCHAR, sys_updated_on TIMESTAMPTZ);
 
 statement ok

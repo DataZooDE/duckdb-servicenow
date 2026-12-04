@@ -93,3 +93,6 @@ One per instance and process, shared by all connections. Pure state machine with
 - `NO_ORDER` is set whenever more than one stream is allowed: DuckDB asks before the first page is read.
 - **No `sys_created_on` fallback** (product owner): tables with unusual ids are read on one stream.
 - Direct vector writes are still open; the instance, not decoding, is the limit in every measurement so far.
+- **After review 5:** the slow-answer rule and the threshold use the time of the successful HTTP attempt only. A window that
+  comes from slow answers does not bind metadata; one from a 429 or 503 does, and ends after a minute without a scan. A
+  LIMIT directly above the scan stops the other streams once enough rows are handed out.

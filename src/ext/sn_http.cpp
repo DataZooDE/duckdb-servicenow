@@ -19,6 +19,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <unordered_set>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
@@ -40,6 +44,7 @@ struct CachedToken {
 
 std::mutex token_mutex;
 std::unordered_map<string, CachedToken> token_cache;
+std::unordered_set<string> token_requests; // credentials a token is being fetched for
 
 string Fingerprint(const Credentials &c) {
 	return c.instance + "|" + c.client_id + "|" + std::to_string(std::hash<string> {}(c.client_secret)) + "|" +
@@ -242,12 +247,40 @@ string PathOnlyTarget(const string &target) {
 }
 
 //! One request. A transport failure leaves `status` 0 and its text in `error`.
+//! A read that fails after this long was not just unlucky: the page takes too long.
+constexpr std::chrono::seconds kSlowFailure {10};
+
+//! Why there is no answer.
+struct Failure {
+	string error; // empty: there is one
+	bool tls = false;
+	bool connect = false;  // nothing was sent
+	bool too_long = false; // more than MaxPageBytes()
+};
+
+//! DuckDB's httplib has a limit of its own on one version and none on the other; a page beyond it is better read in parts.
+size_t MaxPageBytes() {
+	static const size_t bytes = [] {
+		auto text = EnvOr("SERVICENOW_MAX_PAGE_BYTES"); // for tests
+		return text.empty() ? size_t(64) << 20 : static_cast<size_t>(std::atoll(text.c_str()));
+	}();
+	return bytes;
+}
+
 HttpResponse Do(duckdb_httplib_openssl::Client &client, const string &method, const string &target,
                 const string &body, const string &content_type, const duckdb_httplib_openssl::Headers &headers,
-                string &error, bool &tls_error) {
+                size_t max_bytes, Failure &failure) {
+	string received;
 	duckdb_httplib_openssl::Result res = [&]() {
 		if (method == "GET") {
-			return client.Get(target, headers);
+			return client.Get(target, headers, [&](const char *data, size_t n) {
+				if (received.size() + n > max_bytes) {
+					failure.too_long = true;
+					return false;
+				}
+				received.append(data, n);
+				return true;
+			});
 		} else if (method == "POST") {
 			return client.Post(target, headers, body, content_type);
 		} else if (method == "PATCH") {
@@ -262,16 +295,53 @@ HttpResponse Do(duckdb_httplib_openssl::Client &client, const string &method, co
 	if (!res) {
 		using E = duckdb_httplib_openssl::Error;
 		auto e = res.error();
-		error = duckdb_httplib_openssl::to_string(e);
-		tls_error = e == E::SSLConnection || e == E::SSLLoadingCerts || e == E::SSLServerVerification ||
-		            e == E::SSLServerHostnameVerification;
+		failure.error = failure.too_long ? "the answer is longer than " + std::to_string(max_bytes) + " bytes"
+		                                 : duckdb_httplib_openssl::to_string(e);
+		failure.tls = e == E::SSLConnection || e == E::SSLLoadingCerts || e == E::SSLServerVerification ||
+		              e == E::SSLServerHostnameVerification;
+		failure.connect = failure.tls || e == E::Connection || e == E::ConnectionTimeout;
 		return HttpResponse();
 	}
-	return Convert(res);
+	auto r = Convert(res);
+	if (method == "GET") {
+		r.body = std::move(received);
+	}
+	return r;
 }
 
-//! A read that fails after this long was not just unlucky: the page takes too long.
-constexpr std::chrono::seconds kSlowFailure {10};
+//! Runs `request` on a thread of its own, so that a user or a failed stream does not wait for an instance that says
+//! nothing. httplib allows stop() from another thread; while it connects, stop() waits for that.
+void RunAbortable(duckdb_httplib_openssl::Client &client, const std::function<bool()> &cancelled,
+                  const std::function<void()> &request) {
+	std::mutex lock;
+	std::condition_variable finished;
+	bool done = false;
+	std::exception_ptr failure;
+	std::thread worker([&] {
+		try {
+			request();
+		} catch (...) {
+			failure = std::current_exception();
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		done = true;
+		finished.notify_one();
+	});
+	{
+		std::unique_lock<std::mutex> guard(lock);
+		while (!finished.wait_for(guard, std::chrono::milliseconds(50), [&] { return done; })) {
+			if (cancelled()) {
+				guard.unlock();
+				client.stop(); // again if it came before the request had started
+				guard.lock();
+			}
+		}
+	}
+	worker.join();
+	if (failure) {
+		std::rethrow_exception(failure);
+	}
+}
 
 int64_t NowMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -352,19 +422,19 @@ void SnClient::CheckInterrupt() {
 	}
 }
 
-Governor::Permit SnClient::Acquire(const string &method, const string &target) {
+Governor::Permit SnClient::Acquire(const string &method, const string &target, bool login) {
 	while (true) {
 		CheckInterrupt();
 		int64_t wait = 0;
 		{
 			std::lock_guard<std::mutex> guard(governor->lock);
-			if (governor->governor.TryAcquire(NowMs(), last_permit, wait, stop == nullptr)) {
+			if (governor->governor.TryAcquire(NowMs(), last_permit, wait, login || stop == nullptr)) {
 				return last_permit;
 			}
 		}
 		if (deadline != std::chrono::steady_clock::time_point() &&
 		    std::chrono::steady_clock::now() + std::chrono::milliseconds(wait) > deadline) {
-			ThrowTransport(method, target, "no answer in time", false, 1);
+			ThrowTransport(method, target, "the instance asked for a pause, and there is no time to wait for its end", false, 1);
 		}
 		Sleep(static_cast<long>(wait));
 	}
@@ -389,8 +459,10 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 	const auto key = PoolKey(instance, creds, ca_file);
 	// what may be sent twice: reads, and the request for a token. Anything else gets a connection of its own.
 	const bool repeatable = method == "GET" || target == "/oauth_token.do";
+	const bool login = target == "/oauth_token.do";
+	const bool page = report_heavy && method == "GET";
 	const bool hurried = deadline != std::chrono::steady_clock::time_point();
-	auto limited = [&](unique_ptr<duckdb_httplib_openssl::Client> c) { // a pooled connection carries the last user's limits
+	auto limit = [&](duckdb_httplib_openssl::Client &c) { // a pooled connection carries the last user's limits
 		std::chrono::milliseconds left(300000);
 		if (hurried) {
 			left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -398,22 +470,19 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 				ThrowTransport(method, target, "no answer in time", false, 1);
 			}
 		}
-		c->set_connection_timeout(std::min<std::chrono::milliseconds>(left, std::chrono::seconds(30)));
-		c->set_read_timeout(left);
-		c->set_max_timeout(hurried ? left : std::chrono::milliseconds(0));
-		return c;
+		c.set_connection_timeout(std::min<std::chrono::milliseconds>(left, std::chrono::seconds(30)));
+		c.set_read_timeout(left);
+		c.set_max_timeout(hurried ? left : std::chrono::milliseconds(0));
 	};
 	auto lease = repeatable ? ConnectionPool::Get().Take(key) : ConnectionPool::Lease();
 	bool reused = lease.client != nullptr;
 	auto open = [&]() {
 		Discard(std::move(lease.client));
-		lease.client = limited(MakeClient(instance, ca_file));
+		lease.client = MakeClient(instance, ca_file);
 		lease.opened = std::chrono::steady_clock::now();
 		reused = false;
 	};
-	if (reused) {
-		lease.client = limited(std::move(lease.client));
-	} else {
+	if (!reused) {
 		open();
 	}
 	duckdb_httplib_openssl::Headers headers = {
@@ -423,42 +492,69 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 	}
 	for (int attempt = 0;; attempt++) {
 		CheckInterrupt();
-		string error;
-		bool tls_error = false;
-		const auto permit = Acquire(method, target);
+		Failure failure;
+		const auto permit = Acquire(method, target, login);
 		PermitGuard held(*governor, permit);
+		limit(*lease.client); // after the wait for the permit
 		const auto sent = std::chrono::steady_clock::now();
-		auto r = Do(*lease.client, method, target, body, content_type, headers, error, tls_error);
-		if (error.empty() && (r.status == 429 || r.status == 503)) {
+		HttpResponse r;
+		auto request = [&] {
+			r = Do(*lease.client, method, target, body, content_type, headers, page ? MaxPageBytes() : size_t(1) << 30, failure);
+		};
+		if (repeatable) {
+			RunAbortable(*lease.client, [&] { return context.IsInterrupted() || (stop && *stop); }, request);
+		} else {
+			request(); // a write that may have arrived is worth its answer
+		}
+		const auto took = std::chrono::steady_clock::now() - sent;
+		if (failure.error.empty() && (r.status == 429 || r.status == 503)) {
 			auto after = r.Header("retry-after");
 			held.Release(Governor::Outcome::THROTTLED, after.empty() ? -1 : RetryDelayMs(after, 0));
 		} else {
-			held.Release(error.empty() && r.status < 500 ? Governor::Outcome::SUCCESS : Governor::Outcome::OTHER);
+			held.Release(failure.error.empty() && r.status < 500 ? Governor::Outcome::SUCCESS : Governor::Outcome::OTHER);
 		}
-		if (!error.empty() && reused && !tls_error && std::chrono::steady_clock::now() - sent < std::chrono::seconds(1)) {
-			// the instance had closed the idle connection: not a failed attempt. A time-out is one.
-			open();
-			attempt--;
-			continue;
-		}
-		if (!error.empty()) {
-			if (report_heavy && !tls_error && std::chrono::steady_clock::now() - sent > kSlowFailure) {
+		if (!failure.error.empty()) {
+			try {
+				CheckInterrupt(); // we may have ended it ourselves
+			} catch (...) {
 				Discard(std::move(lease.client));
-				throw PageTooHeavy {"ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed: " + error, true};
+				throw;
+			}
+			if (failure.too_long) {
+				Discard(std::move(lease.client));
+				auto text = "ServiceNow request " + method + " " + PathOnlyTarget(target) + " stopped: " + failure.error;
+				if (page) {
+					throw PageTooHeavy {text, PageTooHeavy::BYTES};
+				}
+				throw IOException(text);
+			}
+			if (reused && !failure.tls && took < std::chrono::seconds(1)) {
+				// the instance had closed the idle connection: not a failed attempt. A time-out is one.
+				open();
+				attempt--;
+				continue;
+			}
+			if (page && !failure.connect && took > kSlowFailure) {
+				Discard(std::move(lease.client));
+				throw PageTooHeavy {"ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed: " + failure.error,
+				                    PageTooHeavy::TIMEOUT};
 			}
 			// a read can be repeated; whether a write arrived is unknown
-			if (!repeatable || tls_error || attempt >= max_retries) {
+			if (!repeatable || failure.tls || attempt >= max_retries) {
 				Discard(std::move(lease.client));
-				ThrowTransport(method, target, error, tls_error, attempt + 1);
+				ThrowTransport(method, target, failure.error, failure.tls, attempt + 1);
 			}
 			Sleep(RetryDelayMs("", attempt));
 			open();
 			continue;
 		}
+		last_ms = std::chrono::duration<double, std::milli>(took).count();
 		auto kind = ParseError(r.status, "").kind;
-		if (report_heavy && r.status == 504) {
+		// a gateway gave up on the page: at once if it waited for long, otherwise when it does so again
+		if (page && r.status == 504 && (took > kSlowFailure || attempt > 0)) {
 			ConnectionPool::Get().Return(key, std::move(lease));
-			throw PageTooHeavy {FormatError(ParseError(r.status, Redact(r.body)), method, PathOnlyTarget(target)), true};
+			throw PageTooHeavy {FormatError(ParseError(r.status, Redact(r.body)), method, PathOnlyTarget(target)),
+			                    PageTooHeavy::TIMEOUT};
 		}
 		// 429: refused before anything happened. After the others a write may have been applied.
 		if ((r.status == 429 || (repeatable && (r.status == 502 || r.status == 503 || r.status == 504))) &&
@@ -498,14 +594,32 @@ string SnClient::AuthorizationHeader(bool force_refresh) {
 		return "Basic " + duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password);
 	}
 	auto key = Fingerprint(creds);
-	{
-		std::lock_guard<std::mutex> guard(token_mutex);
-		auto it = token_cache.find(key);
-		if (!force_refresh && it != token_cache.end() && it->second.expires > std::chrono::steady_clock::now()) {
-			last_token = it->second.access_token;
-			return "Bearer " + last_token;
+	const auto rejected = force_refresh ? last_token : string();
+	while (true) { // one stream fetches a token, the others wait for it
+		{
+			std::lock_guard<std::mutex> guard(token_mutex);
+			auto it = token_cache.find(key);
+			if (it != token_cache.end() && it->second.access_token != rejected &&
+			    it->second.expires > std::chrono::steady_clock::now()) {
+				last_token = it->second.access_token;
+				return "Bearer " + last_token;
+			}
+			if (token_requests.insert(key).second) {
+				break;
+			}
 		}
+		if (deadline != std::chrono::steady_clock::time_point() && std::chrono::steady_clock::now() > deadline) {
+			ThrowTransport("POST", "/oauth_token.do", "no answer in time", false, 1);
+		}
+		Sleep(20);
 	}
+	struct Finished {
+		string key;
+		~Finished() {
+			std::lock_guard<std::mutex> guard(token_mutex);
+			token_requests.erase(key);
+		}
+	} finished {key};
 	QueryParams form = {{"grant_type", "client_credentials"},
 	                    {"client_id", creds.client_id},
 	                    {"client_secret", creds.client_secret}};
@@ -582,7 +696,7 @@ HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &qu
 	case ResultKind::ERROR_BODY: {
 		auto text = "ServiceNow answered GET " + path + " with an error after it had started: " + client.Redact(error);
 		if (client.ReportsHeavy()) {
-			throw PageTooHeavy {text, false};
+			throw PageTooHeavy {text, PageTooHeavy::CANCELLED};
 		}
 		throw IOException(text);
 	}
@@ -597,11 +711,10 @@ HttpResponse PlainHttp(ClientContext &context, const InstanceUrl &instance, cons
 	auto client = MakeClient(instance, "");
 	duckdb_httplib_openssl::Headers headers = {{"Accept", "application/json"},
 	                                           {"User-Agent", SnClient::UserAgent()}};
-	string error;
-	bool tls_error = false;
-	auto r = Do(*client, method, target, body, "application/json", headers, error, tls_error);
-	if (!error.empty()) {
-		ThrowTransport(method, target, error, tls_error, 1);
+	Failure failure;
+	auto r = Do(*client, method, target, body, "application/json", headers, size_t(1) << 30, failure);
+	if (!failure.error.empty()) {
+		ThrowTransport(method, target, failure.error, failure.tls, 1);
 	}
 	return r;
 }

@@ -489,7 +489,7 @@ def create_app() -> Flask:
         name = spec.get("name", "")
         if not name.startswith("u_synth_"):
             return envelope(400, "Synthetic table names must start with u_synth_")
-        store.add_synthetic(name, int(spec.get("rows", 1000)), float(spec.get("skew", 0.0)), bool(spec.get("messy")))
+        store.add_synthetic(name, int(spec.get("rows", 1000)), float(spec.get("skew", 0.0)), bool(spec.get("messy")), int(spec.get("wide", 0)))
         return jsonify({"ok": True, "name": name})
 
     return app

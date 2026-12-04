@@ -38,7 +38,7 @@ struct StreamStopped {};
 //! The instance did not manage a page of this size: a time-out, or its quota cancelled the request. A smaller one may work.
 struct PageTooHeavy {
 	string text;
-	bool gateway; // a time-out on the way, which the same request may survive
+	enum Kind { CANCELLED, TIMEOUT, BYTES } kind; // by the instance; on the way, so the same request may survive; our own limit
 };
 
 //! One ServiceNow instance, authenticated. Retries 429/502/503/504 (Retry-After honoured),
@@ -67,7 +67,7 @@ public:
 		deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
 	}
 
-	//! A read that takes too long throws PageTooHeavy at once instead of being repeated as it is.
+	//! A table page that takes too long or is too long throws PageTooHeavy instead of being repeated as it is.
 	void ReportHeavy(bool on) {
 		report_heavy = on;
 	}
@@ -80,6 +80,12 @@ public:
 	void ServeScan(const std::atomic<bool> &stop_p) {
 		stop = &stop_p;
 	}
+	//! Time the last successful request took, without waiting for a permit, pauses and failed attempts.
+	double LastMs() const {
+		return last_ms;
+	}
+	//! Waits; ends early like any request when the query is cancelled.
+	void Sleep(long ms);
 	//! The last answer took much longer than earlier ones of this scan.
 	void ReportSlow();
 	shared_ptr<SharedGovernor> Governed() const {
@@ -95,8 +101,7 @@ public:
 private:
 	//! What to do about a 401 or 403, to append to the instance's own words.
 	string Advice(int status) const;
-	void Sleep(long ms);
-	Governor::Permit Acquire(const string &method, const string &target);
+	Governor::Permit Acquire(const string &method, const string &target, bool login);
 	string AuthorizationHeader(bool force_refresh);
 	HttpResponse Exchange(const string &method, const string &target, const string &body,
 	                      const string &content_type, const string &authorization);
@@ -109,6 +114,7 @@ private:
 	const std::atomic<bool> *stop = nullptr;
 	shared_ptr<SharedGovernor> governor;
 	Governor::Permit last_permit;
+	double last_ms = 0;
 	std::chrono::steady_clock::time_point deadline; // the epoch: none
 	string ca_file;
 	string last_token;

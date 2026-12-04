@@ -146,7 +146,7 @@ class Store:
                 raise
             self.con.execute("COMMIT")
 
-    def add_synthetic(self, name: str, rows: int, skew: float = 0.0, messy: bool = False) -> None:
+    def add_synthetic(self, name: str, rows: int, skew: float = 0.0, messy: bool = False, wide: int = 0) -> None:
         with self.lock:
             if name in registry.TABLES:
                 self.con.execute(f"DROP TABLE IF EXISTS {q(registry.physical_table(name))}")
@@ -164,6 +164,8 @@ class Store:
                        'row ' || i, (i % 1000)::INTEGER, (i % 997) * 1.5, i % 2 = 0,
                        TIMESTAMP '2025-01-01' + to_seconds(i * 7)
                 FROM range(?) t(i)""", [skew, name, name, name, rows])
+            if wide:  # long texts
+                self.con.execute(f"UPDATE {q(registry.physical_table(name))} SET u_name = rpad(u_name, ?, 'x')", [wide])
             if messy:  # empty values, mixed case, characters with a meaning in encoded queries, few distinct values
                 self.con.execute(f"""
                     UPDATE {q(registry.physical_table(name))} SET

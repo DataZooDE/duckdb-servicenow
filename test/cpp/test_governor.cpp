@@ -265,3 +265,52 @@ TEST_CASE("slow answers halve the streams without a pause, once per burst", "[go
 	}
 	CHECK(g.Limit() == 8);
 }
+
+TEST_CASE("a throttled instance recovers without a scan, too", "[governor]") {
+	for (bool scan_first : {true, false}) {
+		Governor g;
+		if (scan_first) {
+			g.AddScan(2);
+		}
+		Governor::Permit p, q;
+		int64_t wait;
+		REQUIRE(g.TryAcquire(0, p, wait, true));
+		g.Release(p, Outcome::THROTTLED, 0, 0);
+		if (scan_first) {
+			g.RemoveScan(2);
+		}
+		REQUIRE(g.TryAcquire(1, p, wait, true));
+		CHECK_FALSE(g.TryAcquire(1, q, wait, true)); // one at a time for now
+		g.Release(p, Outcome::SUCCESS, 1);
+		for (int i = 0; i < 100; i++) {
+			REQUIRE(g.TryAcquire(2 + i, p, wait, true));
+			g.Release(p, Outcome::SUCCESS, 2 + i);
+		}
+		REQUIRE(g.TryAcquire(200, p, wait, true));
+		CHECK(g.TryAcquire(200, q, wait, true));
+	}
+}
+
+TEST_CASE("one hanging request does not block the others for good after a throttle", "[governor]") {
+	Governor g;
+	Governor::Permit p, hanging;
+	int64_t wait;
+	REQUIRE(g.TryAcquire(0, p, wait, true));
+	g.Release(p, Outcome::THROTTLED, 0, 0);
+	REQUIRE(g.TryAcquire(1, hanging, wait, true));
+	CHECK_FALSE(g.TryAcquire(30000, p, wait, true));
+	CHECK(g.TryAcquire(61000, p, wait, true));
+}
+
+TEST_CASE("metadata does not wait for scans after slow answers", "[governor]") {
+	Governor g;
+	g.AddScan(2);
+	auto held = Fill(g, 0);
+	REQUIRE(held.size() == 2);
+	g.Slow(held[0]);
+	REQUIRE(g.Limit() == 1);
+	Governor::Permit p;
+	int64_t wait;
+	CHECK_FALSE(g.TryAcquire(0, p, wait));
+	CHECK(g.TryAcquire(0, p, wait, true));
+}
