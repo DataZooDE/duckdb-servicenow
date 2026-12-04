@@ -22,10 +22,10 @@ struct PageCursor {
 	int64_t offset = 0;      // only non-zero while stepping over pages whose rows are all hidden
 	bool done = false;
 
-	//! `raw`: X-Total-Count of a request without a count, i.e. the rows of this page before ACLs hid some; -1 if
-	//! unknown. `link`: the Link header, which instances send only with a count; empty otherwise.
+	//! `raw`: X-Total-Count, -1 if absent. Without a count it is the rows of this page before ACLs hid some; with one
+	//! (`counted`) the total of the query. `link`: the Link header, sent only with a count and only if rows follow.
 	PageStep Advance(uint64_t rows, uint64_t page_size, const std::string &page_last_sys_id, const std::string &link,
-	                 int64_t raw = -1);
+	                 int64_t raw = -1, bool counted = false);
 };
 
 //! X-Total-Count as a number; -1 when absent or not a number.

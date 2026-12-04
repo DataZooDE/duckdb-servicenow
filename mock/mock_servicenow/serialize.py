@@ -59,12 +59,15 @@ def display_string(f: registry.Field, v: Any, refs: dict[str, dict[str, str]]) -
 
 class Renderer:
     def __init__(self, store: Store, table: str, base_url: str, display: str = "false",
-                 exclude_link: bool = False, fields: list[str] | None = None) -> None:
+                 exclude_link: bool = False, fields: list[str] | None = None, visible=lambda table, rows: rows) -> None:
         self.store = store
+        self.table = table
+        self.visible = visible
         self.base = base_url.rstrip("/")
         self.display = display.lower() if display else "false"
         self.exclude_link = exclude_link
         fmap = registry.field_map(table)
+        self.walked = [n for n in fields or [] if "." in n]  # reference.field[.field ...], answered under its path
         if fields:
             # unknown names are silently omitted, as on an instance
             self.fields = [fmap[n] for n in fields if n in fmap]
@@ -89,7 +92,26 @@ class Renderer:
 
     def render(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         refs = self._refs(rows)
-        return [self._one(r, refs) for r in rows]
+        out = [self._one(r, refs) for r in rows]
+        for path in self.walked:
+            for row, shown in zip(rows, out):
+                shown[path] = self._walk(row, path)
+        return out
+
+    def _walk(self, row: dict[str, Any], path: str) -> str:
+        """Raw value at the end of a dot-walk; empty when a record on the way is missing or hidden."""
+        table, cur = self.table, row
+        *hops, leaf = path.split(".")
+        for name in hops:
+            f = registry.field_map(table).get(name)
+            if f is None or not f.reference or not cur.get(name):
+                return ""
+            table, found = f.reference, self.store.get(f.reference, cur[name])
+            if found is None or not self.visible(table, [found]):
+                return ""
+            cur = found
+        f = registry.field_map(table).get(leaf)
+        return raw_string(f, cur.get(leaf)) if f else ""
 
     def _one(self, row: dict[str, Any], refs: dict[str, dict[str, str]]) -> dict[str, Any]:
         out: dict[str, Any] = {}

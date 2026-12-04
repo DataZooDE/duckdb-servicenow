@@ -217,6 +217,7 @@ def create_app() -> Flask:
             display=request.args.get("sysparm_display_value", "false"),
             exclude_link=_truthy(request.args.get("sysparm_exclude_reference_link")),
             fields=[f.strip() for f in fields.split(",") if f.strip()] if fields else None,
+            visible=visible,
         )
 
     def link_header(limit: int, offset: int, total: int) -> str:

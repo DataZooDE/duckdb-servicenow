@@ -168,3 +168,14 @@ def test_a_field_can_be_added_at_runtime_and_reset_removes_it(client, base_url):
 def test_over_long_urls_are_refused(client):
     r = client.get("/api/now/table/incident", params={"sysparm_query": "numberIN" + ",".join(["x" * 32] * 300)})
     assert r.status_code == 414
+
+
+def test_dot_walked_fields(client):
+    params = {"sysparm_query": "name=cmdb_ci_server", "sysparm_exclude_reference_link": "true",
+              "sysparm_fields": "name,super_class,super_class.name,super_class.super_class.name,super_class.super_class.super_class"}
+    row = client.get("/api/now/table/sys_db_object", params=params).json()["result"][0]
+    assert row["super_class.name"] == "cmdb_ci_computer" and row["super_class.super_class.name"] == "cmdb_ci"
+    assert row["super_class.super_class.super_class"] == ""
+    client.post("/__mock/row_acls", json=[{"table": "sys_db_object", "hide": "name=cmdb_ci_computer"}])
+    row = client.get("/api/now/table/sys_db_object", params=params).json()["result"][0]
+    assert row["super_class"] and row["super_class.name"] == "" and row["super_class.super_class.name"] == ""

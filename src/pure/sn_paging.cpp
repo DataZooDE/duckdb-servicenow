@@ -34,12 +34,16 @@ int64_t ParseCount(const std::string &h) {
 }
 
 PageStep PageCursor::Advance(uint64_t rows, uint64_t page_size, const std::string &page_last, const std::string &link,
-                             int64_t raw) {
+                             int64_t raw, bool counted) {
 	const auto next = NextOffset(link);
+	if (counted && link.empty() && raw >= 0 && static_cast<uint64_t>(raw) <= page_size) {
+		done = true; // all rows of the query fitted, and the instance names no further page
+		return PageStep::OK;
+	}
 	if (rows == 0) {
 		if (next > offset) {
 			offset = next; // every row of this page is hidden from the user
-		} else if (link.empty() && raw > 0) {
+		} else if (link.empty() && raw > 0 && !counted) {
 			offset += raw;
 		} else {
 			done = true;

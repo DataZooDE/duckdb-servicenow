@@ -252,13 +252,13 @@ public:
 	}
 
 private:
-	static bool Expired(ClientContext &context, const SnTable &table) {
+	static int64_t Ttl(ClientContext &context) {
 		Value v;
-		int64_t ttl = 3600;
-		if (duckdb_compat::TryGetContextSetting(context, "servicenow_metadata_ttl", v) && !v.IsNull()) {
-			ttl = v.GetValue<int64_t>();
-		}
-		return std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(ttl);
+		return duckdb_compat::TryGetContextSetting(context, "servicenow_metadata_ttl", v) && !v.IsNull() ? v.GetValue<int64_t>()
+		                                                                                                  : 3600;
+	}
+	static bool Expired(ClientContext &context, const SnTable &table) {
+		return std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(Ttl(context));
 	}
 
 	//! Queries may still hold an entry: it lives until DETACH.
@@ -284,7 +284,7 @@ private:
 		if (todo.empty()) {
 			return;
 		}
-		auto schemas = meta.Load(client, todo, reload);
+		auto schemas = meta.Load(client, todo, Ttl(context), reload);
 		lock_guard<mutex> guard(lock);
 		for (auto &n : todo) { // a table that was dropped on the instance
 			auto it = tables.find(n);

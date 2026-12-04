@@ -1,0 +1,89 @@
+# name: test/sql/mock/request_budget.test
+# description: how many requests a user's first statements cost: each one takes 0.2 s or more on a real instance
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+CREATE MACRO used() AS TABLE
+SELECT count(*) AS n, string_agg(split_part(e->>'$.path', '/', 5), ' ' ORDER BY (e->>'$.ts')::DOUBLE) AS tables
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+query II
+FROM used();
+----
+1	sys_db_object
+
+# the ancestors in one request, the dictionary in one, the rows, and the proof that no more follow
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE active;
+
+query II
+FROM used();
+----
+4	sys_db_object sys_dictionary incident incident
+
+# columns are known now
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident;
+
+query II
+FROM used();
+----
+2	incident incident
+
+# a sibling reads its own columns only; those of task are known
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+DESCRIBE sn.problem;
+
+query II
+FROM used();
+----
+2	sys_db_object sys_dictionary
+
+query I
+SELECT e->>'$.args.sysparm_query' LIKE 'nameINproblem^%' FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' LIKE '%/sys_dictionary';
+----
+true
+
+# an ancestor of a known table needs no request for the hierarchy
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+DESCRIBE sn.task;
+
+query II
+FROM used();
+----
+0	NULL
+

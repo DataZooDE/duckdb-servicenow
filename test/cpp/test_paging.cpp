@@ -91,3 +91,29 @@ TEST_CASE("without a count the raw row count decides (what a real instance sends
 	CHECK(c.Advance(0, 5, "", "", 0) == PageStep::OK);
 	CHECK(c.done);
 }
+
+TEST_CASE("with a count X-Total-Count is the total of the query, not this page", "[paging]") {
+	const bool counted = true;
+	PageCursor all; // everything fits: no Link header, no second request
+	CHECK(all.Advance(91, 1000, "zz", "", 91, counted) == PageStep::OK);
+	CHECK(all.done);
+	PageCursor hidden; // 10 of 91 rows hidden: still everything
+	hidden.Advance(81, 1000, "zz", "", 91, counted);
+	CHECK(hidden.done);
+	PageCursor capped; // the instance returned less than asked: Link names the next page
+	capped.Advance(100, 1000, "aa", kNext, 2000, counted);
+	CHECK_FALSE(capped.done);
+	CHECK(capped.last_sys_id == "aa");
+	PageCursor odd; // more rows than fit, but no Link: do not trust it
+	odd.Advance(1000, 1000, "aa", "", 2000, counted);
+	CHECK_FALSE(odd.done);
+	PageCursor all_hidden; // the total must not be taken for the rows of this page
+	all_hidden.Advance(0, 100, "", kNext, 2000, counted);
+	CHECK(all_hidden.offset == 100);
+	PageCursor none;
+	none.Advance(0, 100, "", "", 0, counted);
+	CHECK(none.done);
+	PageCursor unknown; // no header at all: an empty page ends it, as without a count
+	unknown.Advance(5, 100, "aa", "", -1, counted);
+	CHECK_FALSE(unknown.done);
+}

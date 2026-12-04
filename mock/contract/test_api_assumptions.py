@@ -154,6 +154,17 @@ def test_metadata_tables(client):
     assert any(r["element"] == "impact" for r in rows("sys_choice", "nameINincident,task^inactive=false", "name,element"))
 
 
+@pytest.mark.assumption("A-4")
+def test_a_table_and_all_its_ancestors_in_one_request(client):
+    r = client.get("/api/now/table/sys_db_object", params={
+        "sysparm_query": "name=cmdb_ci_server", "sysparm_exclude_reference_link": "true",
+        "sysparm_fields": "sys_id,name,super_class,super_class.name,super_class.super_class,super_class.super_class.name"})
+    row = r.json()["result"][0]
+    assert row["super_class.name"].startswith("cmdb_ci") and row["super_class.super_class.name"].startswith("cmdb")
+    assert len(row["super_class"]) == 32 and len(row["super_class.super_class"]) == 32
+    assert r.headers["X-Total-Count"] == "1" and "Link" not in r.headers
+
+
 # --- A-7 / A-8 wire formats --------------------------------------------------------------------------
 @pytest.mark.assumption("A-7")
 def test_currency_wire_format(client, observe):
