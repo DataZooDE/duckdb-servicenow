@@ -75,6 +75,16 @@ sanitize_build:
 sanitize: sanitize_build
 	scripts/run_sanitized_tests.sh build/sanitize
 
+# The suites with several streams and connections under ThreadSanitizer (build/tsan).
+.PHONY: tsan tsan_build
+tsan_build:
+	mkdir -p build/tsan
+	cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_RELEASE_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=Release \
+	  -DENABLE_THREAD_SANITIZER=1 -DENABLE_SANITIZER=0 -DENABLE_UBSAN=0 -DCMAKE_CXX_FLAGS="-g1" -S $(DUCKDB_SRCDIR) -B build/tsan
+	cmake --build build/tsan --config Release
+tsan: tsan_build
+	scripts/run_tsan_tests.sh build/tsan
+
 # TLS, proxies, cancellation, sandbox: through a stock CLI (mock/e2e).
 .PHONY: test_e2e
 test_e2e: release

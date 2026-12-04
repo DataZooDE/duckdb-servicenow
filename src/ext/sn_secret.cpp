@@ -98,6 +98,18 @@ static void PageSizeIsPositive(ClientContext &, SetScope, Value &v) {
 	}
 }
 
+static void StreamsInRange(ClientContext &, SetScope, Value &v) {
+	if (!v.IsNull() && (IntegerValue::Get(v) < 1 || IntegerValue::Get(v) > 32)) {
+		throw InvalidInputException("servicenow_max_streams must be between 1 and 32, got " + v.ToString());
+	}
+}
+
+static void ThresholdIsNotNegative(ClientContext &, SetScope, Value &v) {
+	if (!v.IsNull() && BigIntValue::Get(v) < 0) {
+		throw InvalidInputException("servicenow_partition_threshold must be 0 or more, got " + v.ToString());
+	}
+}
+
 static void TtlIsNotNegative(ClientContext &, SetScope, Value &v) {
 	if (!v.IsNull() && BigIntValue::Get(v) < 0) {
 		throw InvalidInputException("servicenow_metadata_ttl must be 0 (always reload) or more seconds, got " +
@@ -120,6 +132,14 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "Rows per Table API page (sysparm_limit) for scans. NULL: 200 to 10000, the fewer columns a query reads the "
 	                          "more. A page the instance does not manage in time is halved.",
 	                          LogicalType::INTEGER, Value(LogicalType::INTEGER), PageSizeIsPositive);
+	config.AddExtensionOption("servicenow_max_streams",
+	                          "Requests at a time when a large table is read (1 to 32). Fewer are used when the instance throttles or "
+	                          "slows down. 1: one after the other, in sys_id order.",
+	                          LogicalType::INTEGER, Value::INTEGER(2), StreamsInRange);
+	config.AddExtensionOption("servicenow_partition_threshold",
+	                          "Estimated rows still to read above which a scan uses several streams. NULL: when more than about "
+	                          "four seconds of work remain.",
+	                          LogicalType::BIGINT, Value(LogicalType::BIGINT), ThresholdIsNotNegative);
 	config.AddExtensionOption("servicenow_metadata_ttl",
 	                          "Seconds before an attached table's columns are read from the instance again "
 	                          "(0: for every statement; servicenow_refresh_metadata() does it at once).",

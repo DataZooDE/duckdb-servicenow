@@ -10,10 +10,14 @@ instance and only shows stream scaling when the latency dominates.
 | 2026-12-04 | `81f822d` | 1 (before Phase 6) | 1,000,000 | 1000 | 200 ms | **4,453** | 500157532296 |
 | 2026-12-04 | `81f822d` | 1 (before Phase 6) | 200,000 | 1000 | 0 ms | 44,334 | 99924861281 |
 | 2026-12-04 | calculated pages | 1 | 200,000 | NULL (4,000) | 200 ms | 13,058 | 99924861281 |
+| 2026-12-04 | Phase 6 | 1 | 1,000,000 | 1000 | 200 ms | 4,465 | 500157532296 |
+| 2026-12-04 | Phase 6 | 2 (default) | 1,000,000 | 1000 | 200 ms | 8,496 | 500157532296 |
+| 2026-12-04 | Phase 6 | 4 | 1,000,000 | 1000 | 200 ms | **16,971** | 500157532296 |
 
+Peak memory with 1, 2 and 4 streams: 185, 189 and 201 MB.
 Peak memory of the client in the runs over 200,000 rows: 181 MB with pages of 1000, 161 MB with calculated ones.
 
-**Phase 6 target:** at least 3 × 4,453 = 13,359 rows/s with 4 streams at 200 ms latency (BRD acceptance 2).
+**Phase 6 target, met:** at least 3 × 4,453 = 13,359 rows/s with 4 streams at 200 ms latency (BRD acceptance 2).
 Machine: AMD Ryzen 9 3950X, mock and client on the same host.
 
 ## What a user does first, on a real instance
@@ -32,3 +36,6 @@ Machine: AMD Ryzen 9 3950X, mock and client on the same host.
 | scan 20,342 rows, 4 fields | 43.2 | 12.2 | 12.0 | 14.0 | **8.8** |
 
 Single runs on 2026-12-04; repeated runs differ by some tenths of a second.
+
+**Large scan on the same instance:** 134,088 rows of `sys_dictionary`, 5 fields: 229 s with one stream, 116 s with two (the
+default), 62 s with four. The same counts each time, no 429.

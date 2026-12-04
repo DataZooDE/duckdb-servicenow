@@ -1,0 +1,1 @@
+# Only findings outside this extension, each with its reason.

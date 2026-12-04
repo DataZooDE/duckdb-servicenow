@@ -27,13 +27,15 @@ CASES = [
     ("SHOW TABLES", "SELECT count(*) FROM (SHOW TABLES FROM sn);"),
     ("scan 20k rows, 4 fields", "SELECT count(DISTINCT sys_id), count(name), count(element), count(\"value\") FROM sn.sys_choice;"),
 ]
+WIDE = "SELECT count(DISTINCT sys_id), count(name), count(element), count(internal_type), count(column_label) FROM sn.sys_dictionary;"
+CASES += [(f"large scan, {n} stream{'s' * (n > 1)}", f"SET servicenow_max_streams = {n}; {WIDE}") for n in (1, 2, 4)]
 for name, sql in CASES:
     t0 = time.monotonic()
     try:
         r = subprocess.run([e["CLI"], "-unsigned", "-noheader", "-list", "-batch"], input=pre + sql, text=True,
                            capture_output=True, timeout=limit)
         last = (r.stdout.strip().splitlines() or [""])[-1][:40]
-        print(f"{name:38} {time.monotonic() - t0:7.1f} s  {'' if r.returncode == 0 else 'error (expected for typos)' if 'typo' in name else 'FAILED ' + r.stderr[:200]}")
+        print(f"{name:38} {time.monotonic() - t0:7.1f} s  {last if 'scan' in name and r.returncode == 0 else '' if r.returncode == 0 else 'error (expected for typos)' if 'typo' in name else 'FAILED ' + r.stderr[:200]}")
     except subprocess.TimeoutExpired:
         print(f"{name:38}  stopped after {limit:.0f} s")
 PY

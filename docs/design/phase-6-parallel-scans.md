@@ -80,9 +80,16 @@ One per instance and process, shared by all connections. Pure state machine with
    memory with wide rows, and the skewed table.
 6. Direct vector writes (HLD §7.3) as a refactoring with all suites green, measured on its own.
 
-## Open: the `sys_created_on` fallback
+## As built (2026-12-04), where it differs from the text above
 
-HLD §8 and BRD risk 5 name range partitions on `sys_created_on` for tables with non-random ids. All four
-reviewers advise against it: the skew rule above covers clustered hex ids, a table with other ids reads correctly
-on one stream, and the fallback would rest on the unverified time-zone and empty-value assumptions (A-6, A-10),
-with lost or repeated rows as the failure mode. **Needs the product owner's decision.**
+- **Default 2 streams**, not 4 (product owner; HLD §8 amended). `servicenow_max_streams` takes 1 to 32.
+- **Threshold by time:** several streams when more than 3 pages and about 4 s remain, judged by the first page.
+  `servicenow_partition_threshold` (rows) overrides it. A LIMIT counts as all that is needed.
+- **Metadata and tokens** are governed, too, but wait only for a throttled instance, never for the streams of a scan.
+- **Slower answers:** two large pages in a row that take more than 2 s and 3 times as long per row as the first page
+  halve the streams, without a pause. Other integrations queue long before a 429 appears.
+- **Page size:** calculated from the columns, halved after a time-out or a cancelled transaction (`sn_page_size`).
+- **A stream stopped by another one's error** ends without an error of its own, so the query shows the cause.
+- `NO_ORDER` is set whenever more than one stream is allowed: DuckDB asks before the first page is read.
+- **No `sys_created_on` fallback** (product owner): tables with unusual ids are read on one stream.
+- Direct vector writes are still open; the instance, not decoding, is the limit in every measurement so far.

@@ -67,13 +67,14 @@ def create_app() -> Flask:
 
     # ------------------------------------------------------------ plumbing
     fault_lock = threading.Lock()
+    active: dict[str, int] = {}
 
     def _fault() -> dict[str, Any] | None:
         """The first matching fault; delay-only faults add their delay and do not shadow the others."""
         hit, delay = None, 0
         with fault_lock:
             for f in ctl.faults:
-                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "body", "close_after", "close_before"}
+                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "ignore_upper", "body", "close_after", "close_before"}
                 if f.get("times", 1) <= 0 or (hit and not only_delay):
                     continue
                 if not request.path.startswith(f.get("path", "/")):
@@ -108,6 +109,7 @@ def create_app() -> Flask:
         g.drop = False
         g.corrupt = None
         g.ignore_query = False
+        g.ignore_upper = False
         g.close_after = False
         if request.path.startswith("/__mock"):
             return None
@@ -121,6 +123,9 @@ def create_app() -> Flask:
             "conn": f"{request.remote_addr}:{request.environ.get('REMOTE_PORT')}",
             "cookie": request.headers.get("Cookie"),
         }
+        with fault_lock:
+            active[request.path] = active.get(request.path, 0) + 1
+            entry["active"] = active[request.path]  # requests for this path at this moment, this one included
         ctl.log.append(entry)
         g.entry = entry
         if len(request.full_path.encode()) > ctl.max_url or len(request.query_string) > ctl.max_url:
@@ -136,6 +141,8 @@ def create_app() -> Flask:
                 g.close_after = True
             elif f.get("ignore_query"):  # what a non-strict instance does with a condition it does not know
                 g.ignore_query = True
+            elif f.get("ignore_upper"):  # ... or only the upper bound of a key range
+                g.ignore_upper = True
             elif f.get("corrupt"):
                 g.corrupt = dict(f["corrupt"])
             elif f.get("drop"):
@@ -162,6 +169,8 @@ def create_app() -> Flask:
         entry = getattr(g, "entry", None)
         if entry is not None:
             entry["status"] = resp.status_code
+            with fault_lock:
+                active[request.path] -= 1
             resp.headers["Set-Cookie"] = f"JSESSIONID={secrets.token_hex(8)}; Path=/; HttpOnly"
             if getattr(g, "close_after", False):  # an idle timeout: the connection just goes away
                 sock = request.environ.get("werkzeug.socket")
@@ -262,7 +271,10 @@ def create_app() -> Flask:
         check_table(table)
         check_acl(table, "read")
         try:
-            cq = compile_query(table, None if g.ignore_query else request.args.get("sysparm_query"))
+            query = None if g.ignore_query else request.args.get("sysparm_query")
+            if g.ignore_upper and query:
+                query = "^".join(t for t in query.split("^") if not t.startswith("sys_id<"))
+            cq = compile_query(table, query)
         except QueryError as e:
             if strict():
                 return envelope(400, "Invalid query", str(e))

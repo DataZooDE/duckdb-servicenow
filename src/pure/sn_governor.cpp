@@ -28,18 +28,27 @@ uint32_t Governor::Limit() const {
 	return window == 0 ? ceiling : std::min(window, ceiling);
 }
 
-bool Governor::TryAcquire(int64_t now, Permit &permit, int64_t &wait_ms) {
+bool Governor::TryAcquire(int64_t now, Permit &permit, int64_t &wait_ms, bool small) {
 	if (now < not_before) {
 		wait_ms = not_before - now;
 		return false;
 	}
-	if (in_flight >= Limit()) {
+	if (in_flight >= Limit() && !(small && window == 0)) {
 		wait_ms = kRecheck;
 		return false;
 	}
 	in_flight++;
 	permit.epoch = epoch;
 	return true;
+}
+
+void Governor::Slow(const Permit &permit) {
+	if (permit.epoch != epoch || Limit() < 2) {
+		return;
+	}
+	window = Limit() / 2;
+	epoch++;
+	successes = 0;
 }
 
 void Governor::Release(const Permit &permit, Outcome outcome, int64_t now, int64_t retry_after_ms) {

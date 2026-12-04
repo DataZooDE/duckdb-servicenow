@@ -118,6 +118,16 @@ public:
 		return *pool.load();
 	}
 
+	//! One governor per instance, kept for good: a pause it asked for outlives the query that ran into it.
+	shared_ptr<SharedGovernor> GovernorOf(const string &base) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto &slot = governors[base];
+		if (!slot) {
+			slot = make_shared_ptr<SharedGovernor>();
+		}
+		return slot;
+	}
+
 	Lease Take(const string &key) {
 		vector<Lease> expired;
 		Lease found;
@@ -191,6 +201,7 @@ private:
 
 	std::mutex lock;
 	std::unordered_map<string, vector<Entry>> idle;
+	std::unordered_map<string, shared_ptr<SharedGovernor>> governors;
 	size_t count = 0;
 	std::chrono::milliseconds idle_time;
 };
@@ -262,6 +273,33 @@ HttpResponse Do(duckdb_httplib_openssl::Client &client, const string &method, co
 //! A read that fails after this long was not just unlucky: the page takes too long.
 constexpr std::chrono::seconds kSlowFailure {10};
 
+int64_t NowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+//! Gives a permit back, at the latest when the attempt ends with an exception.
+class PermitGuard {
+public:
+	PermitGuard(SharedGovernor &shared_p, const Governor::Permit &permit_p) : shared(shared_p), permit(permit_p) {
+	}
+	~PermitGuard() {
+		Release(Governor::Outcome::OTHER);
+	}
+	void Release(Governor::Outcome outcome, int64_t retry_after_ms = -1) {
+		if (!held) {
+			return;
+		}
+		held = false;
+		std::lock_guard<std::mutex> guard(shared.lock);
+		shared.governor.Release(permit, outcome, NowMs(), retry_after_ms);
+	}
+
+private:
+	SharedGovernor &shared;
+	Governor::Permit permit;
+	bool held = true;
+};
+
 [[noreturn]] void ThrowTransport(const string &method, const string &target, const string &error, bool tls_error,
                                  int attempts) {
 	string text = "ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed" +
@@ -295,6 +333,7 @@ string SnClient::UserAgent() {
 SnClient::SnClient(ClientContext &context_p, Credentials creds_p)
     : context(context_p), creds(std::move(creds_p)), instance(ResolveInstance(context_p, creds)), max_retries(5) {
 	RequireExternalAccess(context);
+	governor = ConnectionPool::Get().GovernorOf(instance.base);
 	Value v;
 	if (duckdb_compat::TryGetContextSetting(context, "servicenow_max_retries", v) && !v.IsNull()) {
 		max_retries = IntegerValue::Get(v);
@@ -305,9 +344,35 @@ SnClient::SnClient(ClientContext &context_p, Credentials creds_p)
 }
 
 void SnClient::CheckInterrupt() {
+	if (stop && *stop) {
+		throw StreamStopped();
+	}
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
+}
+
+Governor::Permit SnClient::Acquire(const string &method, const string &target) {
+	while (true) {
+		CheckInterrupt();
+		int64_t wait = 0;
+		{
+			std::lock_guard<std::mutex> guard(governor->lock);
+			if (governor->governor.TryAcquire(NowMs(), last_permit, wait, stop == nullptr)) {
+				return last_permit;
+			}
+		}
+		if (deadline != std::chrono::steady_clock::time_point() &&
+		    std::chrono::steady_clock::now() + std::chrono::milliseconds(wait) > deadline) {
+			ThrowTransport(method, target, "no answer in time", false, 1);
+		}
+		Sleep(static_cast<long>(wait));
+	}
+}
+
+void SnClient::ReportSlow() {
+	std::lock_guard<std::mutex> guard(governor->lock);
+	governor->governor.Slow(last_permit);
 }
 
 void SnClient::Sleep(long ms) {
@@ -360,8 +425,16 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		CheckInterrupt();
 		string error;
 		bool tls_error = false;
+		const auto permit = Acquire(method, target);
+		PermitGuard held(*governor, permit);
 		const auto sent = std::chrono::steady_clock::now();
 		auto r = Do(*lease.client, method, target, body, content_type, headers, error, tls_error);
+		if (error.empty() && (r.status == 429 || r.status == 503)) {
+			auto after = r.Header("retry-after");
+			held.Release(Governor::Outcome::THROTTLED, after.empty() ? -1 : RetryDelayMs(after, 0));
+		} else {
+			held.Release(error.empty() && r.status < 500 ? Governor::Outcome::SUCCESS : Governor::Outcome::OTHER);
+		}
 		if (!error.empty() && reused && !tls_error && std::chrono::steady_clock::now() - sent < std::chrono::seconds(1)) {
 			// the instance had closed the idle connection: not a failed attempt. A time-out is one.
 			open();

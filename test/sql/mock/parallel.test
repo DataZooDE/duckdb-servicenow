@@ -1,0 +1,317 @@
+# name: test/sql/mock/parallel.test
+# description: several streams read every row exactly once, whatever the keys, the throttling and the visible rows
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_even", "rows": 30000}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_skew", "rows": 30000, "skew": 0.9}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+DESCRIBE sn.u_synth_even;
+
+statement ok
+DESCRIBE sn.u_synth_skew;
+
+statement ok
+SET threads = 8;
+
+statement ok
+SET servicenow_page_size = 1000;
+
+statement ok
+CREATE MACRO entries(tbl) AS TABLE
+SELECT e FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_", "delay_ms": 60, "times": 100000}]');
+
+# asked for: two streams at a time by default, as many as the setting says otherwise
+statement ok
+SET servicenow_partition_threshold = 5000;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_even;
+----
+30000	30000	30000	true
+
+query I
+SELECT max((e->>'$.active')::INTEGER) = 2 FROM entries('u_synth_even');
+----
+true
+
+statement ok
+SET servicenow_max_streams = 4;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_even;
+----
+30000	30000	30000	true
+
+query I
+SELECT max((e->>'$.active')::INTEGER) = 4 FROM entries('u_synth_even');
+----
+true
+
+statement ok
+SET servicenow_max_streams = 1;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_even;
+----
+30000	30000	30000	true
+
+query I
+SELECT max((e->>'$.active')::INTEGER) = 1 FROM entries('u_synth_even');
+----
+true
+
+# a small rest stays on one stream
+statement ok
+SET servicenow_max_streams = 4;
+
+statement ok
+SET servicenow_partition_threshold = 100000;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_even;
+----
+30000	30000	30000	true
+
+query I
+SELECT max((e->>'$.active')::INTEGER) = 1 FROM entries('u_synth_even');
+----
+true
+
+# the default: only when there is work for several seconds
+statement ok
+RESET servicenow_partition_threshold;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_even;
+----
+30000	30000	30000	true
+
+query I
+SELECT max((e->>'$.active')::INTEGER) = 1 FROM entries('u_synth_even');
+----
+true
+
+statement ok
+SET servicenow_partition_threshold = 5000;
+
+# nine tenths of the ids share a prefix
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_skew;
+----
+30000	30000	30000	true
+
+query I
+SELECT max((e->>'$.active')::INTEGER) >= 3 FROM entries('u_synth_skew');
+----
+true
+
+query I
+SELECT count(*) < 110 FROM entries('u_synth_skew');
+----
+true
+
+# the same content as one stream reads, for a filtered scan as well
+query I
+SELECT count(*) FROM ((SELECT * FROM sn.u_synth_skew WHERE u_flag) EXCEPT ALL (SELECT * FROM sn.u_synth_skew)) ;
+----
+0
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_even WHERE u_value < 500;
+----
+15000	15000
+
+# loads run in parallel too, and keep every row
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+CREATE TABLE loaded AS SELECT * FROM sn.u_synth_even;
+
+query I
+SELECT max((e->>'$.active')::INTEGER) = 4 FROM entries('u_synth_even');
+----
+true
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM loaded;
+----
+30000	30000
+
+query II nosort same
+SELECT sum(hash(sys_id, u_name, u_value, u_amount, u_flag, u_ts)), count(*) FROM loaded;
+
+statement ok
+SET servicenow_max_streams = 1;
+
+query II nosort same
+SELECT sum(hash(sys_id, u_name, u_value, u_amount, u_flag, u_ts)), count(*) FROM sn.u_synth_even;
+
+statement ok
+SET servicenow_max_streams = 4;
+
+# rows the user may not see, whole pages of them included
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "u_synth_even", "hide": "sys_id>3^sys_id<b"}]');
+
+query I
+SELECT count(*) = (SELECT count(*) FROM loaded WHERE sys_id < '3' OR sys_id > 'b') AND count(*) = count(DISTINCT sys_id) FROM sn.u_synth_even;
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+# an instance that caps pages
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 700}');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_even;
+----
+30000	30000	30000	true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 10000}');
+
+# throttled, unavailable, cut off and timed out on the way
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_", "delay_ms": 60, "times": 100000}, {"path": "/api/now/table/u_synth_", "skip": 3, "times": 6, "status": 429, "headers": {"Retry-After": "0"}}, {"path": "/api/now/table/u_synth_", "skip": 9, "times": 2, "status": 503, "headers": {"Retry-After": "0"}}, {"path": "/api/now/table/u_synth_", "skip": 14, "times": 2, "drop": true}, {"path": "/api/now/table/u_synth_", "skip": 16, "times": 1, "status": 504}]');
+
+query IIII
+SELECT count(*), count(DISTINCT sys_id), count(DISTINCT u_name), count(u_ts) > 0 FROM sn.u_synth_skew;
+----
+30000	30000	30000	true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_", "delay_ms": 60, "times": 100000}]');
+
+# LIMIT, an ordered result and a join end and are right
+query I
+SELECT count(*) FROM (SELECT * FROM sn.u_synth_even LIMIT 12000);
+----
+12000
+
+query I
+SELECT sys_id = (SELECT min(sys_id) FROM loaded) FROM sn.u_synth_even ORDER BY sys_id LIMIT 1;
+----
+true
+
+query I
+SELECT count(*) FROM sn.u_synth_even a JOIN sn.u_synth_even b USING (sys_id);
+----
+30000
+
+# two scans of one query share the streams
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (SELECT sys_id FROM sn.u_synth_even UNION ALL SELECT sys_id FROM sn.u_synth_even);
+----
+60000
+
+query I
+SELECT max((e->>'$.active')::INTEGER) <= 4 FROM entries('u_synth_even');
+----
+true
+
+# an error further up ends the scan
+statement error
+SELECT sum(CASE WHEN u_value = 999 THEN error('stop here') ELSE 1 END) FROM sn.u_synth_even;
+----
+stop here
+
+# an error of one stream is the error of the query, not that of the streams it stopped
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_", "delay_ms": 60, "times": 100000}, {"path": "/api/now/table/u_synth_even", "skip": 6, "times": 1, "status": 403, "message": "No more for you"}]');
+
+statement error
+SELECT count(*) FROM sn.u_synth_even;
+----
+No more for you
+
+# an instance that ignores the upper bound of a range would repeat rows: refused
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_even", "skip": 1, "times": 1000, "ignore_upper": true}]');
+
+statement error
+SELECT count(*) FROM sn.u_synth_even;
+----
+returned records outside the key range it was asked for; SET servicenow_max_streams = 1
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+statement error
+SET servicenow_max_streams = 0;
+----
+servicenow_max_streams must be between 1 and 32, got 0
+
+statement error
+SET servicenow_partition_threshold = -1;
+----
+servicenow_partition_threshold must be 0 or more, got -1
+
+# several connections at once
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+statement ok
+SET GLOBAL servicenow_max_streams = 4;
+
+statement ok
+SET GLOBAL servicenow_partition_threshold = 5000;
+
+concurrentloop i 0 4
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_skew;
+----
+30000	30000
+
+endloop

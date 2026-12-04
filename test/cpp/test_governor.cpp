@@ -22,7 +22,7 @@ std::vector<Governor::Permit> Fill(Governor &g, int64_t now) {
 
 TEST_CASE("without a throttle the largest active scan is the limit", "[governor]") {
 	Governor g;
-	CHECK(g.Limit() == 1); // metadata requests outside a scan
+	CHECK(g.Limit() == 1);
 	g.AddScan(1);
 	CHECK(g.Limit() == 1);
 	g.AddScan(8);
@@ -215,4 +215,53 @@ TEST_CASE("property: permits never exceed the limit that held when they were giv
 		REQUIRE(g.InFlight() == held.size());
 		REQUIRE(g.Limit() >= 1);
 	}
+}
+
+TEST_CASE("metadata does not wait for a scan's streams, but for a throttled instance", "[governor]") {
+	Governor g;
+	g.AddScan(2);
+	auto held = Fill(g, 0);
+	REQUIRE(held.size() == 2);
+	Governor::Permit p;
+	int64_t wait;
+	CHECK_FALSE(g.TryAcquire(0, p, wait));
+	REQUIRE(g.TryAcquire(0, p, wait, true));
+	g.Release(p, Outcome::SUCCESS, 1);
+	CHECK(g.InFlight() == 2);
+	g.Release(held[0], Outcome::THROTTLED, 1, 1000);
+	CHECK_FALSE(g.TryAcquire(500, p, wait, true));
+	CHECK(wait == 501);
+	CHECK_FALSE(g.TryAcquire(2000, p, wait, true)); // one at a time now, and one is out
+	g.Release(held[1], Outcome::SUCCESS, 2000);
+	CHECK(g.TryAcquire(2000, p, wait, true));
+}
+
+TEST_CASE("slow answers halve the streams without a pause, once per burst", "[governor]") {
+	Governor g;
+	g.AddScan(8);
+	auto held = Fill(g, 0);
+	for (auto &p : held) {
+		g.Release(p, Outcome::SUCCESS, 100);
+	}
+	g.Slow(held[0]);
+	CHECK(g.Limit() == 4);
+	g.Slow(held[1]); // sent before that cut
+	CHECK(g.Limit() == 4);
+	auto next = Fill(g, 100); // no pause
+	REQUIRE(next.size() == 4);
+	for (int i = 0; i < 10; i++) {
+		Governor::Permit p = next[0];
+		g.Slow(p);
+	}
+	CHECK(g.Limit() == 2);
+	for (auto &p : next) {
+		g.Release(p, Outcome::SUCCESS, 200);
+	}
+	for (int i = 0; i < 1000; i++) { // and it recovers
+		Governor::Permit p;
+		int64_t wait;
+		REQUIRE(g.TryAcquire(300 + i, p, wait));
+		g.Release(p, Outcome::SUCCESS, 300 + i);
+	}
+	CHECK(g.Limit() == 8);
 }

@@ -103,6 +103,32 @@ with one exception: a value DuckDB cannot parse reads as NULL, but the instance 
 EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
 ```
 
+## Large tables and nightly loads
+
+- **Name the columns you need.** ServiceNow takes time per field. On a developer instance, 1,000 records of `cmdb_ci` took
+  1 second with 5 fields, 6 seconds with all of them and 10 seconds with the display values too.
+- **Two requests at a time by default**, once more than about four seconds of reading remain. `SET servicenow_max_streams = 4`
+  was almost twice as fast again: 134,000 records with 5 fields in 229 s (1), 116 s (2) and 62 s (4). Ask the instance's
+  administrator first, because other integrations share the same capacity. The extension slows down when the instance
+  throttles it or answers much more slowly.
+- **Rows arrive in no particular order** unless you use `ORDER BY` or `servicenow_max_streams = 1`.
+- **A scan is not a snapshot.** A record created or deleted while the scan runs may be in the result or not.
+
+Load everything once, then only what changed. Put the date in a variable first: with a subquery in the filter, the whole
+table is read.
+
+```sql
+CREATE TABLE incidents (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, sys_updated_on TIMESTAMPTZ);
+INSERT INTO incidents SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident;
+
+SET VARIABLE since = (SELECT max(sys_updated_on) FROM incidents);      -- the next night
+INSERT OR REPLACE INTO incidents
+SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident
+WHERE sys_updated_on >= getvariable('since');
+
+DELETE FROM incidents WHERE sys_id NOT IN (SELECT sys_id FROM sn.incident);   -- deleted in ServiceNow, or hidden from you
+```
+
 ## Check your data
 
 - **Missing rows or columns full of NULL can be a rights problem.** ServiceNow hides records and fields the
@@ -122,7 +148,7 @@ git submodule update --init --recursive
 export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake
 GEN=ninja make release       # always through make: a bare ninja stamps the wrong DuckDB version
 make test                    # every offline suite
-make sanitize                # the native suites under ASan and UBSan
+make sanitize tsan           # the native suites under ASan and UBSan, the concurrent ones under TSan
 make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 ```
 

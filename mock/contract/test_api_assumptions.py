@@ -182,6 +182,25 @@ def test_the_ancestor_request_the_extension_sends(client):
     assert len(walked) >= 2 and walked[-1].startswith("cmdb")
 
 
+@pytest.mark.assumption("A-4")
+def test_key_ranges_are_disjoint_and_complete(client):
+    """Parallel streams: [-,a) [a,b) (b... in the order and with the comparison of plain lower-case hex text."""
+    def ids(query):
+        r = client.get("/api/now/table/sys_user_group", params={
+            "sysparm_query": query + "ORDERBYsys_id", "sysparm_fields": "sys_id", "sysparm_limit": "10000", "sysparm_no_count": "true"})
+        return [x["sys_id"] for x in r.json()["result"]]
+    everything = ids("")
+    assert everything == sorted(everything) and len(everything) > 3
+    a, b = "5" + "0" * 31, everything[len(everything) * 3 // 4]  # a boundary nobody has, and an existing id
+    if a > b:
+        a, b = b, a
+    parts = [ids(f"sys_id<{a}^"), ids(f"sys_id>={a}^sys_id<{b}^"), ids(f"sys_id>={b}^")]
+    assert [x for p in parts for x in p] == everything
+    assert b in parts[2]
+    first = everything[0]
+    assert ids(f"sys_id>{first}^sys_id<{b}^") == [x for x in everything if first < x < b]
+
+
 # --- A-7 / A-8 wire formats --------------------------------------------------------------------------
 @pytest.mark.assumption("A-7")
 def test_currency_wire_format(client, observe):

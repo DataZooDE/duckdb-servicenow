@@ -1,0 +1,92 @@
+# name: test/sql/stories/nightly_load.test
+# description: STORY: a nightly job keeps a local copy of a table: all of it once, then only what changed
+# group: [servicenow_stories]
+# Holds on any instance: it compares what arrived with what the instance says.
+
+require servicenow
+
+require icu
+
+require parquet
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+# the first night: everything, with as many streams as the administrator agreed to
+statement ok
+SET servicenow_max_streams = 4;
+
+statement ok
+SET servicenow_partition_threshold = 0;
+
+statement ok
+CREATE TABLE incidents (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, state VARCHAR, sys_updated_on TIMESTAMPTZ);
+
+statement ok
+INSERT INTO incidents SELECT sys_id, number, short_description, state.display, sys_updated_on FROM sn.incident;
+
+query II
+SELECT count(*) = (SELECT count(*) FROM sn.incident), count(*) = count(DISTINCT number) FROM incidents;
+----
+true	true
+
+# nothing was lost or converted to NULL on the way
+query I
+SELECT count(*) FROM servicenow_conversion_failures();
+----
+0
+
+query I
+SELECT count(*) FROM incidents WHERE sys_updated_on IS NULL OR number IS NULL;
+----
+0
+
+# the next night: only records changed since the newest one here; the instance does the filtering
+statement ok
+SET VARIABLE since = (SELECT max(sys_updated_on) FROM incidents);
+
+query II
+EXPLAIN SELECT sys_id FROM sn.incident WHERE sys_updated_on >= getvariable('since');
+----
+physical_plan	<REGEX>:.*sys_updated_on>=.*
+
+# a record changed in the meantime: simulated by an outdated local copy
+statement ok
+UPDATE incidents SET title = 'outdated' WHERE sys_updated_on = getvariable('since');
+
+statement ok
+INSERT OR REPLACE INTO incidents
+SELECT sys_id, number, short_description, state.display, sys_updated_on FROM sn.incident
+WHERE sys_updated_on >= getvariable('since');
+
+query II
+SELECT count(*) FILTER (title = 'outdated'), count(*) = (SELECT count(*) FROM sn.incident) FROM incidents;
+----
+0	true
+
+# deleted records do not show up as changes: compare the ids now and then
+query I
+SELECT count(*) FROM incidents ANTI JOIN sn.incident USING (sys_id);
+----
+0
+
+# a file for the others
+statement ok
+COPY incidents TO '{TEST_DIR}/incidents.parquet';
+
+query I
+SELECT (SELECT count(*) FROM '{TEST_DIR}/incidents.parquet') = (SELECT count(*) FROM incidents);
+----
+true

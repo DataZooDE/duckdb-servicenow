@@ -1,10 +1,13 @@
 #pragma once
 #include "duckdb.hpp"
 #include "sn_error.hpp"
+#include "sn_governor.hpp"
 #include "sn_secret.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <map>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -22,6 +25,15 @@ struct HttpResponse {
 		return it == headers.end() ? string() : it->second;
 	}
 };
+
+//! The governor of one instance, shared by everything in this process that talks to it.
+struct SharedGovernor {
+	std::mutex lock;
+	Governor governor;
+};
+
+//! Another stream of the same scan failed, or the scan is over: not an error of its own.
+struct StreamStopped {};
 
 //! The instance did not manage a page of this size: a time-out, or its quota cancelled the request. A smaller one may work.
 struct PageTooHeavy {
@@ -63,6 +75,17 @@ public:
 		return report_heavy;
 	}
 
+	//! This client reads for a scan that announced its streams to the governor. Once `stop` is true, it sends nothing more
+	//! and throws StreamStopped.
+	void ServeScan(const std::atomic<bool> &stop_p) {
+		stop = &stop_p;
+	}
+	//! The last answer took much longer than earlier ones of this scan.
+	void ReportSlow();
+	shared_ptr<SharedGovernor> Governed() const {
+		return governor;
+	}
+
 	//! Throws when the user cancelled the query.
 	void CheckInterrupt();
 
@@ -73,6 +96,7 @@ private:
 	//! What to do about a 401 or 403, to append to the instance's own words.
 	string Advice(int status) const;
 	void Sleep(long ms);
+	Governor::Permit Acquire(const string &method, const string &target);
 	string AuthorizationHeader(bool force_refresh);
 	HttpResponse Exchange(const string &method, const string &target, const string &body,
 	                      const string &content_type, const string &authorization);
@@ -82,6 +106,9 @@ private:
 	InstanceUrl instance;
 	int max_retries;
 	bool report_heavy = false;
+	const std::atomic<bool> *stop = nullptr;
+	shared_ptr<SharedGovernor> governor;
+	Governor::Permit last_permit;
 	std::chrono::steady_clock::time_point deadline; // the epoch: none
 	string ca_file;
 	string last_token;

@@ -17,11 +17,15 @@ public:
 		uint64_t epoch = 0;
 	};
 	//! True: go ahead with one HTTP attempt. False: ask again after `wait_ms`.
-	bool TryAcquire(int64_t now, Permit &permit, int64_t &wait_ms);
+	//! `small`: metadata, tokens: not bound by the streams of scans, only by a throttled instance.
+	bool TryAcquire(int64_t now, Permit &permit, int64_t &wait_ms, bool small = false);
 
 	enum class Outcome { SUCCESS, THROTTLED, OTHER };
 	//! `retry_after_ms` < 0: the answer named no time.
 	void Release(const Permit &permit, Outcome outcome, int64_t now, int64_t retry_after_ms = -1);
+
+	//! The answer to this request took much longer than earlier ones: half the streams, without a pause.
+	void Slow(const Permit &permit);
 
 	//! 0 until the first throttle, and again once it has grown past every scan's ceiling.
 	uint32_t Window() const {

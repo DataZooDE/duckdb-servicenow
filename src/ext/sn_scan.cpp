@@ -3,6 +3,7 @@
 #include "sn_meta.hpp"
 #include "sn_page_size.hpp"
 #include "sn_paging.hpp"
+#include "sn_partition.hpp"
 #include "sn_pushdown.hpp"
 #include "sn_result.hpp"
 #include "sn_types.hpp"
@@ -39,6 +40,13 @@ namespace servicenow {
 namespace {
 
 constexpr idx_t kMaxLoggedFailures = 10000;
+// several streams (docs/design/phase-6-parallel-scans.md)
+constexpr double kMinRestMs = 4000;
+constexpr double kMinPages = 3;
+constexpr idx_t kRangesPerStream = 4;
+constexpr uint64_t kPagesPerCut = 8;
+constexpr double kSlowFactor = 3; // per row, against the first page
+constexpr double kSlowMs = 2000;  // and slow for a person as well
 //! Instances and proxies refuse URLs beyond about 8 KB. A filter or field list past its share (URL-encoded)
 //! is not sent: DuckDB filters locally, or the instance returns all fields. The result is the same.
 constexpr idx_t kMaxQueryBytes = 5000;
@@ -70,6 +78,8 @@ struct ScanBind : public TableFunctionData {
 	string base_url;
 	idx_t page_size = 0;  // 0: by the number of columns requested
 	idx_t first_page = 0; // rows of the first page when a LIMIT needs no more; 0: a normal page
+	idx_t max_streams = 1;
+	int64_t threshold = -1; // rows; -1: by the time that remains
 	bool pushdown = true;
 	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
 	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
@@ -78,25 +88,47 @@ struct ScanBind : public TableFunctionData {
 //! RAW: sysparm_display_value=false, DISPLAY: true, ALL: all (HLD section 7.1).
 enum class DisplayMode { RAW, DISPLAY, ALL };
 
+//! One key range being read, page by page.
+struct Stream {
+	unique_ptr<SnClient> client;
+	KeyRange range;
+	PageCursor cursor;
+	ResultDoc page;
+	idx_t pos = 0;
+	idx_t slow_pages = 0; // in a row
+};
+
 struct ScanState : public GlobalTableFunctionState {
+	~ScanState() override {
+		if (governor) {
+			lock_guard<mutex> guard(governor->lock);
+			governor->governor.RemoveScan(static_cast<uint32_t>(announced));
+		}
+	}
 	idx_t MaxThreads() const override {
-		return 1;
+		return streams;
 	}
 
-	unique_ptr<SnClient> client;
 	vector<idx_t> cols; // schema column per output column; INVALID_INDEX for the row id
 	string fields;
 	DisplayMode mode = DisplayMode::RAW;
-
-	mutex lock;
-	PageCursor cursor;
-	idx_t page_size = 0; // smaller after a page the instance did not manage
-	idx_t first_page = 0;
-	bool started = false;
-	ResultDoc page;
-	idx_t pos = 0;
-	int64_t row_id = 0;
 	shared_ptr<ConversionLog> failures;
+	idx_t streams = 1;
+	idx_t announced = 1;
+	shared_ptr<SharedGovernor> governor;
+	double ms_per_row = 0; // of the first page, when nothing else was running for this scan
+
+	std::atomic<bool> stop {false}; // a stream failed
+	std::atomic<int64_t> row_id {0};
+	std::atomic<idx_t> page_size {0}; // smaller after a page the instance did not manage
+
+	mutex lock; // for these
+	unique_ptr<Stream> first; // has read a page already
+	RangeQueue ranges;
+};
+
+struct ScanLocal : public LocalTableFunctionState {
+	unique_ptr<Stream> stream;
 };
 
 string Text(yyjson_val *v) {
@@ -259,17 +291,19 @@ Value DisplayOnly(const ColumnSpec &c, const string &display) {
 	return Value::STRUCT(std::move(s));
 }
 
-void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
-	state.pos = 0;
-	string q = bind.pushed_query.empty() ? string() : bind.pushed_query + "^";
-	if (!state.cursor.last_sys_id.empty()) {
-		q += "sys_id>" + state.cursor.last_sys_id + "^";
-	}
-	q += "ORDERBYsys_id";
-	// the LIMIT sizes the first page only: a second one means that the instance hid rows
-	idx_t limit = state.started || state.first_page == 0 ? state.page_size : MinValue(state.first_page, state.page_size);
+string SysId(yyjson_val *row) {
+	auto id = yyjson_obj_get(row, "sys_id");
+	return Text(id && yyjson_is_obj(id) ? yyjson_obj_get(id, "value") : id);
+}
+
+//! Reads the next page of the stream's range. `limit`: rows to ask for, when a LIMIT needs fewer than a page.
+void FetchPage(const ScanBind &bind, ScanState &state, Stream &stream, idx_t limit = 0) {
+	stream.pos = 0;
+	const idx_t page_size = state.page_size;
+	limit = limit == 0 ? page_size : MinValue(limit, page_size);
 	auto path = TablePath(bind.schema.name);
-	QueryParams params = {{"sysparm_query", q},
+	QueryParams params = {{"sysparm_query", (bind.pushed_query.empty() ? string() : bind.pushed_query + "^") +
+	                                            RangeQuery(stream.range, stream.cursor.last_sys_id) + "ORDERBYsys_id"},
 	                      {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
 	                                                : state.mode == DisplayMode::DISPLAY ? "true"
 	                                                                                     : "false"},
@@ -278,20 +312,20 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	if (state.fields.size() <= kMaxFieldBytes) {
 		params.emplace_back("sysparm_fields", state.fields);
 	}
-	if (state.cursor.offset > 0) {
-		params.emplace_back("sysparm_offset", std::to_string(state.cursor.offset));
+	if (stream.cursor.offset > 0) {
+		params.emplace_back("sysparm_offset", std::to_string(stream.cursor.offset));
 	}
 	params.emplace_back("sysparm_limit", "");
 	HttpResponse r;
 	while (true) {
 		params.back().second = std::to_string(limit);
 		try {
-			r = GetRows(*state.client, path, params, state.page);
+			r = GetRows(*stream.client, path, params, stream.page);
 			break;
 		} catch (PageTooHeavy &e) {
 			auto smaller = SmallerPage(limit);
 			if (smaller == 0 && e.gateway) {
-				state.client->ReportHeavy(false); // cannot be the size: the usual retries
+				stream.client->ReportHeavy(false); // cannot be the size: the usual retries
 				continue;
 			}
 			if (smaller == 0) {
@@ -299,20 +333,76 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 				                  " rows was too much: use a narrower filter or fewer columns");
 			}
 			limit = smaller; // from the same record on
-			state.page_size = MinValue(state.page_size, limit);
+			idx_t now = state.page_size;
+			while (now > limit && !state.page_size.compare_exchange_weak(now, limit)) {
+			}
 		}
 	}
-	state.client->ReportHeavy(true);
-	state.started = true;
-	string last;
-	if (!state.page.rows.empty()) {
-		auto id = yyjson_obj_get(state.page.rows.back(), "sys_id");
-		if (state.mode == DisplayMode::ALL && id && yyjson_is_obj(id)) {
-			id = yyjson_obj_get(id, "value");
+	stream.client->ReportHeavy(true);
+	auto &rows = stream.page.rows;
+	for (auto row : rows) {
+		if (!InRange(stream.range, SysId(row))) {
+			throw IOException("ServiceNow table " + bind.schema.name +
+			                  " returned records outside the key range it was asked for; SET servicenow_max_streams = 1 to read it "
+			                  "with one stream");
 		}
-		last = Text(id);
 	}
-	CheckStep(state.cursor.Advance(state.page.rows.size(), limit, last, r.Header("link"), ParseCount(r.Header("x-total-count"))), bind.schema.name);
+	CheckStep(stream.cursor.Advance(rows.size(), limit, rows.empty() ? string() : SysId(rows.back()), r.Header("link"),
+	                                ParseCount(r.Header("x-total-count"))),
+	          bind.schema.name);
+}
+
+//! After a page of a range with a lot more to read: cuts off work for other streams (or for itself, later).
+void ShareWork(ScanState &state, Stream &stream) {
+	auto &rows = stream.page.rows;
+	if (state.streams < 2 || stream.cursor.done || rows.size() < 2) {
+		return;
+	}
+	auto from = SysId(rows.front()), to = SysId(rows.back());
+	auto pages = EstimateRest(rows.size(), from, to, stream.range.hi) / static_cast<double>(rows.size());
+	lock_guard<mutex> guard(state.lock);
+	if (pages > kPagesPerCut && state.ranges.Size() < state.streams) {
+		state.ranges.Split(stream.range, SkewCuts(from, to, stream.range.hi, kPagesPerCut, state.streams));
+	}
+}
+
+//! Reads the first page and decides from it whether several streams are worth it.
+void Plan(ClientContext &context, const ScanBind &bind, ScanState &state) {
+	state.first = make_uniq<Stream>();
+	auto &stream = *state.first;
+	stream.client = make_uniq<SnClient>(context, bind.creds);
+	stream.client->ReportHeavy(true);
+	state.governor = stream.client->Governed();
+	state.announced = bind.max_streams;
+	{
+		lock_guard<mutex> guard(state.governor->lock);
+		state.governor->governor.AddScan(static_cast<uint32_t>(state.announced));
+	}
+	stream.client->ServeScan(state.stop);
+	const auto t0 = std::chrono::steady_clock::now();
+	FetchPage(bind, state, stream, bind.first_page);
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	auto &rows = stream.page.rows;
+	if (bind.max_streams < 2 || stream.cursor.done || rows.size() < 2) {
+		return;
+	}
+	const auto n = static_cast<double>(rows.size());
+	auto last = SysId(rows.back());
+	double rest = EstimateRest(rows.size(), SysId(rows.front()), last, "");
+	if (bind.first_page > 0) { // a LIMIT is all that is needed
+		rest = MinValue(rest, MaxValue(0.0, static_cast<double>(bind.first_page) - n));
+	}
+	const double pages = rest / n;
+	if (bind.threshold >= 0 ? rest <= static_cast<double>(bind.threshold)
+	                        : pages <= kMinPages || pages * ms <= kMinRestMs) {
+		return;
+	}
+	state.ms_per_row = ms / n;
+	state.streams = bind.max_streams;
+	// the key space in equal parts; a part that turns out to be dense is cut again (ShareWork)
+	auto parts = MinValue(static_cast<double>(bind.max_streams * kRangesPerStream), MaxValue(2.0, pages));
+	state.ranges.Push(SliceAfter(last, static_cast<uint64_t>(parts)));
+	stream.cursor.done = true;
 }
 
 bool IsStruct(SnKind k) {
@@ -322,7 +412,6 @@ bool IsStruct(SnKind k) {
 unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<ScanBind>();
 	auto state = make_uniq<ScanState>();
-	state->client = make_uniq<SnClient>(context, bind.creds);
 	state->failures = ConversionLog::Get(context);
 	bool has_sys_id = false;
 	bool any_raw = false;     // a column that needs the wire value
@@ -361,29 +450,89 @@ unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFun
 	const idx_t fields = all_fields ? bind.schema.columns.size() : StringUtil::Split(state->fields, ',').size();
 	state->page_size = bind.page_size > 0 ? bind.page_size
 	                                      : PageSizeFor(fields, any_display ? (all_fields ? fields : displayed) : 0);
-	state->first_page = bind.first_page;
-	state->client->ReportHeavy(true);
 	state->mode = !any_display ? DisplayMode::RAW : any_raw ? DisplayMode::ALL : DisplayMode::DISPLAY;
+	Plan(context, bind, *state);
 	return std::move(state);
+}
+
+unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &, TableFunctionInitInput &, GlobalTableFunctionState *) {
+	return make_uniq<ScanLocal>();
+}
+
+//! The stream's next page with rows, going on with the next range when one is read. False: no work left. Never waits for
+//! another stream: after a LIMIT, DuckDB stops calling without a word.
+bool NextPage(ClientContext &context, const ScanBind &bind, ScanState &state, unique_ptr<Stream> &stream) {
+	while (true) {
+		if (!stream || stream->cursor.done) {
+			lock_guard<mutex> guard(state.lock);
+			if (state.first) {
+				stream = std::move(state.first);
+				if (!stream->page.rows.empty()) {
+					return true;
+				}
+				continue;
+			}
+			KeyRange range;
+			if (!state.ranges.Take(range)) {
+				return false;
+			}
+			if (!stream) {
+				stream = make_uniq<Stream>();
+			}
+			stream->range = std::move(range);
+			stream->cursor = PageCursor();
+		}
+		if (!stream->client) {
+			stream->client = make_uniq<SnClient>(context, bind.creds);
+			stream->client->ReportHeavy(true);
+			stream->client->ServeScan(state.stop);
+		}
+		const auto t0 = std::chrono::steady_clock::now();
+		FetchPage(bind, state, *stream);
+		const auto n = stream->page.rows.size();
+		if (state.streams > 1 && n * 2 >= state.page_size) {
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			const bool slow = ms > kSlowMs && ms > kSlowFactor * state.ms_per_row * static_cast<double>(n);
+			stream->slow_pages = slow ? stream->slow_pages + 1 : 0;
+			if (stream->slow_pages == 2) {
+				stream->client->ReportSlow();
+				stream->slow_pages = 0;
+			}
+		}
+		ShareWork(state, *stream);
+		if (n > 0) {
+			return true;
+		}
+	}
 }
 
 void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &bind = input.bind_data->Cast<ScanBind>();
 	auto &state = input.global_state->Cast<ScanState>();
-	lock_guard<mutex> guard(state.lock);
-	idx_t out = 0;
-	while (out < STANDARD_VECTOR_SIZE) {
-		if (state.pos >= state.page.rows.size()) {
-			if (state.cursor.done || out > 0) {
-				break; // hand on what this page had: a LIMIT may be satisfied, and the next page takes a while
+	auto &local = input.local_state->Cast<ScanLocal>();
+	if (!local.stream || local.stream->pos >= local.stream->page.rows.size()) {
+		try {
+			if (!NextPage(context, bind, state, local.stream)) {
+				duckdb_compat::SetChildCardinality(output, 0);
+				return;
 			}
-			FetchPage(context, bind, state);
-			continue;
+		} catch (StreamStopped &) { // the stream that failed reports why
+			duckdb_compat::SetChildCardinality(output, 0);
+			return;
+		} catch (...) {
+			state.stop = true;
+			throw;
 		}
-		auto row = state.page.rows[state.pos++];
+	}
+	// to the end of the page at most: a LIMIT may be satisfied, and the next page takes a while
+	auto &stream = *local.stream;
+	const idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, stream.page.rows.size() - stream.pos);
+	const auto row_id = state.row_id.fetch_add(static_cast<int64_t>(count));
+	for (idx_t out = 0; out < count; out++) {
+		auto row = stream.page.rows[stream.pos++];
 		for (idx_t i = 0; i < state.cols.size(); i++) {
 			if (state.cols[i] == DConstants::INVALID_INDEX) {
-				output.SetValue(i, out, Value::BIGINT(state.row_id));
+				output.SetValue(i, out, Value::BIGINT(row_id + static_cast<int64_t>(out)));
 				continue;
 			}
 			auto &c = bind.schema.columns[state.cols[i]];
@@ -403,17 +552,11 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 			bool failed;
 			output.SetValue(i, out, Decode(c, raw, has_disp ? &disp : nullptr, bind.base_url, failed));
 			if (failed) {
-				auto id = yyjson_obj_get(row, "sys_id");
-				if (id && yyjson_is_obj(id)) {
-					id = yyjson_obj_get(id, "value");
-				}
-				state.failures->Add({bind.schema.name, c.name, Text(id), raw, LogicalTypeOf(c.kind).ToString()});
+				state.failures->Add({bind.schema.name, c.name, SysId(row), raw, LogicalTypeOf(c.kind).ToString()});
 			}
 		}
-		state.row_id++;
-		out++;
 	}
-	duckdb_compat::SetChildCardinality(output, out);
+	duckdb_compat::SetChildCardinality(output, count);
 }
 
 
@@ -836,6 +979,13 @@ unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials 
 	if (duckdb_compat::TryGetContextSetting(context, "servicenow_page_size", page) && !page.IsNull()) {
 		bind->page_size = page.GetValue<int64_t>();
 	}
+	Value v;
+	if (duckdb_compat::TryGetContextSetting(context, "servicenow_max_streams", v) && !v.IsNull()) {
+		bind->max_streams = v.GetValue<uint64_t>();
+	}
+	if (duckdb_compat::TryGetContextSetting(context, "servicenow_partition_threshold", v) && !v.IsNull()) {
+		bind->threshold = v.GetValue<int64_t>();
+	}
 	Value pushdown;
 	if (duckdb_compat::TryGetContextSetting(context, "servicenow_pushdown", pushdown) && !pushdown.IsNull()) {
 		bind->pushdown = BooleanValue::Get(pushdown);
@@ -934,7 +1084,7 @@ struct NoSerialize<unique_ptr<FunctionData> (*)(Deserializer &, FUNCTION)> {
 } // namespace
 
 TableFunction ScanFunction() {
-	TableFunction fn("servicenow_scan", {}, Scan, nullptr, InitGlobal);
+	TableFunction fn("servicenow_scan", {}, Scan, nullptr, InitGlobal, InitLocal);
 	fn.get_bind_info = BindInfoThunk<table_function_get_bind_info_t>::Call; // without it DuckDB refuses UPDATE/DELETE ("base table") before we can
 	duckdb_compat::SetTableEntryGetter(fn, TableEntryOf);
 	fn.serialize = NoSerialize<table_function_serialize_t>::Call;

@@ -87,7 +87,13 @@ public:
 	}
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
 		bind_data = MakeScanBind(context, creds, sn, *this);
-		return ScanFunction();
+		auto fn = ScanFunction();
+		Value streams;
+		if (duckdb_compat::TryGetContextSetting(context, "servicenow_max_streams", streams) && !streams.IsNull() &&
+		    streams.GetValue<int64_t>() > 1) {
+			fn.order_preservation_type = OrderPreservationType::NO_ORDER; // otherwise loads would run on one thread
+		}
+		return fn;
 	}
 	TableStorageInfo GetStorageInfo(ClientContext &) override {
 		return TableStorageInfo();
