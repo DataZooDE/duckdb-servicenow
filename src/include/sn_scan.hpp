@@ -8,7 +8,8 @@ namespace duckdb {
 class ExtensionLoader;
 namespace servicenow {
 
-unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema);
+unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema,
+                                      TableCatalogEntry &entry);
 TableFunction ScanFunction();
 
 //! servicenow_conversion_failures()

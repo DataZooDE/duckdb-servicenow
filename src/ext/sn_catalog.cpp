@@ -81,7 +81,7 @@ public:
 		return nullptr;
 	}
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
-		bind_data = MakeScanBind(context, creds, sn);
+		bind_data = MakeScanBind(context, creds, sn, *this);
 		return ScanFunction();
 	}
 	TableStorageInfo GetStorageInfo(ClientContext &) override {
@@ -266,15 +266,15 @@ public:
 	}
 	PhysicalOperator &PlanInsert(ClientContext &, PhysicalPlanGenerator &, LogicalInsert &,
 	                             optional_ptr<PhysicalOperator>) override {
-		throw NotImplementedException("writing to ServiceNow is not implemented yet");
+		RefuseWrite();
 	}
 	PhysicalOperator &PlanDelete(ClientContext &, PhysicalPlanGenerator &, LogicalDelete &,
 	                             PhysicalOperator &) override {
-		throw NotImplementedException("writing to ServiceNow is not implemented yet");
+		RefuseWrite();
 	}
 	PhysicalOperator &PlanUpdate(ClientContext &, PhysicalPlanGenerator &, LogicalUpdate &,
 	                             PhysicalOperator &) override {
-		throw NotImplementedException("writing to ServiceNow is not implemented yet");
+		RefuseWrite();
 	}
 	DatabaseSize GetDatabaseSize(ClientContext &) override {
 		return DatabaseSize();
@@ -287,6 +287,17 @@ public:
 	}
 	void DropSchema(ClientContext &, DropInfo &) override {
 		NotSupported("DROP SCHEMA");
+	}
+
+	//! BR-6: say how to open the catalog for writing.
+	[[noreturn]] void RefuseWrite() {
+		if (!config.writable) {
+			throw InvalidInputException("'" + duckdb_compat::Str(GetName()) +
+			                            "' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false: "
+			                            "ATTACH '' AS " + duckdb_compat::Str(GetName()) +
+			                            " (TYPE servicenow, SECRET ..., READ_ONLY false)");
+		}
+		throw NotImplementedException("writing to ServiceNow is not implemented yet");
 	}
 
 	SnSchema &Main() {

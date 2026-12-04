@@ -62,6 +62,7 @@ struct ScanBind : public TableFunctionData {
 	string base_url;
 	idx_t page_size = kDefaultPage;
 	bool pushdown = true;
+	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
 	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
 };
 
@@ -549,8 +550,31 @@ PredOp Flip(PredOp op) {
 	}
 }
 
+//! `active` / `NOT active`: a bare boolean column is a predicate of its own.
+bool BareBoolean(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pred &out) {
+	auto *column = &e;
+	bool negated = e.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	               e.GetExpressionType() == ExpressionType::OPERATOR_NOT;
+	if (negated) {
+		auto &children = compat::Children(e.Cast<BoundOperatorExpression>(), 0);
+		column = children[0].get();
+	}
+	Target t;
+	if (column->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF || !TargetOf(*column, get, bind, t) ||
+	    t.spec->kind != SnKind::BOOLEAN) {
+		return false;
+	}
+	out.op = PredOp::EQ;
+	out.column = t.column;
+	out.values = {negated ? "false" : "true"};
+	return true;
+}
+
 bool ToPred(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pred &out) {
 	auto type = e.GetExpressionType();
+	if (BareBoolean(e, get, bind, out)) {
+		return true;
+	}
 	if (e.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
 	    (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR)) {
 		out.op = type == ExpressionType::CONJUNCTION_AND ? PredOp::AND : PredOp::OR;
@@ -693,8 +717,10 @@ InsertionOrderPreservingMap<string> ToString(TableFunctionToStringInput &input) 
 
 } // namespace
 
-unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema) {
+unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema,
+                                      TableCatalogEntry &entry) {
 	auto bind = make_uniq<ScanBind>();
+	bind->entry = &entry;
 	bind->creds = creds;
 	bind->schema = schema;
 	bind->base_url = ResolveInstance(context, creds).base;
@@ -757,8 +783,19 @@ void RegisterScanFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(std::move(info));
 }
 
+namespace {
+optional_ptr<TableCatalogEntry> TableEntryOf(optional_ptr<const FunctionData> bind) {
+	return bind ? bind->Cast<ScanBind>().entry : nullptr;
+}
+BindInfo BindInfoOf(duckdb_compat::GetBindInfoInput &input) {
+	return duckdb_compat::MakeTableBindInfo(*duckdb_compat::GetBindData(input)->Cast<ScanBind>().entry);
+}
+} // namespace
+
 TableFunction ScanFunction() {
 	TableFunction fn("servicenow_scan", {}, Scan, nullptr, InitGlobal);
+	fn.get_bind_info = BindInfoOf; // without it DuckDB refuses UPDATE/DELETE ("base table") before we can
+	duckdb_compat::SetTableEntryGetter(fn, TableEntryOf);
 	fn.projection_pushdown = true;
 	fn.pushdown_complex_filter = PushdownComplexFilter;
 	fn.to_string = ToString;

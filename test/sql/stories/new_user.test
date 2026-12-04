@@ -1,0 +1,100 @@
+# name: test/sql/stories/new_user.test
+# description: STORY: someone connects for the first time, makes the usual mistakes, and gets to a result
+# group: [servicenow_stories]
+# Runs against the mock and a real instance: no literal demo data, SERVICENOW_STORY_* names the target.
+
+require servicenow
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+# forgets the password, then the instance
+statement error
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}');
+----
+PASSWORD is required for provider basic
+
+statement error
+CREATE SECRET sn (TYPE servicenow, USERNAME 'x', PASSWORD 'y');
+----
+INSTANCE is required
+
+# types the wrong password: the instance's own words, and which request failed
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME 'nobody', PASSWORD 'wrong');
+
+statement error
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+----
+<REGEX>:.*ServiceNow 401 on GET /api/now/table/sys_db_object: User (N|n|is n)ot (A|a)uthenticated.*
+
+statement ok
+CREATE OR REPLACE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement error
+ATTACH '' AS sn (TYPE servicenow, SECRET snn);
+----
+no secret named 'snn' of TYPE servicenow
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn, INCLUDE ['incident', 'problem', 'sys_user']);
+
+query I
+SHOW TABLES FROM sn;
+----
+incident
+problem
+sys_user
+
+# typos: DuckDB suggests the right name
+statement error
+SELECT * FROM sn.incidnet;
+----
+Did you mean "incident"?
+
+statement error
+SELECT shortdescription FROM sn.incident;
+----
+Candidate bindings: "short_description"
+
+# the first real question
+query I
+SELECT count(*) > 0 FROM sn.incident WHERE active;
+----
+true
+
+query I
+SELECT count(*) = 0 FROM (SELECT number, priority.display AS p FROM sn.incident WHERE active AND priority.value = '1')
+WHERE number NOT LIKE 'INC%' OR p NOT LIKE '1%';
+----
+true
+
+# tries to change something: the attach is read-only by default, and the error says how to change that
+statement error
+UPDATE sn.incident SET short_description = 'x' WHERE number = 'INC0010001';
+----
+'sn' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false: ATTACH '' AS sn (TYPE servicenow, SECRET ..., READ_ONLY false)
+
+statement error
+INSERT INTO sn.incident (short_description) VALUES ('x');
+----
+'sn' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false
+
+statement error
+DELETE FROM sn.incident WHERE number = 'INC0010001';
+----
+'sn' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false
+
+statement error
+CREATE TABLE sn.my_table (a INTEGER);
+----
+CREATE TABLE is not supported on an attached ServiceNow instance; change the data model in ServiceNow
+
+statement ok
+DETACH sn;

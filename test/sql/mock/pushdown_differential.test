@@ -183,12 +183,12 @@ FROM sent('incident');
 ----
 active=true^ORDERBYsys_id
 
-# case 6: opened_at >= TIMESTAMPTZ '2026-01-05 00:00:00+00'
+# case 6: active
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_6 AS SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMPTZ '2026-01-05 00:00:00+00';
+CREATE TABLE ref_6 AS SELECT sys_id FROM sn.incident WHERE active;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -197,7 +197,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_6 AS SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMPTZ '2026-01-05 00:00:00+00';
+CREATE TABLE got_6 AS SELECT sys_id FROM sn.incident WHERE active;
 
 query I
 SELECT count(*) FROM ((FROM ref_6 EXCEPT ALL FROM got_6) UNION ALL (FROM got_6 EXCEPT ALL FROM ref_6));
@@ -207,14 +207,14 @@ SELECT count(*) FROM ((FROM ref_6 EXCEPT ALL FROM got_6) UNION ALL (FROM got_6 E
 query I
 FROM sent('incident');
 ----
-opened_at>=2026-01-05 00:00:00^ORDERBYsys_id
+active=true^ORDERBYsys_id
 
-# case 7: opened_at < TIMESTAMPTZ '2026-01-03 12:00:00+00'
+# case 7: NOT active
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_7 AS SELECT sys_id FROM sn.incident WHERE opened_at < TIMESTAMPTZ '2026-01-03 12:00:00+00';
+CREATE TABLE ref_7 AS SELECT sys_id FROM sn.incident WHERE NOT active;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -223,7 +223,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_7 AS SELECT sys_id FROM sn.incident WHERE opened_at < TIMESTAMPTZ '2026-01-03 12:00:00+00';
+CREATE TABLE got_7 AS SELECT sys_id FROM sn.incident WHERE NOT active;
 
 query I
 SELECT count(*) FROM ((FROM ref_7 EXCEPT ALL FROM got_7) UNION ALL (FROM got_7 EXCEPT ALL FROM ref_7));
@@ -233,14 +233,14 @@ SELECT count(*) FROM ((FROM ref_7 EXCEPT ALL FROM got_7) UNION ALL (FROM got_7 E
 query I
 FROM sent('incident');
 ----
-opened_at<2026-01-03 12:00:00^ORDERBYsys_id
+active=false^ORDERBYsys_id
 
-# case 8: closed_at IS NULL
+# case 8: active AND short_description LIKE 'VPN%'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_8 AS SELECT sys_id FROM sn.incident WHERE closed_at IS NULL;
+CREATE TABLE ref_8 AS SELECT sys_id FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -249,7 +249,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_8 AS SELECT sys_id FROM sn.incident WHERE closed_at IS NULL;
+CREATE TABLE got_8 AS SELECT sys_id FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
 
 query I
 SELECT count(*) FROM ((FROM ref_8 EXCEPT ALL FROM got_8) UNION ALL (FROM got_8 EXCEPT ALL FROM ref_8));
@@ -259,14 +259,14 @@ SELECT count(*) FROM ((FROM ref_8 EXCEPT ALL FROM got_8) UNION ALL (FROM got_8 E
 query I
 FROM sent('incident');
 ----
-closed_atISEMPTY^ORDERBYsys_id
+active=true^short_descriptionSTARTSWITHVPN^ORDERBYsys_id
 
-# case 9: short_description = 'Password reset'
+# case 9: active OR sys_mod_count = 1
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_9 AS SELECT sys_id FROM sn.incident WHERE short_description = 'Password reset';
+CREATE TABLE ref_9 AS SELECT sys_id FROM sn.incident WHERE active OR sys_mod_count = 1;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -275,7 +275,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_9 AS SELECT sys_id FROM sn.incident WHERE short_description = 'Password reset';
+CREATE TABLE got_9 AS SELECT sys_id FROM sn.incident WHERE active OR sys_mod_count = 1;
 
 query I
 SELECT count(*) FROM ((FROM ref_9 EXCEPT ALL FROM got_9) UNION ALL (FROM got_9 EXCEPT ALL FROM ref_9));
@@ -285,14 +285,14 @@ SELECT count(*) FROM ((FROM ref_9 EXCEPT ALL FROM got_9) UNION ALL (FROM got_9 E
 query I
 FROM sent('incident');
 ----
-short_description=Password reset^ORDERBYsys_id
+active=true^ORsys_mod_count=1^ORDERBYsys_id
 
-# case 10: short_description = 'password reset'
+# case 10: opened_at >= TIMESTAMPTZ '2026-01-05 00:00:00+00'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_10 AS SELECT sys_id FROM sn.incident WHERE short_description = 'password reset';
+CREATE TABLE ref_10 AS SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMPTZ '2026-01-05 00:00:00+00';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -301,7 +301,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_10 AS SELECT sys_id FROM sn.incident WHERE short_description = 'password reset';
+CREATE TABLE got_10 AS SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMPTZ '2026-01-05 00:00:00+00';
 
 query I
 SELECT count(*) FROM ((FROM ref_10 EXCEPT ALL FROM got_10) UNION ALL (FROM got_10 EXCEPT ALL FROM ref_10));
@@ -311,14 +311,14 @@ SELECT count(*) FROM ((FROM ref_10 EXCEPT ALL FROM got_10) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-short_description=password reset^ORDERBYsys_id
+opened_at>=2026-01-05 00:00:00^ORDERBYsys_id
 
-# case 11: short_description IN ('VPN drops every hour', 'Disk full on server')
+# case 11: opened_at < TIMESTAMPTZ '2026-01-03 12:00:00+00'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_11 AS SELECT sys_id FROM sn.incident WHERE short_description IN ('VPN drops every hour', 'Disk full on server');
+CREATE TABLE ref_11 AS SELECT sys_id FROM sn.incident WHERE opened_at < TIMESTAMPTZ '2026-01-03 12:00:00+00';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -327,7 +327,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_11 AS SELECT sys_id FROM sn.incident WHERE short_description IN ('VPN drops every hour', 'Disk full on server');
+CREATE TABLE got_11 AS SELECT sys_id FROM sn.incident WHERE opened_at < TIMESTAMPTZ '2026-01-03 12:00:00+00';
 
 query I
 SELECT count(*) FROM ((FROM ref_11 EXCEPT ALL FROM got_11) UNION ALL (FROM got_11 EXCEPT ALL FROM ref_11));
@@ -337,14 +337,14 @@ SELECT count(*) FROM ((FROM ref_11 EXCEPT ALL FROM got_11) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-short_descriptionINVPN drops every hour,Disk full on server^ORDERBYsys_id
+opened_at<2026-01-03 12:00:00^ORDERBYsys_id
 
-# case 12: short_description LIKE 'VPN%'
+# case 12: closed_at IS NULL
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_12 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE 'VPN%';
+CREATE TABLE ref_12 AS SELECT sys_id FROM sn.incident WHERE closed_at IS NULL;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -353,7 +353,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_12 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE 'VPN%';
+CREATE TABLE got_12 AS SELECT sys_id FROM sn.incident WHERE closed_at IS NULL;
 
 query I
 SELECT count(*) FROM ((FROM ref_12 EXCEPT ALL FROM got_12) UNION ALL (FROM got_12 EXCEPT ALL FROM ref_12));
@@ -363,14 +363,14 @@ SELECT count(*) FROM ((FROM ref_12 EXCEPT ALL FROM got_12) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-short_descriptionSTARTSWITHVPN^ORDERBYsys_id
+closed_atISEMPTY^ORDERBYsys_id
 
-# case 13: short_description LIKE '%offline%'
+# case 13: short_description = 'Password reset'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_13 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE '%offline%';
+CREATE TABLE ref_13 AS SELECT sys_id FROM sn.incident WHERE short_description = 'Password reset';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -379,7 +379,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_13 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE '%offline%';
+CREATE TABLE got_13 AS SELECT sys_id FROM sn.incident WHERE short_description = 'Password reset';
 
 query I
 SELECT count(*) FROM ((FROM ref_13 EXCEPT ALL FROM got_13) UNION ALL (FROM got_13 EXCEPT ALL FROM ref_13));
@@ -389,14 +389,14 @@ SELECT count(*) FROM ((FROM ref_13 EXCEPT ALL FROM got_13) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-short_descriptionLIKEoffline^ORDERBYsys_id
+short_description=Password reset^ORDERBYsys_id
 
-# case 14: u_sap_equipment IS NULL
+# case 14: short_description = 'password reset'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_14 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NULL;
+CREATE TABLE ref_14 AS SELECT sys_id FROM sn.incident WHERE short_description = 'password reset';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -405,7 +405,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_14 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NULL;
+CREATE TABLE got_14 AS SELECT sys_id FROM sn.incident WHERE short_description = 'password reset';
 
 query I
 SELECT count(*) FROM ((FROM ref_14 EXCEPT ALL FROM got_14) UNION ALL (FROM got_14 EXCEPT ALL FROM ref_14));
@@ -415,14 +415,14 @@ SELECT count(*) FROM ((FROM ref_14 EXCEPT ALL FROM got_14) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-u_sap_equipmentISEMPTY^ORDERBYsys_id
+short_description=password reset^ORDERBYsys_id
 
-# case 15: priority.value = '1'
+# case 15: short_description IN ('VPN drops every hour', 'Disk full on server')
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_15 AS SELECT sys_id FROM sn.incident WHERE priority.value = '1';
+CREATE TABLE ref_15 AS SELECT sys_id FROM sn.incident WHERE short_description IN ('VPN drops every hour', 'Disk full on server');
 
 statement ok
 SET servicenow_pushdown = true;
@@ -431,7 +431,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_15 AS SELECT sys_id FROM sn.incident WHERE priority.value = '1';
+CREATE TABLE got_15 AS SELECT sys_id FROM sn.incident WHERE short_description IN ('VPN drops every hour', 'Disk full on server');
 
 query I
 SELECT count(*) FROM ((FROM ref_15 EXCEPT ALL FROM got_15) UNION ALL (FROM got_15 EXCEPT ALL FROM ref_15));
@@ -441,14 +441,14 @@ SELECT count(*) FROM ((FROM ref_15 EXCEPT ALL FROM got_15) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-priority=1^ORDERBYsys_id
+short_descriptionINVPN drops every hour,Disk full on server^ORDERBYsys_id
 
-# case 16: priority.value IN ('1', '2')
+# case 16: short_description LIKE 'VPN%'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_16 AS SELECT sys_id FROM sn.incident WHERE priority.value IN ('1', '2');
+CREATE TABLE ref_16 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE 'VPN%';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -457,7 +457,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_16 AS SELECT sys_id FROM sn.incident WHERE priority.value IN ('1', '2');
+CREATE TABLE got_16 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE 'VPN%';
 
 query I
 SELECT count(*) FROM ((FROM ref_16 EXCEPT ALL FROM got_16) UNION ALL (FROM got_16 EXCEPT ALL FROM ref_16));
@@ -467,14 +467,14 @@ SELECT count(*) FROM ((FROM ref_16 EXCEPT ALL FROM got_16) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-priorityIN1,2^ORDERBYsys_id
+short_descriptionSTARTSWITHVPN^ORDERBYsys_id
 
-# case 17: caller_id.value = 'bdd640fb06671ad11c80317fa3b1799d'
+# case 17: short_description LIKE '%offline%'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_17 AS SELECT sys_id FROM sn.incident WHERE caller_id.value = 'bdd640fb06671ad11c80317fa3b1799d';
+CREATE TABLE ref_17 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE '%offline%';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -483,7 +483,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_17 AS SELECT sys_id FROM sn.incident WHERE caller_id.value = 'bdd640fb06671ad11c80317fa3b1799d';
+CREATE TABLE got_17 AS SELECT sys_id FROM sn.incident WHERE short_description LIKE '%offline%';
 
 query I
 SELECT count(*) FROM ((FROM ref_17 EXCEPT ALL FROM got_17) UNION ALL (FROM got_17 EXCEPT ALL FROM ref_17));
@@ -493,14 +493,14 @@ SELECT count(*) FROM ((FROM ref_17 EXCEPT ALL FROM got_17) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-caller_id=bdd640fb06671ad11c80317fa3b1799d^ORDERBYsys_id
+short_descriptionLIKEoffline^ORDERBYsys_id
 
-# case 18: assigned_to IS NULL
+# case 18: u_sap_equipment IS NULL
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_18 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NULL;
+CREATE TABLE ref_18 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NULL;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -509,7 +509,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_18 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NULL;
+CREATE TABLE got_18 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NULL;
 
 query I
 SELECT count(*) FROM ((FROM ref_18 EXCEPT ALL FROM got_18) UNION ALL (FROM got_18 EXCEPT ALL FROM ref_18));
@@ -519,14 +519,14 @@ SELECT count(*) FROM ((FROM ref_18 EXCEPT ALL FROM got_18) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-assigned_toISEMPTY^ORDERBYsys_id
+u_sap_equipmentISEMPTY^ORDERBYsys_id
 
-# case 19: assigned_to IS NOT NULL
+# case 19: priority.value = '1'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_19 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NOT NULL;
+CREATE TABLE ref_19 AS SELECT sys_id FROM sn.incident WHERE priority.value = '1';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -535,7 +535,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_19 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NOT NULL;
+CREATE TABLE got_19 AS SELECT sys_id FROM sn.incident WHERE priority.value = '1';
 
 query I
 SELECT count(*) FROM ((FROM ref_19 EXCEPT ALL FROM got_19) UNION ALL (FROM got_19 EXCEPT ALL FROM ref_19));
@@ -545,14 +545,14 @@ SELECT count(*) FROM ((FROM ref_19 EXCEPT ALL FROM got_19) UNION ALL (FROM got_1
 query I
 FROM sent('incident');
 ----
-assigned_toISNOTEMPTY^ORDERBYsys_id
+priority=1^ORDERBYsys_id
 
-# case 20: sys_mod_count = 1 AND active = true
+# case 20: priority.value IN ('1', '2')
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_20 AS SELECT sys_id FROM sn.incident WHERE sys_mod_count = 1 AND active = true;
+CREATE TABLE ref_20 AS SELECT sys_id FROM sn.incident WHERE priority.value IN ('1', '2');
 
 statement ok
 SET servicenow_pushdown = true;
@@ -561,7 +561,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_20 AS SELECT sys_id FROM sn.incident WHERE sys_mod_count = 1 AND active = true;
+CREATE TABLE got_20 AS SELECT sys_id FROM sn.incident WHERE priority.value IN ('1', '2');
 
 query I
 SELECT count(*) FROM ((FROM ref_20 EXCEPT ALL FROM got_20) UNION ALL (FROM got_20 EXCEPT ALL FROM ref_20));
@@ -571,14 +571,14 @@ SELECT count(*) FROM ((FROM ref_20 EXCEPT ALL FROM got_20) UNION ALL (FROM got_2
 query I
 FROM sent('incident');
 ----
-sys_mod_count=1^active=true^ORDERBYsys_id
+priorityIN1,2^ORDERBYsys_id
 
-# case 21: (sys_mod_count = 1 OR active = true) AND priority.value = '3'
+# case 21: caller_id.value = 'bdd640fb06671ad11c80317fa3b1799d'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_21 AS SELECT sys_id FROM sn.incident WHERE (sys_mod_count = 1 OR active = true) AND priority.value = '3';
+CREATE TABLE ref_21 AS SELECT sys_id FROM sn.incident WHERE caller_id.value = 'bdd640fb06671ad11c80317fa3b1799d';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -587,7 +587,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_21 AS SELECT sys_id FROM sn.incident WHERE (sys_mod_count = 1 OR active = true) AND priority.value = '3';
+CREATE TABLE got_21 AS SELECT sys_id FROM sn.incident WHERE caller_id.value = 'bdd640fb06671ad11c80317fa3b1799d';
 
 query I
 SELECT count(*) FROM ((FROM ref_21 EXCEPT ALL FROM got_21) UNION ALL (FROM got_21 EXCEPT ALL FROM ref_21));
@@ -597,14 +597,14 @@ SELECT count(*) FROM ((FROM ref_21 EXCEPT ALL FROM got_21) UNION ALL (FROM got_2
 query I
 FROM sent('incident');
 ----
-sys_mod_count=1^ORactive=true^priority=3^ORDERBYsys_id
+caller_id=bdd640fb06671ad11c80317fa3b1799d^ORDERBYsys_id
 
-# case 22: short_description <> 'Password reset'
+# case 22: assigned_to IS NULL
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_22 AS SELECT sys_id FROM sn.incident WHERE short_description <> 'Password reset';
+CREATE TABLE ref_22 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NULL;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -613,7 +613,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_22 AS SELECT sys_id FROM sn.incident WHERE short_description <> 'Password reset';
+CREATE TABLE got_22 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NULL;
 
 query I
 SELECT count(*) FROM ((FROM ref_22 EXCEPT ALL FROM got_22) UNION ALL (FROM got_22 EXCEPT ALL FROM ref_22));
@@ -623,14 +623,14 @@ SELECT count(*) FROM ((FROM ref_22 EXCEPT ALL FROM got_22) UNION ALL (FROM got_2
 query I
 FROM sent('incident');
 ----
-ORDERBYsys_id
+assigned_toISEMPTY^ORDERBYsys_id
 
-# case 23: short_description < 'M'
+# case 23: assigned_to IS NOT NULL
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_23 AS SELECT sys_id FROM sn.incident WHERE short_description < 'M';
+CREATE TABLE ref_23 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NOT NULL;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -639,7 +639,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_23 AS SELECT sys_id FROM sn.incident WHERE short_description < 'M';
+CREATE TABLE got_23 AS SELECT sys_id FROM sn.incident WHERE assigned_to IS NOT NULL;
 
 query I
 SELECT count(*) FROM ((FROM ref_23 EXCEPT ALL FROM got_23) UNION ALL (FROM got_23 EXCEPT ALL FROM ref_23));
@@ -649,14 +649,14 @@ SELECT count(*) FROM ((FROM ref_23 EXCEPT ALL FROM got_23) UNION ALL (FROM got_2
 query I
 FROM sent('incident');
 ----
-ORDERBYsys_id
+assigned_toISNOTEMPTY^ORDERBYsys_id
 
-# case 24: short_description = 'a^b'
+# case 24: sys_mod_count = 1 AND active = true
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_24 AS SELECT sys_id FROM sn.incident WHERE short_description = 'a^b';
+CREATE TABLE ref_24 AS SELECT sys_id FROM sn.incident WHERE sys_mod_count = 1 AND active = true;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -665,7 +665,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_24 AS SELECT sys_id FROM sn.incident WHERE short_description = 'a^b';
+CREATE TABLE got_24 AS SELECT sys_id FROM sn.incident WHERE sys_mod_count = 1 AND active = true;
 
 query I
 SELECT count(*) FROM ((FROM ref_24 EXCEPT ALL FROM got_24) UNION ALL (FROM got_24 EXCEPT ALL FROM ref_24));
@@ -675,14 +675,14 @@ SELECT count(*) FROM ((FROM ref_24 EXCEPT ALL FROM got_24) UNION ALL (FROM got_2
 query I
 FROM sent('incident');
 ----
-ORDERBYsys_id
+sys_mod_count=1^active=true^ORDERBYsys_id
 
-# case 25: caller_id.display = 'Anna Schmidt'
+# case 25: (sys_mod_count = 1 OR active = true) AND priority.value = '3'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_25 AS SELECT sys_id FROM sn.incident WHERE caller_id.display = 'Anna Schmidt';
+CREATE TABLE ref_25 AS SELECT sys_id FROM sn.incident WHERE (sys_mod_count = 1 OR active = true) AND priority.value = '3';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -691,7 +691,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_25 AS SELECT sys_id FROM sn.incident WHERE caller_id.display = 'Anna Schmidt';
+CREATE TABLE got_25 AS SELECT sys_id FROM sn.incident WHERE (sys_mod_count = 1 OR active = true) AND priority.value = '3';
 
 query I
 SELECT count(*) FROM ((FROM ref_25 EXCEPT ALL FROM got_25) UNION ALL (FROM got_25 EXCEPT ALL FROM ref_25));
@@ -701,14 +701,14 @@ SELECT count(*) FROM ((FROM ref_25 EXCEPT ALL FROM got_25) UNION ALL (FROM got_2
 query I
 FROM sent('incident');
 ----
-ORDERBYsys_id
+sys_mod_count=1^ORactive=true^priority=3^ORDERBYsys_id
 
-# case 26: business_duration > INTERVAL 1 DAY
+# case 26: short_description <> 'Password reset'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_26 AS SELECT sys_id FROM sn.incident WHERE business_duration > INTERVAL 1 DAY;
+CREATE TABLE ref_26 AS SELECT sys_id FROM sn.incident WHERE short_description <> 'Password reset';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -717,7 +717,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_26 AS SELECT sys_id FROM sn.incident WHERE business_duration > INTERVAL 1 DAY;
+CREATE TABLE got_26 AS SELECT sys_id FROM sn.incident WHERE short_description <> 'Password reset';
 
 query I
 SELECT count(*) FROM ((FROM ref_26 EXCEPT ALL FROM got_26) UNION ALL (FROM got_26 EXCEPT ALL FROM ref_26));
@@ -729,12 +729,12 @@ FROM sent('incident');
 ----
 ORDERBYsys_id
 
-# case 27: u_sap_equipment IS NOT NULL
+# case 27: short_description < 'M'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_27 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NOT NULL;
+CREATE TABLE ref_27 AS SELECT sys_id FROM sn.incident WHERE short_description < 'M';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -743,7 +743,7 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_27 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NOT NULL;
+CREATE TABLE got_27 AS SELECT sys_id FROM sn.incident WHERE short_description < 'M';
 
 query I
 SELECT count(*) FROM ((FROM ref_27 EXCEPT ALL FROM got_27) UNION ALL (FROM got_27 EXCEPT ALL FROM ref_27));
@@ -755,12 +755,12 @@ FROM sent('incident');
 ----
 ORDERBYsys_id
 
-# case 28: sys_class_name = 'problem'
+# case 28: short_description = 'a^b'
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_28 AS SELECT sys_id FROM sn.task WHERE sys_class_name = 'problem';
+CREATE TABLE ref_28 AS SELECT sys_id FROM sn.incident WHERE short_description = 'a^b';
 
 statement ok
 SET servicenow_pushdown = true;
@@ -769,10 +769,114 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_28 AS SELECT sys_id FROM sn.task WHERE sys_class_name = 'problem';
+CREATE TABLE got_28 AS SELECT sys_id FROM sn.incident WHERE short_description = 'a^b';
 
 query I
 SELECT count(*) FROM ((FROM ref_28 EXCEPT ALL FROM got_28) UNION ALL (FROM got_28 EXCEPT ALL FROM ref_28));
+----
+0
+
+query I
+FROM sent('incident');
+----
+ORDERBYsys_id
+
+# case 29: caller_id.display = 'Anna Schmidt'
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE TABLE ref_29 AS SELECT sys_id FROM sn.incident WHERE caller_id.display = 'Anna Schmidt';
+
+statement ok
+SET servicenow_pushdown = true;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+CREATE TABLE got_29 AS SELECT sys_id FROM sn.incident WHERE caller_id.display = 'Anna Schmidt';
+
+query I
+SELECT count(*) FROM ((FROM ref_29 EXCEPT ALL FROM got_29) UNION ALL (FROM got_29 EXCEPT ALL FROM ref_29));
+----
+0
+
+query I
+FROM sent('incident');
+----
+ORDERBYsys_id
+
+# case 30: business_duration > INTERVAL 1 DAY
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE TABLE ref_30 AS SELECT sys_id FROM sn.incident WHERE business_duration > INTERVAL 1 DAY;
+
+statement ok
+SET servicenow_pushdown = true;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+CREATE TABLE got_30 AS SELECT sys_id FROM sn.incident WHERE business_duration > INTERVAL 1 DAY;
+
+query I
+SELECT count(*) FROM ((FROM ref_30 EXCEPT ALL FROM got_30) UNION ALL (FROM got_30 EXCEPT ALL FROM ref_30));
+----
+0
+
+query I
+FROM sent('incident');
+----
+ORDERBYsys_id
+
+# case 31: u_sap_equipment IS NOT NULL
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE TABLE ref_31 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NOT NULL;
+
+statement ok
+SET servicenow_pushdown = true;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+CREATE TABLE got_31 AS SELECT sys_id FROM sn.incident WHERE u_sap_equipment IS NOT NULL;
+
+query I
+SELECT count(*) FROM ((FROM ref_31 EXCEPT ALL FROM got_31) UNION ALL (FROM got_31 EXCEPT ALL FROM ref_31));
+----
+0
+
+query I
+FROM sent('incident');
+----
+ORDERBYsys_id
+
+# case 32: sys_class_name = 'problem'
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE TABLE ref_32 AS SELECT sys_id FROM sn.task WHERE sys_class_name = 'problem';
+
+statement ok
+SET servicenow_pushdown = true;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+CREATE TABLE got_32 AS SELECT sys_id FROM sn.task WHERE sys_class_name = 'problem';
+
+query I
+SELECT count(*) FROM ((FROM ref_32 EXCEPT ALL FROM got_32) UNION ALL (FROM got_32 EXCEPT ALL FROM ref_32));
 ----
 0
 
@@ -781,12 +885,12 @@ FROM sent('task');
 ----
 sys_class_name=problem^ORDERBYsys_id
 
-# case 29: quantity >= 3
+# case 33: quantity >= 3
 statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE TABLE ref_29 AS SELECT sys_id FROM sn.sc_req_item WHERE quantity >= 3;
+CREATE TABLE ref_33 AS SELECT sys_id FROM sn.sc_req_item WHERE quantity >= 3;
 
 statement ok
 SET servicenow_pushdown = true;
@@ -795,10 +899,10 @@ statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement ok
-CREATE TABLE got_29 AS SELECT sys_id FROM sn.sc_req_item WHERE quantity >= 3;
+CREATE TABLE got_33 AS SELECT sys_id FROM sn.sc_req_item WHERE quantity >= 3;
 
 query I
-SELECT count(*) FROM ((FROM ref_29 EXCEPT ALL FROM got_29) UNION ALL (FROM got_29 EXCEPT ALL FROM ref_29));
+SELECT count(*) FROM ((FROM ref_33 EXCEPT ALL FROM got_33) UNION ALL (FROM got_33 EXCEPT ALL FROM ref_33));
 ----
 0
 
@@ -868,6 +972,14 @@ SELECT 27 FROM ref_27 HAVING count(*) > 0
 UNION ALL
 SELECT 28 FROM ref_28 HAVING count(*) > 0
 UNION ALL
-SELECT 29 FROM ref_29 HAVING count(*) > 0);
+SELECT 29 FROM ref_29 HAVING count(*) > 0
+UNION ALL
+SELECT 30 FROM ref_30 HAVING count(*) > 0
+UNION ALL
+SELECT 31 FROM ref_31 HAVING count(*) > 0
+UNION ALL
+SELECT 32 FROM ref_32 HAVING count(*) > 0
+UNION ALL
+SELECT 33 FROM ref_33 HAVING count(*) > 0);
 ----
 true
