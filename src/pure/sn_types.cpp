@@ -12,6 +12,9 @@ SnKind KindOf(const std::string &t, bool has_choices) {
 	if (t == "glide_list") {
 		return SnKind::LIST;
 	}
+	if (t == "sys_class_name") {
+		return SnKind::VARCHAR; // a dropdown in the dictionary, but a table name to everyone who queries it
+	}
 	if (has_choices || t == "choice") {
 		return SnKind::CHOICE;
 	}

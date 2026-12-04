@@ -138,7 +138,7 @@ def create_app() -> Flask:
             return None
         g.user = auth.check(request.headers.get("Authorization"))
         if request.path.startswith("/api/") and g.user is None:
-            resp = envelope(401, "User Not Authenticated", "Required to provide Auth information")
+            resp = envelope(401, "User is not authenticated", "Required to provide Auth information")
             resp.headers["WWW-Authenticate"] = 'Basic realm="Service-now"'
             return resp
         return None
@@ -255,12 +255,15 @@ def create_app() -> Flask:
             return envelope(400, "Invalid sysparm_limit or sysparm_offset")
         rows = store.select(table, cq.where, cq.params, cq.order_sql(), limit, offset)
         resp = jsonify({"result": renderer(table).render(visible(table, rows))})
-        total = None if _truthy(request.args.get("sysparm_no_count")) else store.count(table, cq.where, cq.params)
-        if total is not None:
-            resp.headers["X-Total-Count"] = str(total)
-        if not _truthy(request.args.get("sysparm_suppress_pagination_header")):
-            known = total if total is not None else offset + len(rows) + (1 if len(rows) == limit else 0)
-            resp.headers["Link"] = link_header(max(limit, 1), offset, known)
+        # Observed on a PDI: without a count there is no Link header, and X-Total-Count is the number of rows
+        # this page had before ACLs hid some.
+        if _truthy(request.args.get("sysparm_no_count")):
+            resp.headers["X-Total-Count"] = str(len(rows))
+            return resp
+        total = store.count(table, cq.where, cq.params)
+        resp.headers["X-Total-Count"] = str(total)
+        if not _truthy(request.args.get("sysparm_suppress_pagination_header")) and total > limit:
+            resp.headers["Link"] = link_header(max(limit, 1), offset, total)
         return resp
 
     @app.get("/api/now/table/<table>/<sys_id>")

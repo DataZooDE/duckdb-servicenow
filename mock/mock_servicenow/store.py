@@ -125,8 +125,9 @@ class Store:
                 "internal_type": f.internal_type, "reference": f.reference,
                 "max_length": f.max_length, "read_only": f.read_only,
                 "mandatory": f.mandatory, "display": f.display, "active": True,
+                "choice": 3 if f.choices else 2 if f.suggestions else 0,
             }, user="system")
-            for seq, (value, label) in enumerate(f.choices):
+            for seq, (value, label) in enumerate(f.choices or tuple((v, v) for v in f.suggestions)):
                 self.insert("sys_choice", {
                     "sys_id": stable_id("sys_choice", name, f.name, value),
                     "name": name, "element": f.name, "value": value, "label": label,

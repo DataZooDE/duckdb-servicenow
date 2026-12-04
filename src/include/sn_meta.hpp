@@ -1,5 +1,5 @@
 #pragma once
-// Table metadata from the instance (sys_db_object, sys_dictionary, sys_choice), cached per catalog.
+// Table metadata from the instance (sys_db_object, sys_dictionary), cached per catalog.
 #include "duckdb.hpp"
 #include "sn_http.hpp"
 #include "sn_metadata.hpp"

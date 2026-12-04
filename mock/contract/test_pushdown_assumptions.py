@@ -22,24 +22,24 @@ def test_created_on_is_utc(records):
 @pytest.mark.assumption("A-6")
 @pytest.mark.parametrize("wire", ["2026-03-29 00:30:00", "2026-03-29 01:30:00", "2026-10-25 00:30:00", "2026-07-01 23:59:59"])
 def test_date_time_round_trip(records, wire):
-    sys_id = records.create(short_description="dt", opened_at=wire)
-    assert records.query(f"sys_id={sys_id}", "opened_at")[0]["opened_at"] == wire
+    sys_id = records.create(short_description="dt", work_start=wire)
+    assert records.query(f"sys_id={sys_id}", "work_start")[0]["work_start"] == wire
 
 
 @pytest.mark.assumption("A-6")
 def test_date_time_literals_in_queries_are_utc(records, observe, target):
     """Pushed as EXACT: a literal must mean the same instant as the stored wire value."""
-    sys_id = records.create(short_description="dt", opened_at="2026-07-01 12:00:00")
-    cell = records.query(f"sys_id={sys_id}", "opened_at", sysparm_display_value="all")[0]["opened_at"]
+    sys_id = records.create(short_description="dt", work_start="2026-07-01 12:00:00")
+    cell = records.query(f"sys_id={sys_id}", "work_start", sysparm_display_value="all")[0]["work_start"]
     # a user in UTC cannot tell UTC literals from user-time literals
     not_utc = "12:00:00" not in cell["display_value"]
     observe("env.test_user_is_not_utc", not_utc)
-    assert records.match("opened_at=2026-07-01 12:00:00") == {sys_id}
-    assert records.match("opened_at>=2026-07-01 12:00:00") == {sys_id}
-    assert records.match("opened_at<=2026-07-01 12:00:00") == {sys_id}
-    assert records.match("opened_at>2026-07-01 12:00:00") == set()
-    assert records.match("opened_at<2026-07-01 12:00:00") == set()
-    assert records.match("opened_at>2026-07-01 11:59:59") == {sys_id}
+    assert records.match("work_start=2026-07-01 12:00:00") == {sys_id}
+    assert records.match("work_start>=2026-07-01 12:00:00") == {sys_id}
+    assert records.match("work_start<=2026-07-01 12:00:00") == {sys_id}
+    assert records.match("work_start>2026-07-01 12:00:00") == set()
+    assert records.match("work_start<2026-07-01 12:00:00") == set()
+    assert records.match("work_start>2026-07-01 11:59:59") == {sys_id}
     if target == "pdi" and not not_utc:
         pytest.skip("INCONCLUSIVE: the PDI user's time zone is UTC; set it to Europe/Berlin and run again")
 
@@ -104,8 +104,8 @@ def test_not_equal_is_a_superset_and_empties(records, observe):
     got = records.match("short_description!=a")
     assert b in got and a not in got
     observe("A-10.ne_string_returns_empty", empty in got)
-    dated = records.create(short_description="a", closed_at="2026-01-02 03:04:05")
-    got = records.match("closed_at!=2026-01-02 03:04:06")
+    dated = records.create(short_description="a", work_start="2026-01-02 03:04:05")
+    got = records.match("work_start!=2026-01-02 03:04:06")
     assert dated in got
     observe("A-10.ne_datetime_returns_empty", b in got)
 
@@ -113,13 +113,13 @@ def test_not_equal_is_a_superset_and_empties(records, observe):
 @pytest.mark.assumption("A-10")
 def test_boolean_equality(records, observe):
     """active = true is pushed as EXACT; active = false only as SUPERSET because of empty values."""
-    on = records.create(short_description="t", active="true")
-    off = records.create(short_description="f", active="false")
-    raws = {r["sys_id"]: r["active"] for r in records.query("", "sys_id,active")}
+    on = records.create(short_description="t", knowledge="true")
+    off = records.create(short_description="f", knowledge="false")
+    raws = {r["sys_id"]: r["knowledge"] for r in records.query("", "sys_id,knowledge")}
     assert raws == {on: "true", off: "false"}, "the records did not keep their values: the check would be vacuous"
-    assert records.match("active=true") == {on}
-    assert records.match("active=false") >= {off}
-    observe("A-10.boolean_false_is_exact", records.match("active=false") == {off})
+    assert records.match("knowledge=true") == {on}
+    assert records.match("knowledge=false") >= {off}
+    observe("A-10.boolean_false_is_exact", records.match("knowledge=false") == {off})
 
 
 @pytest.mark.assumption("A-10")
@@ -211,19 +211,23 @@ def test_keyset_paging_visits_every_row_once(records):
 
 
 @pytest.mark.assumption("A-12")
-def test_link_header_tells_whether_a_page_is_the_last(records):
-    """Without a count, rel=next must be present whenever rows follow: the scan ends on its absence."""
+def test_what_tells_the_end_of_a_scan(records):
+    """Without a count: no Link header, and X-Total-Count is this page's rows before ACLs. The scan ends on 0."""
     for i in range(5):
         records.create(short_description=f"row {i}")
 
-    def link(limit):
+    def page(limit, offset=0, **kw):
         r = records.client.get("/api/now/table/incident", params={
             "sysparm_query": f"correlation_id={records.tag}^ORDERBYsys_id", "sysparm_fields": "sys_id",
-            "sysparm_limit": limit, "sysparm_no_count": "true"})
-        return r.headers.get("Link", "")
-    assert 'rel="next"' in link(2)
-    short = link(50)  # an absent header is fine: the scan then reads until an empty page
-    assert short == "" or 'rel="next"' not in short
+            "sysparm_limit": limit, "sysparm_offset": offset} | kw)
+        return r.headers.get("Link"), r.headers.get("X-Total-Count")
+    quiet = {"sysparm_no_count": "true"}
+    assert page(2, **quiet) == (None, "2")
+    assert page(50, **quiet) == (None, "5")
+    assert page(2, 4, **quiet) == (None, "1")
+    assert page(2, 5, **quiet) == (None, "0")
+    link, total = page(2)
+    assert total == "5" and 'rel="next"' in link
 
 
 @pytest.mark.assumption("A-1")

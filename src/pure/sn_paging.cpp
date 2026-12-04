@@ -26,11 +26,21 @@ int64_t NextOffset(const std::string &link) {
 	return i == start || i - start > 15 ? -1 : offset;
 }
 
-PageStep PageCursor::Advance(uint64_t rows, uint64_t page_size, const std::string &page_last, const std::string &link) {
+int64_t ParseCount(const std::string &h) {
+	if (h.empty() || h.size() > 15 || h.find_first_not_of("0123456789") != std::string::npos) {
+		return -1;
+	}
+	return std::stoll(h);
+}
+
+PageStep PageCursor::Advance(uint64_t rows, uint64_t page_size, const std::string &page_last, const std::string &link,
+                             int64_t raw) {
 	const auto next = NextOffset(link);
 	if (rows == 0) {
 		if (next > offset) {
 			offset = next; // every row of this page is hidden from the user
+		} else if (link.empty() && raw > 0) {
+			offset += raw;
 		} else {
 			done = true;
 		}

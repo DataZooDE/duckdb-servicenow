@@ -25,7 +25,7 @@ def test_fields_limit_and_total_count(client, records):
     assert len(rows) == 2 and all(set(x) == {"sys_id", "number"} for x in rows)
     assert r.headers["X-Total-Count"] == "3"
     quiet = client.get(INC, params=params | {"sysparm_no_count": "true", "sysparm_suppress_pagination_header": "true"})
-    assert "X-Total-Count" not in quiet.headers and "Link" not in quiet.headers
+    assert quiet.headers["X-Total-Count"] == "2" and "Link" not in quiet.headers
 
 
 @pytest.mark.assumption("A-1")
@@ -143,10 +143,14 @@ def test_metadata_tables(client):
     incident = rows("sys_db_object", "name=incident", "sys_id,name,super_class")[0]
     assert rows("sys_db_object", f"sys_id={incident['super_class']}", "name")[0]["name"] == "task"
     fields = {r["element"]: r for r in rows("sys_dictionary", "nameINincident,task^active=true",
-                                            "name,element,internal_type,reference,max_length,read_only,mandatory,display,active")}
+                                            "name,element,internal_type,reference,max_length,read_only,mandatory,display,active,choice")}
     assert fields["caller_id"]["internal_type"] == "reference" and fields["caller_id"]["reference"] == "sys_user"
     assert fields["opened_at"]["internal_type"] == "glide_date_time"
     assert fields["impact"]["internal_type"] == "integer"
+    # the dictionary says which fields are dropdowns; short_description only has suggestions, also in sys_choice
+    assert fields["impact"]["choice"] in ("1", "3") and fields["category"]["choice"] in ("1", "3")
+    assert fields["short_description"]["choice"] == "2" and fields["caller_id"]["choice"] in ("", "0")
+    assert any(r["element"] == "short_description" for r in rows("sys_choice", "name=task^inactive=false", "name,element"))
     assert any(r["element"] == "impact" for r in rows("sys_choice", "nameINincident,task^inactive=false", "name,element"))
 
 
@@ -204,7 +208,7 @@ def test_deletes_are_audited(client, records, observe):
     records.ids.remove(sys_id)
     r = client.get("/api/now/table/sys_audit_delete", params={
         "sysparm_query": f"documentkey={sys_id}", "sysparm_fields": "tablename,documentkey"})
-    observe("A-20.delete_is_audited", r.status_code == 200 and len(r.json()["result"]) == 1)
+    observe("env.delete_audit_is_readable", r.status_code == 200 and len(r.json()["result"]) == 1)
 
 
 # --- A-21 / A-23 -------------------------------------------------------------------------------------

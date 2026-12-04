@@ -287,7 +287,7 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 		}
 		last = Text(id);
 	}
-	CheckStep(state.cursor.Advance(state.page.rows.size(), bind.page_size, last, r.Header("link")), bind.schema.name);
+	CheckStep(state.cursor.Advance(state.page.rows.size(), bind.page_size, last, r.Header("link"), ParseCount(r.Header("x-total-count"))), bind.schema.name);
 }
 
 bool IsStruct(SnKind k) {

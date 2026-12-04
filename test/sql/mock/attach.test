@@ -97,6 +97,12 @@ SELECT column_name, column_type FROM (DESCRIBE sn.sc_req_item) WHERE column_name
 price	STRUCT(amount DECIMAL(20,4), currency VARCHAR)
 quantity	INTEGER
 
+# suggestions (dictionary choice = 2) have sys_choice rows too, but the field is text
+query I
+SELECT column_type FROM (DESCRIBE sn.incident) WHERE column_name = 'short_description';
+----
+VARCHAR
+
 statement error
 DESCRIBE sn.no_such_table;
 ----

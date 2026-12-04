@@ -40,9 +40,9 @@ def test_list_returns_result_array_and_total_count(client):
 
 
 @pytest.mark.assumption("A-1")
-def test_no_count_suppresses_total_count(client):
+def test_no_count_reports_only_this_page(client):
     r = client.get(f"{T}/incident", params={"sysparm_limit": 1, "sysparm_no_count": "true"})
-    assert "X-Total-Count" not in r.headers
+    assert r.headers["X-Total-Count"] == "1" and "Link" not in r.headers
 
 
 @pytest.mark.assumption("A-1")
@@ -148,13 +148,13 @@ def test_display_field_marked_in_dictionary(client):
     assert [r["element"] for r in rows] == ["name"]
 
 
-def test_row_acls_shorten_pages_but_keep_the_next_link(client):
+def test_row_acls_shorten_pages_but_not_the_raw_count(client):
     """The limit counts hidden rows, so a page can be empty while more readable records follow."""
     client.post("/__mock/row_acls", json=[{"table": "incident", "hide": "active=true"}])
     params = {"sysparm_query": "ORDERBYDESCactive", "sysparm_fields": "sys_id,active", "sysparm_limit": 5,
               "sysparm_no_count": "true"}
     r = client.get("/api/now/table/incident", params=params)
-    assert r.json()["result"] == [] and 'rel="next"' in r.headers["Link"]
+    assert r.json()["result"] == [] and r.headers["X-Total-Count"] == "5" and "Link" not in r.headers
 
 
 def test_a_field_can_be_added_at_runtime_and_reset_removes_it(client, base_url):

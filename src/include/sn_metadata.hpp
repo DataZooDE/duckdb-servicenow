@@ -2,7 +2,6 @@
 // Pure: a table's columns from sys_dictionary rows along its inheritance chain.
 #include "sn_types.hpp"
 
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -16,6 +15,7 @@ struct DictRow {
 	std::string label;
 	std::string internal_type;
 	std::string reference;
+	std::string choice; // 1 and 3: dropdown; 2: suggestions for a free-text field; 0 or empty: none
 	int max_length = 0;
 	bool read_only = false;
 	bool mandatory = false;
@@ -33,7 +33,7 @@ struct ColumnSpec {
 	bool read_only = false;
 	bool mandatory = false;
 	bool display = false;
-	bool has_choices = false;
+	bool has_choices = false; // a dropdown
 	SnKind kind = SnKind::VARCHAR;
 };
 
@@ -48,10 +48,8 @@ struct TableSchema {
 bool operator==(const ColumnSpec &a, const ColumnSpec &b);
 bool operator==(const TableSchema &a, const TableSchema &b);
 
-using ChoiceFields = std::set<std::pair<std::string, std::string>>; // (table, element)
-
 TableSchema BuildTableSchema(const std::string &table, const std::vector<std::string> &chain_root_first,
-                             const std::vector<DictRow> &rows, const ChoiceFields &choice_fields);
+                             const std::vector<DictRow> &rows);
 
 //! '*' and '?' globs, case-sensitive (table names are lower case).
 bool MatchGlob(const std::string &pattern, const std::string &name);

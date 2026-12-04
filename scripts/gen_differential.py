@@ -84,7 +84,7 @@ statement ok
 CREATE MACRO sent(tbl) AS TABLE
 SELECT DISTINCT e->>'$.args.sysparm_query' AS q
 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
-WHERE e->>'$.path' = '/api/now/table/' || tbl;
+WHERE e->>'$.path' = '/api/now/table/' || tbl AND NOT contains(e->>'$.args.sysparm_query', 'sys_id>'); -- first pages
 """
 
 
@@ -240,8 +240,7 @@ PDI_CASES = [
     "short_description = 'NULL'", "short_description = 'javascript:gs.now()'", "short_description = 'a^b'",
 ]
 PDI_TABLES = [("task", "sys_class_name = 'incident'"), ("sys_user", "active"), ("sys_user", "email LIKE '%@example.com'"),
-              ("cmdb_ci", "install_status.value = '1'"), ("sys_dictionary", "name = 'incident' AND max_length > 100"),
-              ("sys_choice", "name = 'incident' AND NOT inactive")]
+              ("cmdb_ci", "install_status.value = '1'"), ("sys_db_object", "name LIKE 'sc_%' AND is_extendable")]
 
 
 def pdi() -> str:

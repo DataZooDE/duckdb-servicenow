@@ -151,8 +151,10 @@ TEST_CASE("what no contract test has proven is re-checked or not sent", "[pushdo
 	auto s = Schema();
 	CHECK(Translate(P(PredOp::EQ, "active", {"true"}), s).pushed == Pushed::EXACT);
 	CHECK(Translate(P(PredOp::EQ, "active", {"false"}), s).pushed == Pushed::SUPERSET);
-	for (auto &v : {" lead", "trail ", "back\\slash"}) {
-		CHECK(Translate(P(PredOp::EQ, "short_description", {v}), s).pushed == Pushed::REFUSED);
+	for (auto &v : {" lead", "trail ", "back\\slash"}) { // matched verbatim by =, LIKE (contract A-11)
+		CHECK(Translate(P(PredOp::EQ, "short_description", {v}), s).pushed == Pushed::SUPERSET);
 	}
+	CHECK(Translate(P(PredOp::IN, "short_description", {"trail ", "back\\slash"}), s).pushed == Pushed::SUPERSET);
+	CHECK(Translate(P(PredOp::IN, "short_description", {"a", " lead"}), s).pushed == Pushed::REFUSED); // IN drops the space
 	CHECK(Translate(P(PredOp::EQ, "short_description", {"100%_a"}), s).pushed == Pushed::SUPERSET);
 }

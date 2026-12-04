@@ -94,9 +94,10 @@ namespace {
 struct Instance {
 	std::map<std::string, bool> rows; // id -> readable; ordered as the instance orders them
 	uint64_t cap = 1000000;
+	bool links = false; // real instances send Link only with a count
 
 	//! One page: the readable ids, and whether rel="next" is set.
-	std::vector<std::string> Get(const KeyRange &r, const PageCursor &c, uint64_t limit, std::string &link) const {
+	std::vector<std::string> Get(const KeyRange &r, const PageCursor &c, uint64_t limit, std::string &link, int64_t &raw) const {
 		limit = std::min(limit, cap);
 		auto it = !c.last_sys_id.empty() ? rows.upper_bound(c.last_sys_id)
 		          : r.lo_exclusive       ? rows.upper_bound(r.lo)
@@ -111,6 +112,11 @@ struct Instance {
 			if (it->second) {
 				page.push_back(it->first);
 			}
+		}
+		raw = static_cast<int64_t>(n);
+		if (!links) {
+			link.clear();
+			return page;
 		}
 		link = it != end ? "<x?sysparm_offset=" + std::to_string(c.offset + static_cast<int64_t>(limit)) + ">;rel=\"next\""
 		                 : "<x?sysparm_offset=0>;rel=\"first\"";
@@ -148,14 +154,16 @@ TEST_CASE("simulation: every readable row is read exactly once, whatever the key
 		std::multiset<std::string> seen;
 		RangeQueue queue;
 		std::string link;
+		int64_t raw = -1;
+		inst.links = round % 2 == 0;
 		// page 1
 		KeyRange all;
 		PageCursor first;
-		auto rows = inst.Get(all, first, page, link);
+		auto rows = inst.Get(all, first, page, link, raw);
 		for (auto &id : rows) {
 			seen.insert(id);
 		}
-		REQUIRE(first.Advance(rows.size(), page, rows.empty() ? "" : rows.back(), link) == PageStep::OK);
+		REQUIRE(first.Advance(rows.size(), page, rows.empty() ? "" : rows.back(), link, raw) == PageStep::OK);
 		std::vector<Stream> pool(streams);
 		if (!first.done) {
 			if (rows.size() > 1 && IsHexId(rows.back()) && first.offset == 0 && streams > 1) {
@@ -185,12 +193,12 @@ TEST_CASE("simulation: every readable row is read exactly once, whatever the key
 			}
 			auto &s = pool[able[below(able.size())]];
 			REQUIRE(++requests < 200000);
-			auto got = inst.Get(s.range, s.cursor, page, link);
+			auto got = inst.Get(s.range, s.cursor, page, link, raw);
 			for (auto &id : got) {
 				REQUIRE(InRange(s.range, id));
 				seen.insert(id);
 			}
-			REQUIRE(s.cursor.Advance(got.size(), page, got.empty() ? "" : got.back(), link) == PageStep::OK);
+			REQUIRE(s.cursor.Advance(got.size(), page, got.empty() ? "" : got.back(), link, raw) == PageStep::OK);
 			if (s.cursor.done) {
 				s.busy = false;
 			} else if (got.size() > 1 && queue.Size() < streams &&

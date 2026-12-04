@@ -50,6 +50,7 @@ class Field:
     label: str = ""
     reference: str | None = None
     choices: tuple[tuple[str, str], ...] = ()
+    suggestions: tuple[str, ...] = ()  # sys_choice rows of a free-text field (dictionary choice = 2)
     max_length: int = 40
     read_only: bool = False
     mandatory: bool = False
@@ -185,6 +186,7 @@ def _install() -> None:
         Field("mandatory", "boolean", "Mandatory"),
         Field("display", "boolean", "Display"),
         Field("active", "boolean", "Active"),
+        Field("choice", "integer", "Choice"),  # 0 none, 1 and 3 dropdown, 2 suggestions
     ]))
     define(Table("sys_choice", "Choice", fields=_sys(False) + [
         Field("name", "string", "Table", max_length=80),
@@ -241,7 +243,8 @@ def _install() -> None:
     # tasks
     define(Table("task", "Task", extendable=True, number_prefix="TASK", fields=_sys(True) + [
         Field("number", "string", "Number", display=True, read_only=True),
-        Field("short_description", "string", "Short description", max_length=160),
+        Field("short_description", "string", "Short description", max_length=160,
+              suggestions=("Reset my password", "Issue with email")),
         Field("description", "string", "Description", max_length=4000),
         Field("state", "integer", "State", choices=STATE_TASK),
         Field("impact", "integer", "Impact", choices=IMPACT),
@@ -255,6 +258,8 @@ def _install() -> None:
         Field("opened_at", "glide_date_time", "Opened"),
         Field("closed_at", "glide_date_time", "Closed"),
         Field("due_date", "due_date", "Due date"),
+        Field("work_start", "glide_date_time", "Actual start"),
+        Field("knowledge", "boolean", "Knowledge"),
         Field("correlation_id", "string", "Correlation ID", max_length=100),
         Field("business_duration", "glide_duration", "Business duration"),
         Field("watch_list", "glide_list", "Watch list", reference="sys_user", max_length=4000),

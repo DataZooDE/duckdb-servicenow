@@ -13,6 +13,8 @@ Newest last. Crew reviews add their findings, including the rejected ones and wh
 | 2026-12-04 | `active = false`, dates, and strings with edge spaces or backslashes are not trusted to the instance (re-checked or not sent). | No contract test has run against a real instance yet. Relax after the PDI run. |
 | 2026-12-04 | A read is retried after a dropped connection, a write never. | Whether a write arrived is unknown (Phase 9 reports it as such). |
 | 2026-12-04 | `enable_external_access = false` blocks every request, also of catalogs attached before. | The extension must not bypass DuckDB's sandbox. |
+| 2026-12-04 | A scan ends only on a page without any raw row, which costs one extra request. | A short page proves nothing if an instance caps the limit. No cap was seen on the PDI (20000 accepted), so this could be relaxed if small queries turn out too slow. |
+| 2026-12-04 | Choice fields are those with `choice` 1 or 3 in the dictionary; `sys_class_name` stays text. | Verified on the PDI; `sys_choice` also holds suggestions, and not every user may read it. |
 
 ## Crew review 1, end of test hardening (2026-12-04)
 
@@ -61,11 +63,9 @@ drop the `sys_created_on` fallback. Details: `docs/design/phase-6-parallel-scans
 
 ## Open
 
-- **What a restricted user gets for `sys_choice`.** An empty answer would turn choice fields into plain
-  columns without a warning. To be checked on the PDI.
 
-- **`SHOW TABLES` without `INCLUDE`, and DuckDB's "did you mean" search after a typo, load the dictionary
-  of every table.** On an instance with thousands of tables this may take minutes. To be measured on the
-  PDI.
+- **Metadata is too slow on a real instance (must fix).** Measured on a PDI with 6,784 tables: `SHOW TABLES` without
+  `INCLUDE` did not finish in 240 s, the first query on `incident` took 7.5 s, a typo in any table name, also a local
+  one, about 15 s.
 - **Counting on the server can differ from counting rows** for a user with row-level ACLs, if the
   Aggregate API ignores them. Decides whether aggregate pushdown may ever be on by default (Phase 7).

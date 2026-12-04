@@ -16,7 +16,7 @@ bool operator==(const TableSchema &a, const TableSchema &b) {
 }
 
 TableSchema BuildTableSchema(const std::string &table, const std::vector<std::string> &chain,
-                             const std::vector<DictRow> &rows, const ChoiceFields &choice_fields) {
+                             const std::vector<DictRow> &rows) {
 	TableSchema s;
 	s.name = table;
 	s.chain = chain;
@@ -43,6 +43,9 @@ TableSchema BuildTableSchema(const std::string &table, const std::vector<std::st
 			if (!r.reference.empty()) {
 				col->reference = r.reference;
 			}
+			if (!r.choice.empty()) {
+				col->has_choices = r.choice == "1" || r.choice == "3";
+			}
 			col->max_length = r.max_length;
 			col->read_only = r.read_only;
 			col->mandatory = r.mandatory;
@@ -50,11 +53,6 @@ TableSchema BuildTableSchema(const std::string &table, const std::vector<std::st
 		}
 	}
 	for (auto &c : s.columns) {
-		for (auto &level : chain) {
-			if (choice_fields.count({level, c.name})) {
-				c.has_choices = true;
-			}
-		}
 		c.kind = KindOf(c.internal_type, c.has_choices);
 	}
 	for (auto &c : s.columns) {

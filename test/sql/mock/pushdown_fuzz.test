@@ -27,7 +27,7 @@ statement ok
 CREATE MACRO sent(tbl) AS TABLE
 SELECT DISTINCT e->>'$.args.sysparm_query' AS q
 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
-WHERE e->>'$.path' = '/api/now/table/' || tbl;
+WHERE e->>'$.path' = '/api/now/table/' || tbl AND NOT contains(e->>'$.args.sysparm_query', 'sys_id>'); -- first pages
 
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_messy", "rows": 1500, "skew": 0.5, "messy": true}');

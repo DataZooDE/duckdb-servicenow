@@ -4,7 +4,8 @@ Grammar: groups separated by ^NQ are OR'ed; inside a group, terms separated by
 ^ are AND'ed, and a term prefixed with OR joins the term before it with OR.
 ORDERBY<field> / ORDERBYDESC<field> terms set the sort order.
 
-String comparisons are case-insensitive, as on a stock instance (A-7).
+String comparisons ignore case and accents, as observed on a PDI (A-9). A value that starts with
+"javascript:" is evaluated, so it does not match its own text; IN drops a leading space of an item (A-11).
 In strict mode an unknown field or operator raises QueryError; a real instance
 silently drops the condition, which would hide pushdown bugs in tests.
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -94,10 +96,16 @@ def _resolve(table: str, path: str) -> tuple[list[tuple[str, registry.Field]], r
 def _leaf_sql(f: registry.Field, op: str, value: str) -> tuple[str, list[Any]]:
     col = q(f.name)
     stringy = f.internal_type in registry.STRINGY
-    lhs = f"lower({col})" if stringy else col
+    lhs = f"strip_accents(lower({col}))" if stringy else col
+
+    def text(v: str) -> str:
+        if v.lower().startswith("javascript:"):
+            return "\x00evaluated"
+        low = unicodedata.normalize("NFD", v.lower())
+        return "".join(ch for ch in low if not unicodedata.combining(ch))
 
     def val(v: str) -> Any:
-        return v.lower() if stringy else convert(f, v)
+        return text(v) if stringy else convert(f, v)
 
     if op == "ISEMPTY":
         return (f"({col} IS NULL OR {col} = '')" if stringy else f"{col} IS NULL"), []
@@ -116,17 +124,17 @@ def _leaf_sql(f: registry.Field, op: str, value: str) -> tuple[str, list[Any]]:
         sqlop = "<>" if op == "!=" else op
         return f"{lhs} {sqlop} ?", [val(value)]
     if op in ("IN", "NOT IN"):
-        items = [val(v) for v in value.split(",")]
+        items = [val(v.lstrip(" ")) for v in value.split(",")]
         ph = ", ".join("?" for _ in items)
         return (f"{lhs} IN ({ph})" if op == "IN" else f"{lhs} NOT IN ({ph})"), items
     if op in ("LIKE", "NOT LIKE", "STARTSWITH", "ENDSWITH"):
         if not stringy:
-            lhs = f"lower(CAST({col} AS VARCHAR))"
+            lhs = f"strip_accents(lower(CAST({col} AS VARCHAR)))"
         fn = {"LIKE": "contains", "NOT LIKE": "contains", "STARTSWITH": "starts_with", "ENDSWITH": "ends_with"}[op]
         sql = f"{fn}({lhs}, ?)"
         if op == "NOT LIKE":
             sql = f"({col} IS NULL OR NOT {sql})"
-        return sql, [value.lower()]
+        return sql, [text(value)]
     if op == "BETWEEN":
         lo, sep, hi = value.partition("@")
         if not sep:

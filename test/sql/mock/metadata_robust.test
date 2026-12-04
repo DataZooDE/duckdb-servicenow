@@ -82,7 +82,7 @@ SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 statement error
 SELECT count(*) FROM limited.incident;
 ----
-ServiceNow table 'incident' extends a table this user cannot read. Grant read access to sys_db_object (all rows), sys_dictionary and sys_choice
+ServiceNow table 'incident' extends a table this user cannot read. Grant read access to sys_db_object (all rows) and sys_dictionary
 
 query I
 SELECT requested('sys_db_object') <= 4;
@@ -119,3 +119,15 @@ endloop
 
 statement ok
 RESET GLOBAL servicenow_metadata_ttl;
+
+# column types do not depend on reading sys_choice
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[{"table": "sys_choice", "operations": ["read"]}]');
+
+statement ok
+ATTACH '' AS no_choices (TYPE servicenow, SECRET sn);
+
+query I
+SELECT column_type FROM (DESCRIBE no_choices.incident) WHERE column_name = 'priority';
+----
+STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)

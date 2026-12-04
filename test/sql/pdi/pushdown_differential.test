@@ -803,37 +803,19 @@ statement ok
 SET servicenow_pushdown = false;
 
 statement ok
-CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.sys_dictionary WHERE name = 'incident' AND max_length > 100;
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.sys_db_object WHERE name LIKE 'sc_%' AND is_extendable;
 
 statement ok
 SET servicenow_pushdown = true;
 
 query I
-SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.sys_dictionary WHERE name = 'incident' AND max_length > 100) got USING (sys_id)
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.sys_db_object WHERE name LIKE 'sc_%' AND is_extendable) got USING (sys_id)
 WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
 ----
 0
 
 statement ok
-INSERT INTO results SELECT 'name = ''incident'' AND max_length > 100', count(*) FROM ref;
-
-statement ok
-SET servicenow_pushdown = false;
-
-statement ok
-CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.sys_choice WHERE name = 'incident' AND NOT inactive;
-
-statement ok
-SET servicenow_pushdown = true;
-
-query I
-SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.sys_choice WHERE name = 'incident' AND NOT inactive) got USING (sys_id)
-WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
-----
-0
-
-statement ok
-INSERT INTO results SELECT 'name = ''incident'' AND NOT inactive', count(*) FROM ref;
+INSERT INTO results SELECT 'name LIKE ''sc_%'' AND is_extendable', count(*) FROM ref;
 
 # not vacuous
 query I

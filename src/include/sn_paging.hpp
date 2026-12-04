@@ -22,9 +22,14 @@ struct PageCursor {
 	int64_t offset = 0;      // only non-zero while stepping over pages whose rows are all hidden
 	bool done = false;
 
-	//! `link`: the response's Link header, empty when the instance sent none.
-	PageStep Advance(uint64_t rows, uint64_t page_size, const std::string &page_last_sys_id, const std::string &link);
+	//! `raw`: X-Total-Count of a request without a count, i.e. the rows of this page before ACLs hid some; -1 if
+	//! unknown. `link`: the Link header, which instances send only with a count; empty otherwise.
+	PageStep Advance(uint64_t rows, uint64_t page_size, const std::string &page_last_sys_id, const std::string &link,
+	                 int64_t raw = -1);
 };
+
+//! X-Total-Count as a number; -1 when absent or not a number.
+int64_t ParseCount(const std::string &header);
 
 } // namespace servicenow
 } // namespace duckdb

@@ -73,3 +73,21 @@ TEST_CASE("an instance that ignores the keyset condition is an error, not an end
 	CHECK(c.Advance(100, 100, "aa", kNext) == PageStep::OK);
 	CHECK(c.Advance(100, 100, "aa", kNext) == PageStep::NO_PROGRESS);
 }
+
+TEST_CASE("without a count the raw row count decides (what a real instance sends)", "[paging]") {
+	PageCursor c;
+	// 5 of 5 raw rows hidden: step over them
+	CHECK(c.Advance(0, 5, "", "", 5) == PageStep::OK);
+	CHECK_FALSE(c.done);
+	CHECK(c.offset == 5);
+	// a capped or last raw page, still all hidden
+	CHECK(c.Advance(0, 5, "", "", 2) == PageStep::OK);
+	CHECK(c.offset == 7);
+	CHECK_FALSE(c.done);
+	CHECK(c.Advance(1, 5, "aa", "", 4) == PageStep::OK);
+	CHECK(c.offset == 0);
+	CHECK(c.last_sys_id == "aa");
+	CHECK_FALSE(c.done); // short: an instance may cap the limit
+	CHECK(c.Advance(0, 5, "", "", 0) == PageStep::OK);
+	CHECK(c.done);
+}

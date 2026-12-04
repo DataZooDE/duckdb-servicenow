@@ -121,7 +121,7 @@ vector<std::map<string, string>> FetchAll(SnClient &client, const string &table,
 			last = out["sys_id"];
 			rows.push_back(std::move(out));
 		}
-		CheckStep(cursor.Advance(page.rows.size(), kPage, last, r.Header("link")), table);
+		CheckStep(cursor.Advance(page.rows.size(), kPage, last, r.Header("link"), ParseCount(r.Header("x-total-count"))), table);
 	}
 	return rows;
 }
@@ -213,7 +213,7 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 		}
 		if (h.by_sys_id.size() == known) {
 			throw PermissionException("ServiceNow table '" + hidden + "' extends a table this user cannot read. "
-			                          "Grant read access to sys_db_object (all rows), sys_dictionary and sys_choice");
+			                          "Grant read access to sys_db_object (all rows) and sys_dictionary");
 		}
 	}
 	for (auto &kv : chains) {
@@ -234,14 +234,13 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 			}
 		}
 	}
-	// 2. dictionary rows and choice-bearing fields of those tables
+	// 2. dictionary rows of those tables; their `choice` attribute says which fields are dropdowns
 	vector<DictRow> dict;
-	ChoiceFields choices;
 	for (size_t i = 0; i < levels.size(); i += kNamesPerRequest) {
 		vector<string> part(levels.begin() + i, levels.begin() + std::min(levels.size(), i + kNamesPerRequest));
 		auto rows = FetchAll(client, "sys_dictionary", "nameIN" + JoinIn(part) + "^active=true",
 		                     "name,element,column_label,internal_type,reference,max_length,read_only,mandatory,"
-		                     "display,active");
+		                     "display,active,choice");
 		for (auto &r : rows) {
 			DictRow d;
 			d.table = r["name"];
@@ -249,16 +248,13 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 			d.label = r["column_label"];
 			d.internal_type = r["internal_type"];
 			d.reference = r["reference"];
+			d.choice = r["choice"];
 			d.max_length = std::atoi(r["max_length"].c_str());
 			d.read_only = Truthy(r["read_only"]);
 			d.mandatory = Truthy(r["mandatory"]);
 			d.display = Truthy(r["display"]);
 			d.active = r["active"].empty() || Truthy(r["active"]);
 			dict.push_back(std::move(d));
-		}
-		auto choice_rows = FetchAll(client, "sys_choice", "nameIN" + JoinIn(part) + "^inactive=false", "name,element");
-		for (auto &r : choice_rows) {
-			choices.insert({r["name"], r["element"]});
 		}
 	}
 	// a stable column order within each level: by field name
@@ -267,7 +263,7 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 	});
 	std::map<string, TableSchema> out;
 	for (auto &kv : chains) {
-		out[kv.first] = BuildTableSchema(kv.first, kv.second, dict, choices);
+		out[kv.first] = BuildTableSchema(kv.first, kv.second, dict);
 	}
 	return out;
 }

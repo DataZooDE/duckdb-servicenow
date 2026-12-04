@@ -3,8 +3,8 @@
 A DuckDB extension that attaches a ServiceNow instance as a SQL catalog: every table your user may read
 becomes a SQL table, and filters run on the instance where possible.
 
-**Status:** reads only. Tested against a mock ServiceNow on DuckDB 2.0.1 and 1.5.6, not yet against a real
-instance. `INSERT`, `UPDATE` and `DELETE` are in development.
+**Status:** reads only. Tested on DuckDB 2.0.1 and 1.5.6 against a mock ServiceNow, and on 2.0.1 against a
+real instance (a developer instance). `INSERT`, `UPDATE` and `DELETE` are in development.
 
 ## Load it
 
@@ -36,8 +36,9 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 
 - **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`).
 - **`CREATE SECRET` does not check the login.** `servicenow_ping` does, with the same request `ATTACH` makes.
-- **Rights the user needs:** read access to the tables you query, and to `sys_db_object`, `sys_dictionary` and
-  `sys_choice`, where the column types come from.
+- **Rights the user needs:** read access to the tables you query, and to `sys_db_object` and `sys_dictionary`, where the
+  column types come from; on recent releases also the roles `snc_platform_rest_api_access` (Table API) and, for a
+  password login that is not a "Machine" user, `snc_basic_auth_api_access`. Without the latter, a correct password gets a 401.
 
 ```sql
 SELECT * FROM servicenow_ping('acme_login');

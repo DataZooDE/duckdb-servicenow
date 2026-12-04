@@ -17,15 +17,31 @@ static DictRow Row(const char *table, const char *element, const char *type, con
 	return r;
 }
 
+static DictRow Choice(DictRow r, const char *choice) {
+	r.choice = choice;
+	return r;
+}
+
+TEST_CASE("the dictionary's choice attribute decides what is a choice field", "[metadata]") {
+	auto kind = [](DictRow r) { return BuildTableSchema("task", {"task"}, {r}).columns[0].kind; };
+	CHECK(kind(Choice(Row("task", "a", "string"), "")) == SnKind::VARCHAR);
+	CHECK(kind(Choice(Row("task", "a", "string"), "0")) == SnKind::VARCHAR);
+	CHECK(kind(Choice(Row("task", "a", "string"), "1")) == SnKind::CHOICE);
+	CHECK(kind(Choice(Row("task", "a", "string"), "2")) == SnKind::VARCHAR); // suggestions: short_description
+	CHECK(kind(Choice(Row("task", "a", "integer"), "3")) == SnKind::CHOICE);
+	CHECK(kind(Choice(Row("task", "a", "sys_class_name"), "3")) == SnKind::VARCHAR); // a table name
+	CHECK(kind(Choice(Row("task", "a", "reference"), "1")) == SnKind::REFERENCE);
+}
+
 TEST_CASE("columns: ancestors first, own fields after, in dictionary order", "[metadata]") {
 	std::vector<DictRow> rows = {
 	    Row("incident", "caller_id", "reference", "sys_user"),
 	    Row("task", "sys_id", "GUID", "", false, true),
 	    Row("task", "number", "string", "", true, true),
-	    Row("task", "priority", "integer"),
-	    Row("incident", "category", "string"),
+	    Choice(Row("task", "priority", "integer"), "1"),
+	    Choice(Row("incident", "category", "string"), "3"),
 	};
-	auto s = BuildTableSchema("incident", {"task", "incident"}, rows, {{"task", "priority"}, {"incident", "category"}});
+	auto s = BuildTableSchema("incident", {"task", "incident"}, rows);
 	std::vector<std::string> names;
 	for (auto &c : s.columns) {
 		names.push_back(c.name);
@@ -45,7 +61,7 @@ TEST_CASE("rows of tables outside the chain, collection rows and inactive fields
 	auto inactive = Row("task", "old_field", "string");
 	inactive.active = false;
 	std::vector<DictRow> rows = {Row("task", "sys_id", "GUID"), coll, inactive, Row("problem", "known_error", "boolean")};
-	auto s = BuildTableSchema("task", {"task"}, rows, {});
+	auto s = BuildTableSchema("task", {"task"}, rows);
 	REQUIRE(s.columns.size() == 1);
 	REQUIRE(s.display_column == "sys_id"); // no display field: sys_id
 }
@@ -57,8 +73,7 @@ TEST_CASE("a child's dictionary override keeps the parent's position", "[metadat
 	child.mandatory = true;
 	auto s = BuildTableSchema("incident", {"task", "incident"},
 	                          {Row("task", "sys_id", "GUID"), parent, Row("incident", "caller_id", "reference", "sys_user"),
-	                           child},
-	                          {{"incident", "state"}});
+	                           Choice(child, "3")});
 	REQUIRE(s.columns.size() == 3);
 	REQUIRE(s.columns[1].name == "state");
 	REQUIRE(s.columns[1].label == "Incident state");

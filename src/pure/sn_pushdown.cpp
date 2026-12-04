@@ -28,9 +28,8 @@ bool SafeLiteral(const std::string &v, bool in_list) {
 	if (low == "null" || low.find("javascript:") != std::string::npos) {
 		return false;
 	}
-	// Unproven on a real instance (contract A-11): it may trim edge spaces or read a backslash as an escape,
-	// and then return fewer rows than it should.
-	if (v.front() == ' ' || v.back() == ' ' || v.find('\\') != std::string::npos) {
+	// Other characters are matched verbatim, but IN drops a leading space (contract A-11).
+	if (in_list && v.front() == ' ') {
 		return false;
 	}
 	return v.find_first_of(in_list ? "^@,\r\n" : "^@\r\n") == std::string::npos;

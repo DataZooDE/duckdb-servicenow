@@ -160,7 +160,8 @@ bool InstanceTerm(const std::string &term, const Row &r) {
 			size_t b = 0;
 			while (true) {
 				auto e = lit.find(',', b);
-				lits.push_back(lit.substr(b, e == std::string::npos ? e : e - b));
+				auto item = lit.substr(b, e == std::string::npos ? e : e - b);
+				lits.push_back(item.substr(std::min(item.find_first_not_of(' '), item.size()))); // IN drops leading spaces
 				if (e == std::string::npos) {
 					break;
 				}
@@ -237,7 +238,7 @@ TableSchema FuzzSchema() {
 
 const std::map<std::string, std::vector<std::string>> &Values() {
 	static const std::map<std::string, std::vector<std::string>> v = {
-	    {"str", {"abc", "ABC", "ab", "a,b", "a^b", "a@b", "null", "NULL", "javascript:gs.now()", "JavaScript:x", "x=y", "ORx", "a b", "%"}},
+	    {"str", {"abc", "ABC", "ab", "a,b", "a^b", "a@b", "null", "NULL", "javascript:gs.now()", "JavaScript:x", "x=y", "ORx", "a b", "%", " lead", "tail ", "c:\\\\x"}},
 	    {"num", {"-5", "0", "1", "2", "10", "100"}},
 	    {"ts", {"2026-03-29 01:30:00", "2026-03-29 02:30:00", "2026-10-25 00:30:00", "1970-01-01 00:00:00"}},
 	    {"ref", {"0a", "1b", "2c"}},
