@@ -4,6 +4,8 @@
 
 require servicenow
 
+require icu
+
 require json
 
 require-env SERVICENOW_MOCK_URL

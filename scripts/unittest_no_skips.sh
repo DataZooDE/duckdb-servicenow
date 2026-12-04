@@ -3,8 +3,9 @@
 # Usage: scripts/unittest_no_skips.sh <build_dir> <test_glob>
 set -euo pipefail
 OUT="$(mktemp)"
-trap 'rm -f "$OUT"' EXIT
-"$1/test/unittest" "$2" 2>&1 | grep -v "^Replacing deprecated" | tee "$OUT"
+EMPTY="$(mktemp -d)" # as on a CI runner: extensions installed in ~/.duckdb must not stand in for a missing "require"
+trap 'rm -rf "$OUT" "$EMPTY"' EXIT
+HOME="$EMPTY" "$1/test/unittest" "$2" 2>&1 | grep -v "^Replacing deprecated" | tee "$OUT"
 if grep -qE "[1-9][0-9]* skipped test|^Skipped tests|No tests ran" "$OUT"; then
 	echo "FAIL: tests were skipped or none matched $2"
 	exit 1
