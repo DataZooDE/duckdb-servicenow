@@ -27,5 +27,9 @@ if [ -n "$missing" ]; then
 	echo "PDI credentials are not set:$missing. Fill in $ENV_FILE (see .env.example)." >&2
 	exit 2
 fi
+if ! [[ "$SERVICENOW_PDI_URL" =~ ^(https?://)?[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]]; then
+	echo "SERVICENOW_PDI_URL must be the host only, for example https://devNNNNN.service-now.com: no path, query, login or stray quote (a pasted login link could put the password into logs)." >&2
+	exit 2
+fi
 [ "${1:-}" = "--check" ] && { echo "PDI credentials are set"; exit 0; }
 exec "$@"

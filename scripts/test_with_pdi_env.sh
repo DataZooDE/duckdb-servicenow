@@ -18,3 +18,9 @@ check "special characters survive" "$("$RUN" printenv SERVICENOW_PDI_PASSWORD)" 
 check "quotes are stripped" "$("$RUN" printenv SERVICENOW_PDI_USER)" "svc"
 check "other variables are ignored" "$("$RUN" sh -c 'echo "${IGNORED:-none}"')" "none"
 check "the environment wins" "$(SERVICENOW_PDI_USER=other "$RUN" printenv SERVICENOW_PDI_USER)" "other"
+rc=0; SERVICENOW_PDI_URL='https://example.service-now.com/login.do?user_name=a&user_password=hunter2' "$RUN" true 2>"$TMP/err" || rc=$?
+check "a login link is refused" "$rc" 2
+check "without showing it" "$(grep -c 'hunter2\|login.do?' "$TMP/err" || true)" 0
+check "a trailing slash is fine" "$(SERVICENOW_PDI_URL=https://example.service-now.com/ "$RUN" echo ok)" ok
+rc=0; SERVICENOW_PDI_URL='"https://example.service-now.com' "$RUN" true 2>"$TMP/err" || rc=$?
+check "a stray quote is refused" "$rc" 2
