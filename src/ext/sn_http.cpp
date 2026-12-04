@@ -48,8 +48,6 @@ unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instanc
 	auto client = make_uniq<duckdb_httplib_openssl::Client>(instance.base.c_str());
 	client->set_follow_location(false);
 	client->set_keep_alive(true);
-	client->set_connection_timeout(30);
-	client->set_read_timeout(300);
 	if (instance.secure) {
 		auto ca = ca_file.empty() ? EnvOr("SSL_CERT_FILE") : ca_file;
 		if (!ca.empty()) {
@@ -253,11 +251,15 @@ void SnClient::Sleep(long ms) {
 HttpResponse SnClient::Exchange(const string &method, const string &target, const string &body,
                                 const string &content_type, const string &authorization) {
 	const auto key = PoolKey(instance, creds, ca_file);
+	auto limited = [&](unique_ptr<duckdb_httplib_openssl::Client> c) { // a pooled connection carries the last user's limits
+		c->set_connection_timeout(deadline_s > 0 ? deadline_s : 30);
+		c->set_read_timeout(deadline_s > 0 ? deadline_s : 300);
+		c->set_max_timeout(static_cast<time_t>(deadline_s) * 1000);
+		return c;
+	};
 	auto client = ConnectionPool::Get().Take(key);
 	bool reused = client != nullptr;
-	if (!client) {
-		client = MakeClient(instance, ca_file);
-	}
+	client = limited(client ? std::move(client) : MakeClient(instance, ca_file));
 	// what may be sent twice: reads, and the request for a token
 	const bool repeatable = method == "GET" || target == "/oauth_token.do";
 	duckdb_httplib_openssl::Headers headers = {
@@ -272,7 +274,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		auto r = Do(*client, method, target, body, content_type, headers, error, tls_error);
 		if (!error.empty() && reused && repeatable && !tls_error) {
 			// the instance had closed the idle connection: not a failed attempt
-			client = MakeClient(instance, ca_file);
+			client = limited(MakeClient(instance, ca_file));
 			reused = false;
 			attempt--;
 			continue;
@@ -282,7 +284,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			if (method != "GET" || tls_error || attempt >= max_retries) {
 				ThrowTransport(method, target, error, tls_error, attempt + 1);
 			}
-			client = MakeClient(instance, ca_file);
+			client = limited(MakeClient(instance, ca_file));
 			reused = false;
 			Sleep(RetryDelayMs("", attempt));
 			continue;

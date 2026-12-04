@@ -19,6 +19,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
@@ -92,6 +93,18 @@ public:
 		return TableStorageInfo();
 	}
 
+	//! The definition of a placeholder (no ServiceNow columns known) must not create a table: COPY FROM DATABASE ...
+	//! (SCHEMA) would copy the marker column. DuckDB checks the constraint when it creates the copy.
+	unique_ptr<CreateInfo> GetInfo() const override {
+		auto info = TableCatalogEntry::GetInfo();
+		if (sn.columns.empty()) {
+			using Column = std::decay_t<decltype(std::declval<UniqueConstraint>().GetColumnNames()[0])>;
+			vector<Column> columns = {Column("columns not loaded: attach with INCLUDE")};
+			info->Cast<CreateTableInfo>().constraints.push_back(make_uniq<UniqueConstraint>(std::move(columns), false));
+		}
+		return info;
+	}
+
 	TableSchema sn;
 	Credentials creds;
 	std::chrono::steady_clock::time_point loaded = std::chrono::steady_clock::now();
@@ -114,14 +127,20 @@ public:
 		if (type != CatalogType::TABLE_ENTRY) {
 			return;
 		}
+		// SHOW TABLES, duckdb_tables() and duckdb_columns() all come here, so one answer must do for all: complete
+		// tables with INCLUDE; otherwise names, and columns only where they are known.
 		SnClient client(context, config.creds);
-		auto names = meta.List(client, config.include);
-		Ensure(context, client, names);
+		auto names = Names(context, client);
+		if (!config.include.empty()) {
+			Ensure(context, client, names);
+		}
 		lock_guard<mutex> guard(lock);
 		for (auto &n : names) {
 			auto it = tables.find(n);
 			if (it != tables.end()) {
 				callback(*it->second);
+			} else if (config.include.empty()) {
+				callback(Placeholder(n));
 			}
 		}
 	}
@@ -143,31 +162,36 @@ public:
 		return table ? optional_ptr<CatalogEntry>(table.get()) : nullptr;
 	}
 
-	//! "Did you mean ...?" after a typo, also one in a local table name: names only, read once. An instance
+	//! "Did you mean ...?" after a typo. DuckDB asks every catalog, also about a local table: only names that are known
+	//! already count then. After a lookup in this catalog failed, the names may be fetched once, quickly; an instance
 	//! that does not answer must not replace DuckDB's own error.
 	SimilarCatalogEntry GetSimilarEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup) override {
 		SimilarCatalogEntry result;
 		if (lookup.GetCatalogType() != CatalogType::TABLE_ENTRY || !transaction.context) {
 			return result;
 		}
+		const auto wanted = string(lookup.GetEntryName());
+		const auto now = std::chrono::steady_clock::now();
 		vector<string> names;
+		bool fetch;
 		{
 			lock_guard<mutex> guard(lock);
 			names = known_names;
+			fetch = names.empty() && StringUtil::Lower(wanted) == last_miss && now >= no_names_before;
 		}
-		if (names.empty()) {
+		if (fetch) {
 			try {
 				SnClient client(*transaction.context, config.creds);
-				names = meta.List(client, config.include);
+				client.BeQuick(5);
+				names = Names(*transaction.context, client);
 			} catch (const InterruptException &) {
 				throw;
 			} catch (std::exception &) {
+				lock_guard<mutex> guard(lock);
+				no_names_before = now + std::chrono::seconds(60);
 				return result;
 			}
-			lock_guard<mutex> guard(lock);
-			known_names = names;
 		}
-		const auto wanted = string(lookup.GetEntryName());
 		for (auto &name : names) {
 			auto score = StringUtil::SimilarityRating(name, wanted);
 			if (score > result.score) {
@@ -185,6 +209,10 @@ public:
 			if (it != tables.end() && !Expired(context, *it->second)) {
 				return it->second.get();
 			}
+			// DuckDB looks a missing table up more than once while it binds one statement
+			if (name == last_miss && std::chrono::steady_clock::now() < missed_until) {
+				return nullptr;
+			}
 		}
 		if (!IsValidTableName(name)) {
 			return nullptr;
@@ -193,7 +221,12 @@ public:
 		Ensure(context, client, {name});
 		lock_guard<mutex> guard(lock);
 		auto it = tables.find(name);
-		return it == tables.end() ? nullptr : it->second.get();
+		if (it == tables.end()) {
+			last_miss = name;
+			missed_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+			return nullptr;
+		}
+		return it->second.get();
 	}
 
 	//! Drops the cached columns of one table (or all, empty name). Returns the tables dropped.
@@ -202,6 +235,7 @@ public:
 		vector<string> dropped;
 		lock_guard<mutex> guard(lock);
 		known_names.clear();
+		last_miss.clear();
 		for (auto it = tables.begin(); it != tables.end();) {
 			auto next = std::next(it);
 			if (name.empty() || it->first == name) {
@@ -261,6 +295,37 @@ private:
 		return std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(Ttl(context));
 	}
 
+	//! The names this catalog lists, read with one request and kept as long as other metadata.
+	vector<string> Names(ClientContext &context, SnClient &client) {
+		const auto now = std::chrono::steady_clock::now();
+		{
+			lock_guard<mutex> guard(lock);
+			if (!known_names.empty() && now - names_loaded < std::chrono::seconds(Ttl(context))) {
+				return known_names;
+			}
+		}
+		auto names = meta.List(client, config.include);
+		lock_guard<mutex> guard(lock);
+		known_names = names;
+		names_loaded = now;
+		return names;
+	}
+
+	//! A listed table whose columns are not known: one column "__" of type UNKNOWN (as DuckDB's Iceberg extension does).
+	//! Only for listings: LookupEntry never returns it, and it is never turned into the real entry.
+	SnTable &Placeholder(const string &name) {
+		auto &entry = placeholders[name];
+		if (!entry) {
+			CreateTableInfo info(*this, duckdb_compat::FunctionName(name));
+			info.columns.AddColumn(ColumnDefinition(duckdb_compat::FunctionName("__"), LogicalType::UNKNOWN));
+			info.comment = Value("columns not loaded yet: use or DESCRIBE the table, or attach with INCLUDE");
+			TableSchema schema;
+			schema.name = name;
+			entry = make_uniq<SnTable>(catalog, *this, info, schema, config.creds);
+		}
+		return *entry;
+	}
+
 	//! Queries may still hold an entry: it lives until DETACH.
 	void Retire(std::map<string, unique_ptr<SnTable>>::iterator it) {
 		retired.push_back(std::move(it->second));
@@ -314,7 +379,12 @@ private:
 	mutex lock;
 	std::map<string, unique_ptr<SnTable>> tables;
 	vector<unique_ptr<SnTable>> retired;
-	vector<string> known_names; // for GetSimilarEntry; dropped by Refresh
+	std::map<string, unique_ptr<SnTable>> placeholders;
+	vector<string> known_names; // dropped by Refresh
+	std::chrono::steady_clock::time_point names_loaded;
+	std::chrono::steady_clock::time_point no_names_before; // after a failed attempt to fetch them for a suggestion
+	string last_miss;
+	std::chrono::steady_clock::time_point missed_until;
 };
 
 // --- Catalog ----------------------------------------------------------------------------------

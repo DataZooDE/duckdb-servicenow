@@ -17,13 +17,15 @@ Machine: AMD Ryzen 9 3950X, mock and client on the same host.
 
 `scripts/perf_pdi.sh` (read-only): a developer instance with 6,784 tables, DuckDB 2.0.1, seconds per fresh CLI session.
 
-| Action | 2026-12-04 before | connections reused |
-|---|---|---|
-| attach | 0.8 | 0.7 |
-| first query, `count(*)` on `incident` | 7.6 | 2.7 |
-| `LIMIT 10` on `incident` | 7.5 | 2.3 |
-| `SELECT * … LIMIT 10` on `cmdb_ci_server` | 14.5 | 5.5 |
-| typo in a local table | 14.8 | 5.6 |
-| typo in a ServiceNow table | 15.4 | 6.3 |
-| `SHOW TABLES` | > 240 | > 60 |
-| scan 20,342 rows, 4 fields | 43.2 | 12.2 |
+| Action | before | connections reused | two metadata requests | names only |
+|---|---|---|---|---|
+| attach | 0.8 | 0.7 | 0.7 | 1.0 |
+| first query, `count(*)` on `incident` | 7.6 | 2.7 | 1.8 | 1.9 |
+| `LIMIT 10` on `incident` | 7.5 | 2.3 | 1.6 | 1.8 |
+| `SELECT * … LIMIT 10` on `cmdb_ci_server` | 14.5 | 5.5 | 3.1 | 3.9 |
+| typo in a local table | 14.8 | 5.6 | 3.5 | **0.9** (the attach) |
+| typo in a ServiceNow table | 15.4 | 6.3 | 3.9 | 3.7 |
+| `SHOW TABLES` | > 240 | > 60 | > 45 | **4.1** |
+| scan 20,342 rows, 4 fields | 43.2 | 12.2 | 12.0 | 14.0 |
+
+Single runs on 2026-12-04; repeated runs differ by some tenths of a second.

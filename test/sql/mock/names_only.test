@@ -1,0 +1,131 @@
+# name: test/sql/mock/names_only.test
+# description: listing a catalog needs names only: a table not used yet has the single column "__" of type UNKNOWN
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+query I
+SELECT name FROM (SHOW TABLES FROM sn) WHERE name IN ('incident', 'task', 'sys_user') ORDER BY name;
+----
+incident
+sys_user
+task
+
+# every way to list: the table is there, its columns are marked as not loaded
+query III
+SELECT table_name, column_name, data_type FROM duckdb_columns() WHERE database_name = 'sn' AND table_name IN ('incident', 'task') ORDER BY ALL;
+----
+incident	__	UNKNOWN
+task	__	UNKNOWN
+
+query II
+SELECT name, column_names FROM (SHOW ALL TABLES) WHERE database = 'sn' AND name = 'incident';
+----
+incident	[__]
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'sn' AND table_name = 'incident';
+----
+1
+
+query I
+SELECT comment FROM duckdb_tables() WHERE database_name = 'sn' AND table_name = 'incident';
+----
+columns not loaded yet: use or DESCRIBE the table, or attach with INCLUDE
+
+# the marker is never what a query sees
+query I
+SELECT count(*) > 30 FROM (DESCRIBE sn.incident);
+----
+true
+
+statement error
+SELECT __ FROM sn.task;
+----
+Referenced column "__" not found
+
+query I
+SELECT count(*) FROM sn.sys_user;
+----
+20
+
+# used tables are complete now, the others still marked
+query II
+SELECT table_name, count(*) > 1 FROM duckdb_columns() WHERE database_name = 'sn' AND table_name IN ('incident', 'sys_user', 'problem') GROUP BY ALL ORDER BY ALL;
+----
+incident	true
+problem	false
+sys_user	true
+
+query I
+SELECT comment IS NULL FROM duckdb_tables() WHERE database_name = 'sn' AND table_name = 'incident';
+----
+true
+
+# copying the schema of a catalog that is not loaded must not create wrong tables
+statement ok
+ATTACH ':memory:' AS target;
+
+statement error
+COPY FROM DATABASE sn TO target (SCHEMA);
+----
+columns not loaded: attach with INCLUDE
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'target';
+----
+0
+
+# with INCLUDE everything listed is complete from the start
+statement ok
+ATTACH '' AS few (TYPE servicenow, SECRET sn, INCLUDE ['incident', 'sys_user*']);
+
+query II
+SELECT table_name, count(*) > 1 FROM duckdb_columns() WHERE database_name = 'few' GROUP BY ALL ORDER BY ALL;
+----
+incident	true
+sys_user	true
+sys_user_group	true
+
+# and can be copied
+statement ok
+COPY FROM DATABASE few TO target (SCHEMA);
+
+query I
+SELECT count(*) > 30 FROM duckdb_columns() WHERE database_name = 'target' AND table_name = 'incident';
+----
+true
+
+# a listing while other connections use tables
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+concurrentloop i 0 8
+
+query I
+SELECT count(*) > 10 FROM duckdb_tables() WHERE database_name = 'sn';
+----
+true
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60
+
+endloop

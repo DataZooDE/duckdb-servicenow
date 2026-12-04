@@ -1,0 +1,60 @@
+# name: test/sql/stories/first_five_minutes.test
+# description: STORY: attach a whole instance without INCLUDE, look around, mistype, get ten rows, count
+# group: [servicenow_stories]
+# On a real instance with thousands of tables every step must take seconds, not minutes.
+
+require servicenow
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement ok
+CREATE TABLE clock AS SELECT epoch(get_current_timestamp()) AS started;
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+query I
+SELECT count(*) FROM (SHOW TABLES FROM sn) WHERE name IN ('incident', 'sys_user', 'cmdb_ci');
+----
+3
+
+statement error
+SELECT * FROM sn.incidnet;
+----
+Did you mean "incident"?
+
+statement error
+SELECT * FROM my_local_tabel;
+----
+Table with name my_local_tabel does not exist!
+
+query I
+SELECT count(*) FROM (SELECT number, short_description, priority.display FROM sn.incident LIMIT 10);
+----
+10
+
+query I
+SELECT count(*) > 0 FROM sn.incident WHERE active;
+----
+true
+
+# which tables have I used, and which columns do they have?
+query II
+SELECT table_name, count(*) > 30 FROM duckdb_columns() WHERE database_name = 'sn' AND column_name <> '__' GROUP BY ALL;
+----
+incident	true
+
+query I
+SELECT epoch(get_current_timestamp()) - started < 30 FROM clock;
+----
+true

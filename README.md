@@ -49,8 +49,11 @@ DESCRIBE it.problem;                                    -- ... but every table c
 SELECT * FROM servicenow_describe('it', 'incident');    -- ServiceNow types, references, labels
 ```
 
-Use `INCLUDE` on a large instance: without it, `SHOW TABLES` reads the columns of every table. A field
-added in ServiceNow shows up after an hour, or at once with `servicenow_refresh_metadata('sn', 'incident')`.
+Without `INCLUDE`, `SHOW TABLES` lists every table by name (about 3 seconds for 6,700 tables). Columns are read when you
+use a table, so `duckdb_columns()` and `information_schema.columns` show **one column `__` of type `UNKNOWN`** for tables
+you have not used yet. Queries and `DESCRIBE` are always complete. With `INCLUDE` the listing is complete, too.
+
+A field added in ServiceNow shows up after an hour, or at once with `servicenow_refresh_metadata('sn', 'incident')`.
 
 ## References and choices are structs
 

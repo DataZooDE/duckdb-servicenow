@@ -42,6 +42,12 @@ public:
 
 	static string UserAgent();
 
+	//! For requests that only improve an error text: no retries, and an answer within `seconds` or none.
+	void BeQuick(int seconds) {
+		max_retries = 0;
+		deadline_s = seconds;
+	}
+
 	//! Throws when the user cancelled the query.
 	void CheckInterrupt();
 
@@ -60,6 +66,7 @@ private:
 	Credentials creds;
 	InstanceUrl instance;
 	int max_retries;
+	int deadline_s = 0; // 0: none
 	string ca_file;
 	string last_token;
 };

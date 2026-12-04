@@ -48,12 +48,6 @@ SELECT * FROM sn.incidnet;
 ----
 Did you mean "incident"?
 
-# columns of every listed table are still available
-query I
-SELECT count(*) > 100 FROM duckdb_columns() WHERE database_name = 'sn';
-----
-true
-
 # an instance that is down must not hide DuckDB's own error about a local table
 statement ok
 SELECT * FROM servicenow_refresh_metadata('sn');
@@ -65,6 +59,31 @@ statement error
 SELECT * FROM local_tabel;
 ----
 Table with name local_tabel does not exist!
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+# an instance that does not answer: the suggestion gives up after 5 s at the latest, and is not tried again at once
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/sys_db_object", "skip": 1, "delay_ms": 20000, "times": 1}]');
+
+statement ok
+CREATE TABLE t0 AS SELECT epoch(get_current_timestamp()) AS started;
+
+statement error
+SELECT * FROM sn.incidnet;
+----
+Table with name incidnet does not exist!
+
+statement error
+SELECT * FROM sn.incidnet2;
+----
+Table with name incidnet2 does not exist!
+
+query I
+SELECT epoch(get_current_timestamp()) - started < 9 FROM t0;
+----
+true
 
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
