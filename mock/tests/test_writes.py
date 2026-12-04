@@ -123,3 +123,10 @@ def test_request_log_records_writes(client, base_url):
     log = httpx.get(f"{base_url}/__mock/requests").json()
     assert [(e["method"], e["path"]) for e in log] == [("POST", "/api/now/table/incident")]
     assert '"logged"' in log[0]["body"]
+
+
+@pytest.mark.assumption("A-8")
+def test_duration_is_written_in_the_format_it_is_read(client):
+    r = client.post(f"{T}/incident", json={"short_description": "d", "business_duration": "1970-01-02 03:04:05"})
+    assert r.status_code == 201
+    assert r.json()["result"]["business_duration"] == "1970-01-02 03:04:05"

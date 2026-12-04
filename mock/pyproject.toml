@@ -21,5 +21,6 @@ mock-servicenow = "mock_servicenow.__main__:main"
 pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
+    "mock_only: needs the mock's control endpoints",
     "assumption(id): the HLD assumption (A-x) this behaviour encodes; verified against a PDI",
 ]

@@ -55,6 +55,8 @@ def convert(f: registry.Field, raw: str) -> Any:
             if low in ("false", "0"):
                 return False
             raise ValueError(raw)
+        if t == "glide_duration" and "-" in raw[1:]:  # the wire format: an offset from the epoch
+            return int((dt.datetime.fromisoformat(raw) - dt.datetime(1970, 1, 1)).total_seconds())
         if t in ("integer", "longint", "glide_duration"):
             return int(raw)
         if t in ("decimal", "float", "currency"):
