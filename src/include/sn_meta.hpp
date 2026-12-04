@@ -21,6 +21,9 @@ public:
 	//! Table names matching INCLUDE (all tables when empty), sorted.
 	vector<string> List(SnClient &client, const vector<string> &include);
 
+	//! Forget the table hierarchy; the next Load reads it again.
+	void Clear();
+
 private:
 	struct DbObject {
 		string name;

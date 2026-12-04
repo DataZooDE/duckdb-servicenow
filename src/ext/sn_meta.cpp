@@ -265,6 +265,12 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 	return out;
 }
 
+void MetadataCache::Clear() {
+	std::lock_guard<std::mutex> guard(lock);
+	by_sys_id.clear();
+	sys_id_by_name.clear();
+}
+
 vector<string> MetadataCache::List(SnClient &client, const vector<string> &include) {
 	auto rows = FetchAll(client, "sys_db_object", IncludeQuery(include), "name,super_class");
 	vector<string> names;

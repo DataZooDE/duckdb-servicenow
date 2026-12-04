@@ -9,6 +9,7 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -36,6 +37,10 @@ namespace {
 
 constexpr idx_t kDefaultPage = 1000;
 constexpr idx_t kMaxLoggedFailures = 10000;
+//! Instances and proxies refuse URLs beyond about 8 KB. A filter or field list past its share (URL-encoded)
+//! is not sent: DuckDB filters locally, or the instance returns all fields. The result is the same.
+constexpr idx_t kMaxQueryBytes = 5000;
+constexpr idx_t kMaxFieldBytes = 2500;
 
 //! Unparseable wire values of this connection's scans (servicenow_conversion_failures()).
 struct ConversionLog : public ClientContextState {
@@ -268,13 +273,15 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	q += "ORDERBYsys_id";
 	auto path = TablePath(bind.schema.name);
 	QueryParams params = {{"sysparm_query", q},
-	                      {"sysparm_fields", state.fields},
 	                      {"sysparm_limit", std::to_string(bind.page_size)},
 	                      {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
 	                                                : state.mode == DisplayMode::DISPLAY ? "true"
 	                                                                                     : "false"},
 	                      {"sysparm_exclude_reference_link", "true"},
 	                      {"sysparm_no_count", "true"}}; // the Link header stays: it tells whether a short page is the end
+	if (UrlEncode(state.fields).size() <= kMaxFieldBytes) {
+		params.emplace_back("sysparm_fields", state.fields);
+	}
 	if (state.cursor.offset > 0) {
 		params.emplace_back("sysparm_offset", std::to_string(state.cursor.offset));
 	}
@@ -448,6 +455,28 @@ auto ComparisonSides(const Expression &e, long) -> decltype(std::declval<const C
 	auto &c = e.Cast<C>();
 	return {c.left.get(), c.right.get()};
 }
+struct BetweenParts {
+	const Expression *input = nullptr, *lower = nullptr, *upper = nullptr;
+	bool lower_inclusive = false, upper_inclusive = false;
+};
+// 2.0: BETWEEN is a BoundFunctionExpression with static helpers.
+template <class B>
+auto Between(const Expression &e, int) -> decltype(B::Input(std::declval<const BoundFunctionExpression &>()), BetweenParts()) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return {};
+	}
+	auto &f = e.Cast<BoundFunctionExpression>();
+	return {&B::Input(f), &B::LowerBound(f), &B::UpperBound(f), B::LowerInclusive(f), B::UpperInclusive(f)};
+}
+// 1.5: a BoundBetweenExpression with members.
+template <class B>
+auto Between(const Expression &e, long) -> decltype(std::declval<const B &>().input, BetweenParts()) {
+	if (e.GetExpressionClass() != B::TYPE) {
+		return {};
+	}
+	auto &b = e.Cast<B>();
+	return {b.input.get(), b.lower.get(), b.upper.get(), b.lower_inclusive, b.upper_inclusive};
+}
 } // namespace compat
 
 struct Target {
@@ -498,7 +527,9 @@ bool TargetOf(const Expression &e, const LogicalGet &get, const ScanBind &bind, 
 }
 
 //! A constant in the instance's wire format, or false.
-bool Literal(const Expression &e, string &out) {
+bool TimeLiteral(const Value &v, PredOp op, string &out);
+
+bool Literal(const Expression &e, string &out, PredOp op = PredOp::EQ) {
 	if (e.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		return false;
 	}
@@ -509,12 +540,7 @@ bool Literal(const Expression &e, string &out) {
 	switch (v.type().id()) {
 	case LogicalTypeId::TIMESTAMP_TZ:
 	case LogicalTypeId::TIMESTAMP: {
-		auto ts = v.GetValueUnsafe<timestamp_t>();
-		if (ts == timestamp_t::infinity() || ts == timestamp_t::ninfinity() || Timestamp::GetEpochMicroSeconds(ts) % Interval::MICROS_PER_SEC != 0) {
-			return false; // the wire has whole seconds only
-		}
-		out = Timestamp::ToString(ts);
-		return out.size() == 19;
+		return TimeLiteral(v, op, out);
 	}
 	case LogicalTypeId::DATE:
 		out = Date::ToString(v.GetValueUnsafe<date_t>());
@@ -538,6 +564,31 @@ bool Literal(const Expression &e, string &out) {
 	default:
 		return false;
 	}
+}
+
+//! The wire has whole seconds, so `col >= 12:00:00.5` is exactly `col >= 12:00:01` there (now() always
+//! carries microseconds). Returns false for = and <>, which a fraction can never satisfy / always does.
+bool TimeLiteral(const Value &v, PredOp op, string &out) {
+	auto ts = v.GetValueUnsafe<timestamp_t>();
+	if (ts == timestamp_t::infinity() || ts == timestamp_t::ninfinity()) {
+		return false;
+	}
+	auto us = Timestamp::GetEpochMicroSeconds(ts);
+	auto fraction = us % Interval::MICROS_PER_SEC;
+	if (fraction < 0) {
+		fraction += Interval::MICROS_PER_SEC;
+	}
+	if (fraction != 0) {
+		if (op == PredOp::GE || op == PredOp::LT) {
+			us += Interval::MICROS_PER_SEC - fraction;
+		} else if (op == PredOp::GT || op == PredOp::LE) {
+			us -= fraction;
+		} else {
+			return false;
+		}
+	}
+	out = Timestamp::ToString(Timestamp::FromEpochMicroSeconds(us));
+	return out.size() == 19;
 }
 
 PredOp Flip(PredOp op) {
@@ -597,6 +648,26 @@ bool ToPred(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pr
 	}
 	PredOp op;
 	switch (type) {
+	case ExpressionType::COMPARE_BETWEEN: { // also what DuckDB makes of `c >= a AND c < b`
+		auto b = compat::Between<BoundBetweenExpression>(e, 0);
+		Target t;
+		string lower, upper;
+		const auto lo = b.lower_inclusive ? PredOp::GE : PredOp::GT, hi = b.upper_inclusive ? PredOp::LE : PredOp::LT;
+		if (!b.input || !TargetOf(*b.input, get, bind, t) || !Literal(*b.lower, lower, lo) ||
+		    !Literal(*b.upper, upper, hi)) {
+			return false;
+		}
+		out.op = PredOp::AND;
+		for (auto &side : {std::make_pair(lo, lower), std::make_pair(hi, upper)}) {
+			Pred p;
+			p.op = side.first;
+			p.column = t.column;
+			p.member = t.member;
+			p.values = {side.second};
+			out.children.push_back(std::move(p));
+		}
+		return true;
+	}
 	case ExpressionType::COMPARE_EQUAL:
 		op = PredOp::EQ;
 		break;
@@ -673,9 +744,9 @@ bool ToPred(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pr
 	}
 	Target t;
 	string lit;
-	if (TargetOf(*sides.first, get, bind, t) && Literal(*sides.second, lit)) {
+	if (TargetOf(*sides.first, get, bind, t) && Literal(*sides.second, lit, op)) {
 		out.op = op;
-	} else if (TargetOf(*sides.second, get, bind, t) && Literal(*sides.first, lit)) {
+	} else if (TargetOf(*sides.second, get, bind, t) && Literal(*sides.first, lit, Flip(op))) {
 		out.op = Flip(op);
 	} else {
 		return false;
@@ -693,11 +764,18 @@ void PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_
 		return;
 	}
 	vector<Translation> parts;
+	idx_t bytes = UrlEncode(bind.pushed_query).size();
 	for (idx_t i = 0; i < filters.size();) {
 		Pred p;
 		Translation t;
 		if (ToPred(*filters[i], get, bind, p)) {
 			t = Translate(p, bind.schema);
+			auto size = UrlEncode(t.query).size() + 3; // and the '^' in front
+			if (bytes + size > kMaxQueryBytes) {
+				t = Translation();
+			} else if (t.pushed != Pushed::REFUSED) {
+				bytes += size;
+			}
 		}
 		parts.push_back(t);
 		if (t.pushed == Pushed::EXACT) {
@@ -792,14 +870,20 @@ namespace {
 optional_ptr<TableCatalogEntry> TableEntryOf(optional_ptr<const FunctionData> bind) {
 	return bind ? bind->Cast<ScanBind>().entry : nullptr;
 }
-BindInfo BindInfoOf(duckdb_compat::GetBindInfoInput &input) {
-	return duckdb_compat::MakeTableBindInfo(*duckdb_compat::GetBindData(input)->Cast<ScanBind>().entry);
-}
+//! The callback takes its input by value on 1.5 and by reference on 2.0.
+template <class FN>
+struct BindInfoThunk;
+template <class ARG>
+struct BindInfoThunk<BindInfo (*)(ARG)> {
+	static BindInfo Call(ARG input) {
+		return duckdb_compat::MakeTableBindInfo(*duckdb_compat::GetBindData(input)->template Cast<ScanBind>().entry);
+	}
+};
 } // namespace
 
 TableFunction ScanFunction() {
 	TableFunction fn("servicenow_scan", {}, Scan, nullptr, InitGlobal);
-	fn.get_bind_info = BindInfoOf; // without it DuckDB refuses UPDATE/DELETE ("base table") before we can
+	fn.get_bind_info = BindInfoThunk<table_function_get_bind_info_t>::Call; // without it DuckDB refuses UPDATE/DELETE ("base table") before we can
 	duckdb_compat::SetTableEntryGetter(fn, TableEntryOf);
 	fn.projection_pushdown = true;
 	fn.pushdown_complex_filter = PushdownComplexFilter;

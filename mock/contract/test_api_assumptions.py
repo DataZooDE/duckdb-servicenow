@@ -66,6 +66,16 @@ def test_wrong_password(client, observe):
     observe("A-1.401.detail", r.json()["error"]["detail"])
 
 
+@pytest.mark.assumption("A-1")
+def test_accepted_url_length(client, observe):
+    """The scan keeps query and fields below 8 KB in total; the instance must accept that."""
+    def ok(size):
+        r = client.get(INC, params={"sysparm_query": "numberIN" + "x" * (size - 60), "sysparm_limit": 1, "sysparm_fields": "sys_id"})
+        return r.status_code == 200
+    assert ok(8000)
+    observe("A-1.url_16k_is_accepted", ok(16000))
+
+
 # --- A-2 / A-14 Aggregate API ------------------------------------------------------------------------
 @pytest.fixture
 def stats_rows(records):

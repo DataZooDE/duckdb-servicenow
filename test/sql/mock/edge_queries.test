@@ -1,0 +1,140 @@
+# name: test/sql/mock/edge_queries.test
+# description: sys_id filters with the keyset, joins, CTEs, subqueries, bare count, concurrency, DETACH
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO sent(tbl) AS TABLE
+SELECT e->>'$.args.sysparm_query' AS q
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl;
+
+statement ok
+SET servicenow_page_size = 7;
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE sys_id IN (SELECT sys_id FROM sn.incident ORDER BY number LIMIT 25);
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE sys_id IN (SELECT sys_id FROM sn.incident ORDER BY number LIMIT 25)) g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE sys_id >= '8';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE sys_id >= '8') g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE sys_id <> '0';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE sys_id <> '0') g USING (sys_id);
+----
+0	true
+
+statement ok
+CREATE TABLE one AS SELECT min(sys_id) AS id, max(sys_id) AS hi FROM sn.incident;
+
+query I
+SELECT count(*) FROM sn.incident i, one WHERE i.sys_id = one.id OR i.sys_id = one.hi;
+----
+2
+
+query II
+SELECT count(*), count(DISTINCT i.sys_id) FROM sn.incident i JOIN sn.sys_user u ON i.caller_id.value = u.sys_id
+JOIN sn.sys_user_group g ON i.assignment_group.value = g.sys_id;
+----
+60	60
+
+query I
+WITH open AS (SELECT * FROM sn.incident WHERE active), mine AS (SELECT * FROM open WHERE assigned_to IS NOT NULL)
+SELECT (SELECT count(*) FROM mine) + (SELECT count(*) FROM open WHERE assigned_to IS NULL) = (SELECT count(*) FROM open);
+----
+true
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60
+
+query I
+SELECT count(*) FROM sn.incident a, sn.incident b;
+----
+3600
+
+query I
+SELECT sum(c) FROM (SELECT count(*) AS c FROM sn.incident GROUP BY priority.value, state.display);
+----
+60
+
+concurrentloop i 0 12
+
+query I
+SELECT count(*) FROM sn.incident WHERE active;
+----
+30
+
+query I
+SELECT count(*) > 0 FROM (DESCRIBE sn.cmdb_ci_server);
+----
+true
+
+endloop
+
+statement ok
+DETACH sn;
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+does not exist
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60

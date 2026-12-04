@@ -1,0 +1,98 @@
+# name: test/sql/mock/metadata_refresh.test
+# description: a field added on the instance after ATTACH: servicenow_refresh_metadata and the TTL (BR-15)
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO sent(tbl) AS TABLE
+SELECT e->>'$.args.sysparm_query' AS q
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl;
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "incident", "name": "u_plant", "internal_type": "string"}');
+
+# cached: not visible yet
+statement error
+SELECT u_plant FROM sn.incident;
+----
+Referenced column "u_plant" not found
+
+query II
+SELECT * FROM servicenow_refresh_metadata('sn', 'incident');
+----
+incident	true
+
+query II
+SELECT count(*), count(u_plant) FROM sn.incident;
+----
+60	0
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "task", "name": "u_line", "internal_type": "integer"}');
+
+# without a table: everything cached
+query I
+SELECT count(*) >= 1 FROM servicenow_refresh_metadata('sn');
+----
+true
+
+query II
+SELECT count(u_line), count(u_plant) FROM sn.incident;
+----
+0	0
+
+# a table that was never read has nothing to drop
+query II
+SELECT * FROM servicenow_refresh_metadata('sn', 'problem');
+----
+problem	false
+
+statement error
+SELECT * FROM servicenow_refresh_metadata('memory');
+----
+'memory' is not a ServiceNow catalog (ATTACH ... (TYPE servicenow))
+
+# a TTL of 0 seconds reads the dictionary for every statement
+statement ok
+SET servicenow_metadata_ttl = 0;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "incident", "name": "u_shift", "internal_type": "string"}');
+
+query I
+SELECT count(u_shift) FROM sn.incident;
+----
+0
+
+statement error
+SET servicenow_metadata_ttl = -1;
+----
+servicenow_metadata_ttl must be 0 (always reload) or more seconds, got -1
+
+statement error
+SET servicenow_page_size = 0;
+----
+servicenow_page_size must be at least 1, got 0

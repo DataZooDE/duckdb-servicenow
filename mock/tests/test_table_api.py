@@ -163,3 +163,8 @@ def test_a_field_can_be_added_at_runtime_and_reset_removes_it(client, base_url):
     assert len(client.get("/api/now/table/sys_dictionary", params=q).json()["result"]) == 1
     client.post("/__mock/reset")
     assert client.get("/api/now/table/sys_dictionary", params=q).json()["result"] == []
+
+
+def test_over_long_urls_are_refused(client):
+    r = client.get("/api/now/table/incident", params={"sysparm_query": "numberIN" + ",".join(["x" * 32] * 300)})
+    assert r.status_code == 414

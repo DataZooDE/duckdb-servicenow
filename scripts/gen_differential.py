@@ -21,6 +21,12 @@ CASES = [
     ("incident", "active OR sys_mod_count = 1", "active=true^ORsys_mod_count=1"),
     ("incident", "opened_at >= TIMESTAMPTZ '2026-01-05 00:00:00+00'", "opened_at>=2026-01-05 00:00:00"),
     ("incident", "opened_at < TIMESTAMPTZ '2026-01-03 12:00:00+00'", "opened_at<2026-01-03 12:00:00"),
+    ("incident", "sys_mod_count BETWEEN 2 AND 4", "sys_mod_count>=2^sys_mod_count<=4"),
+    ("incident", "sys_mod_count > 1 AND sys_mod_count < 4", "sys_mod_count>1^sys_mod_count<4"),
+    ("incident", "opened_at BETWEEN TIMESTAMPTZ '2026-01-03 00:00:00.5+00' AND TIMESTAMPTZ '2026-01-09 00:00:00.5+00'",
+     "opened_at>=2026-01-03 00:00:01^opened_at<=2026-01-09 00:00:00"),
+    # between is an AND: below an OR it would need ^NQ
+    ("incident", "sys_mod_count BETWEEN 2 AND 4 OR active", None),
     ("incident", "closed_at IS NULL", "closed_atISEMPTY"),
     ("incident", "short_description = 'Password reset'", "short_description=Password reset"),
     # case differs: the instance matches case-insensitively, DuckDB still filters it out

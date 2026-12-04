@@ -30,6 +30,8 @@
 
 #include "duckdb_compat.hpp"
 
+#include <chrono>
+
 namespace duckdb {
 namespace servicenow {
 
@@ -90,6 +92,7 @@ public:
 
 	TableSchema sn;
 	Credentials creds;
+	std::chrono::steady_clock::time_point loaded = std::chrono::steady_clock::now();
 
 private:
 	SnTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, ColumnList columns, TableSchema sn_p)
@@ -111,7 +114,7 @@ public:
 		}
 		SnClient client(context, config.creds);
 		auto names = meta.List(client, config.include);
-		Ensure(client, names);
+		Ensure(context, client, names);
 		lock_guard<mutex> guard(lock);
 		for (auto &n : names) {
 			auto it = tables.find(n);
@@ -142,7 +145,7 @@ public:
 		{
 			lock_guard<mutex> guard(lock);
 			auto it = tables.find(name);
-			if (it != tables.end()) {
+			if (it != tables.end() && !Expired(context, *it->second)) {
 				return it->second.get();
 			}
 		}
@@ -150,10 +153,26 @@ public:
 			return nullptr;
 		}
 		SnClient client(context, config.creds);
-		Ensure(client, {name});
+		Ensure(context, client, {name});
 		lock_guard<mutex> guard(lock);
 		auto it = tables.find(name);
 		return it == tables.end() ? nullptr : it->second.get();
+	}
+
+	//! Drops the cached columns of one table (or all, empty name). Returns the tables dropped.
+	vector<string> Refresh(const string &name) {
+		meta.Clear();
+		vector<string> dropped;
+		lock_guard<mutex> guard(lock);
+		for (auto it = tables.begin(); it != tables.end();) {
+			auto next = std::next(it);
+			if (name.empty() || it->first == name) {
+				dropped.push_back(it->first);
+				Retire(it);
+			}
+			it = next;
+		}
+		return dropped;
 	}
 
 	optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction, CreateIndexInfo &, TableCatalogEntry &) override {
@@ -195,13 +214,31 @@ public:
 	}
 
 private:
-	//! Entries for the names not loaded yet; a failed request caches nothing.
-	void Ensure(SnClient &client, const vector<string> &names) {
+	static bool Expired(ClientContext &context, const SnTable &table) {
+		Value v;
+		int64_t ttl = 3600;
+		if (duckdb_compat::TryGetContextSetting(context, "servicenow_metadata_ttl", v) && !v.IsNull()) {
+			ttl = v.GetValue<int64_t>();
+		}
+		return std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(ttl);
+	}
+
+	//! Queries may still hold an entry: it lives until DETACH.
+	void Retire(std::map<string, unique_ptr<SnTable>>::iterator it) {
+		retired.push_back(std::move(it->second));
+		tables.erase(it);
+	}
+
+	//! Entries for the names not loaded yet or expired; a failed request changes nothing.
+	void Ensure(ClientContext &context, SnClient &client, const vector<string> &names) {
 		vector<string> todo;
+		bool reload = false;
 		{
 			lock_guard<mutex> guard(lock);
 			for (auto &n : names) {
-				if (!tables.count(n)) {
+				auto it = tables.find(n);
+				if (it == tables.end() || Expired(context, *it->second)) {
+					reload = reload || it != tables.end();
 					todo.push_back(n);
 				}
 			}
@@ -209,11 +246,25 @@ private:
 		if (todo.empty()) {
 			return;
 		}
+		if (reload) {
+			meta.Clear();
+		}
 		auto schemas = meta.Load(client, todo);
 		lock_guard<mutex> guard(lock);
+		for (auto &n : todo) { // a table that was dropped on the instance
+			auto it = tables.find(n);
+			if (it != tables.end() && !schemas.count(n)) {
+				Retire(it);
+			}
+		}
 		for (auto &kv : schemas) {
-			if (tables.count(kv.first)) {
-				continue;
+			auto it = tables.find(kv.first);
+			if (it != tables.end()) {
+				if (it->second->sn == kv.second) {
+					it->second->loaded = std::chrono::steady_clock::now();
+					continue;
+				}
+				Retire(it);
 			}
 			CreateTableInfo info(*this, duckdb_compat::FunctionName(kv.first));
 			for (auto &c : kv.second.columns) {
@@ -227,6 +278,7 @@ private:
 	MetadataCache meta;
 	mutex lock;
 	std::map<string, unique_ptr<SnTable>> tables;
+	vector<unique_ptr<SnTable>> retired;
 };
 
 // --- Catalog ----------------------------------------------------------------------------------
@@ -504,6 +556,48 @@ void DescribeScan(ClientContext &, TableFunctionInput &input, DataChunk &output)
 	duckdb_compat::SetChildCardinality(output, n);
 }
 
+// --- servicenow_refresh_metadata(catalog[, table]) ----------------------------------------------
+struct RefreshBind : public TableFunctionData {
+	string catalog, table;
+};
+struct RefreshState : public GlobalTableFunctionState {
+	vector<std::pair<string, bool>> rows;
+	idx_t offset = 0;
+};
+
+unique_ptr<FunctionData> RefreshBindFn(ClientContext &context, TableFunctionBindInput &input,
+                                       vector<LogicalType> &types, duckdb_compat::BindNames &names) {
+	auto data = make_uniq<RefreshBind>();
+	data->catalog = input.inputs[0].ToString();
+	data->table = input.inputs.size() > 1 ? StringUtil::Lower(input.inputs[1].ToString()) : "";
+	GetSnCatalog(context, data->catalog);
+	types = {LogicalType::VARCHAR, LogicalType::BOOLEAN};
+	duckdb_compat::AssignBindNames(names, {"table_name", "was_cached"});
+	return std::move(data);
+}
+
+unique_ptr<GlobalTableFunctionState> RefreshInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<RefreshBind>();
+	auto state = make_uniq<RefreshState>();
+	for (auto &t : GetSnCatalog(context, bind.catalog).Main().Refresh(bind.table)) {
+		state->rows.emplace_back(t, true);
+	}
+	if (state->rows.empty() && !bind.table.empty()) {
+		state->rows.emplace_back(bind.table, false);
+	}
+	return std::move(state);
+}
+
+void RefreshScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<RefreshState>();
+	idx_t n = 0;
+	for (; state.offset < state.rows.size() && n < STANDARD_VECTOR_SIZE; state.offset++, n++) {
+		output.SetValue(0, n, Value(state.rows[state.offset].first));
+		output.SetValue(1, n, Value::BOOLEAN(state.rows[state.offset].second));
+	}
+	duckdb_compat::SetChildCardinality(output, n);
+}
+
 } // namespace
 
 TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table) {
@@ -524,6 +618,19 @@ void RegisterCatalog(ExtensionLoader &loader) {
 	                        AttachWritable);
 	writable.SetFallible();
 	loader.RegisterFunction(writable);
+
+	TableFunctionSet refresh(duckdb_compat::FunctionName("servicenow_refresh_metadata"));
+	refresh.AddFunction(TableFunction({LogicalType::VARCHAR}, RefreshScan, RefreshBindFn, RefreshInit));
+	refresh.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, RefreshScan, RefreshBindFn, RefreshInit));
+	CreateTableFunctionInfo refresh_info(refresh);
+	FunctionDescription rd;
+	rd.description = "Forget the cached columns of one attached table, or of all, so a field added in ServiceNow "
+	                 "shows up in the next statement.";
+	rd.examples = {"SELECT * FROM servicenow_refresh_metadata('sn', 'incident')",
+	               "SELECT * FROM servicenow_refresh_metadata('sn')"};
+	rd.categories = {"servicenow"};
+	refresh_info.descriptions.push_back(std::move(rd));
+	loader.RegisterFunction(std::move(refresh_info));
 
 	TableFunction describe("servicenow_describe", {LogicalType::VARCHAR, LogicalType::VARCHAR}, DescribeScan,
 	                       DescribeBindFn, DescribeInit);

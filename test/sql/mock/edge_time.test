@@ -1,0 +1,205 @@
+# name: test/sql/mock/edge_time.test
+# description: time constants: fractional seconds, now(), session time zones, DST, dates
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO sent(tbl) AS TABLE
+SELECT e->>'$.args.sysparm_query' AS q
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl;
+
+# now() has microseconds, the wire has whole seconds: the bound is rounded so the filter stays exact
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) >= 0 FROM sn.incident WHERE opened_at >= now() - INTERVAL 7 DAY;
+----
+true
+
+query I
+SELECT bool_and(regexp_matches(q, '^opened_at>=\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\^ORDERBYsys_id$')) FROM sent('incident');
+----
+true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMPTZ '2026-01-05 13:07:00.5+00';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMPTZ '2026-01-05 13:07:00.5+00') g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at > TIMESTAMPTZ '2026-01-05 13:07:00.5+00';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at > TIMESTAMPTZ '2026-01-05 13:07:00.5+00') g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at < TIMESTAMPTZ '2026-01-05 13:07:00.5+00';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at < TIMESTAMPTZ '2026-01-05 13:07:00.5+00') g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at <= TIMESTAMPTZ '2026-01-05 13:07:00.5+00';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at <= TIMESTAMPTZ '2026-01-05 13:07:00.5+00') g USING (sys_id);
+----
+0	true
+
+# every bound around a stored second, fraction by fraction
+statement ok
+CREATE TABLE first_opened AS SELECT min(opened_at) AS ts FROM sn.incident;
+
+foreach tz UTC Europe/Berlin America/New_York Asia/Kolkata
+
+statement ok
+SET TimeZone = '${tz}';
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMP '2026-01-05 00:00:00';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at >= TIMESTAMP '2026-01-05 00:00:00') g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at < '2026-01-10';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at < '2026-01-10') g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at BETWEEN DATE '2026-01-03' AND DATE '2026-01-12';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at BETWEEN DATE '2026-01-03' AND DATE '2026-01-12') g USING (sys_id);
+----
+0	true
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE opened_at::DATE = DATE '2026-01-05';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query II
+SELECT count(*) FILTER (r.sys_id IS NULL OR g.sys_id IS NULL), count(*) > 0
+FROM ref r FULL JOIN (SELECT sys_id FROM sn.incident WHERE opened_at::DATE = DATE '2026-01-05') g USING (sys_id);
+----
+0	true
+
+endloop
+
+# the hour that Berlin skips (2026-03-29) and the one it repeats (2026-10-25), in UTC
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM sn.incident WHERE opened_at >= TIMESTAMP '2026-03-29 03:00:00' AND opened_at < TIMESTAMP '2026-10-25 04:00:00';
+----
+0
+
+query I
+FROM sent('incident');
+----
+opened_at>=2026-03-29 01:00:00^opened_at<2026-10-25 03:00:00^ORDERBYsys_id
+
+statement ok
+RESET TimeZone;
+
+# NULL and infinite constants never reach the instance as text
+query I
+SELECT count(*) FROM sn.incident WHERE opened_at = NULL;
+----
+0
+
+query I
+SELECT count(*) FROM sn.incident WHERE opened_at < 'infinity'::TIMESTAMPTZ;
+----
+60

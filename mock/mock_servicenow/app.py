@@ -41,6 +41,7 @@ def _truthy(v: str | None) -> bool:
 class Control:
     """Everything a test can configure; cleared by /__mock/reset."""
     max_limit: int = 10000
+    max_url: int = 8192  # bytes of path and query; longer requests get a 414
     token_ttl: int = 1800
     clients: dict[str, str] = field(default_factory=lambda: {"mock-client": "mock-secret"})
     client_users: dict[str, str] = field(default_factory=lambda: {"mock-client": "admin"})
@@ -100,6 +101,8 @@ def create_app() -> Flask:
         }
         ctl.log.append(entry)
         g.entry = entry
+        if len(request.full_path.encode()) > ctl.max_url or len(request.query_string) > ctl.max_url:
+            return envelope(414, "Request-URI Too Long")
         f = _fault()
         if f:
             if f.get("delay_ms"):
@@ -396,7 +399,7 @@ def create_app() -> Flask:
     @app.post("/__mock/config")
     def mock_config() -> Response:
         for k, v in (request.get_json() or {}).items():
-            if k in ("max_limit", "token_ttl"):
+            if k in ("max_limit", "max_url", "token_ttl"):
                 setattr(ctl, k, int(v))
         return jsonify({"ok": True})
 

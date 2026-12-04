@@ -5,6 +5,16 @@
 namespace duckdb {
 namespace servicenow {
 
+bool operator==(const ColumnSpec &a, const ColumnSpec &b) {
+	return a.name == b.name && a.label == b.label && a.internal_type == b.internal_type && a.reference == b.reference &&
+	       a.defined_on == b.defined_on && a.max_length == b.max_length && a.read_only == b.read_only &&
+	       a.mandatory == b.mandatory && a.display == b.display && a.has_choices == b.has_choices && a.kind == b.kind;
+}
+
+bool operator==(const TableSchema &a, const TableSchema &b) {
+	return a.name == b.name && a.chain == b.chain && a.columns == b.columns && a.display_column == b.display_column;
+}
+
 TableSchema BuildTableSchema(const std::string &table, const std::vector<std::string> &chain,
                              const std::vector<DictRow> &rows, const ChoiceFields &choice_fields) {
 	TableSchema s;

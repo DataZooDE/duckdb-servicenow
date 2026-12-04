@@ -44,6 +44,10 @@ struct TableSchema {
 	std::string display_column;
 };
 
+//! Same columns, types and flags: a reload found nothing new.
+bool operator==(const ColumnSpec &a, const ColumnSpec &b);
+bool operator==(const TableSchema &a, const TableSchema &b);
+
 using ChoiceFields = std::set<std::pair<std::string, std::string>>; // (table, element)
 
 TableSchema BuildTableSchema(const std::string &table, const std::vector<std::string> &chain_root_first,
