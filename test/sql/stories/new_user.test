@@ -25,6 +25,18 @@ CREATE SECRET sn (TYPE servicenow, USERNAME 'x', PASSWORD 'y');
 ----
 INSTANCE is required
 
+# DuckDB's own words for an unknown option; the README lists the right ones
+statement error
+CREATE SECRET sn (TYPE servicenow, HOST 'acme', USERNAME 'x', PASSWORD 'y');
+----
+host
+
+# forgets the secret in ATTACH
+statement error
+ATTACH '' AS sn (TYPE servicenow);
+----
+ATTACH ... (TYPE servicenow) needs SECRET <name>: ATTACH '' AS sn (TYPE servicenow, SECRET <name>). Create it with: CREATE SECRET <name> (TYPE servicenow, INSTANCE 'https://acme.service-now.com', USERNAME '...', PASSWORD '...')
+
 # types the wrong password: the instance's own words, and which request failed
 statement ok
 CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME 'nobody', PASSWORD 'wrong');
@@ -32,7 +44,7 @@ CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME 
 statement error
 ATTACH '' AS sn (TYPE servicenow, SECRET sn);
 ----
-<REGEX>:.*ServiceNow 401 on GET /api/now/table/sys_db_object: User (N|n|is n)ot (A|a)uthenticated.*
+<REGEX>:.*ServiceNow 401 on GET /api/now/table/sys_db_object: User (N|n|is n)ot (A|a)uthenticated.* rejected the credentials of secret 'sn'; check its USERNAME and PASSWORD.*
 
 statement ok
 CREATE OR REPLACE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
@@ -63,6 +75,17 @@ SELECT shortdescription FROM sn.incident;
 ----
 Candidate bindings: "short_description"
 
+# compares a struct with a text or a number: DuckDB's words, which the README explains
+statement error
+SELECT count(*) FROM sn.incident WHERE priority = 1;
+----
+STRUCT
+
+statement error
+SELECT count(*) FROM sn.incident WHERE caller_id.name = 'Anna Schmidt';
+----
+Could not find key "name" in struct
+
 # the first real question
 query I
 SELECT count(*) > 0 FROM sn.incident WHERE active;
@@ -75,21 +98,21 @@ WHERE number NOT LIKE 'INC%' OR p NOT LIKE '1%';
 ----
 true
 
-# tries to change something: the attach is read-only by default, and the error says how to change that
+# tries to change something: this version reads only, and READ_ONLY false would not help
 statement error
 UPDATE sn.incident SET short_description = 'x' WHERE number = 'INC0010001';
 ----
-'sn' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false: ATTACH '' AS sn (TYPE servicenow, SECRET ..., READ_ONLY false)
+this version of the servicenow extension can only read; INSERT, UPDATE and DELETE on 'sn' are not implemented yet (READ_ONLY false does not change that)
 
 statement error
 INSERT INTO sn.incident (short_description) VALUES ('x');
 ----
-'sn' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false
+INSERT, UPDATE and DELETE on 'sn' are not implemented yet
 
 statement error
 DELETE FROM sn.incident WHERE number = 'INC0010001';
 ----
-'sn' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false
+INSERT, UPDATE and DELETE on 'sn' are not implemented yet
 
 statement error
 CREATE TABLE sn.my_table (a INTEGER);

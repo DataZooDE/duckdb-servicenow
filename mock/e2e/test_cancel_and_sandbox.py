@@ -58,9 +58,9 @@ def test_external_access_off_means_no_request(server, run):
 def test_a_server_that_echoes_credentials_does_not_leak_them(server, run):
     # the `run` fixture asserts that neither the password nor the Basic value is in the error text
     echo = "denied for admin:mockpass, Authorization: Basic YWRtaW46bW9ja3Bhc3M="
-    server.faults({"path": "/api/now/table/sys_user", "status": 403, "message": echo, "detail": echo, "times": 1})
+    server.faults({"path": "/api/now/table/sys_db_object", "status": 403, "message": echo, "detail": echo, "times": 1})
     rc, _, err = run("SELECT * FROM servicenow_ping('sn');", server.url)
     assert rc != 0 and "denied for admin:" in err
-    server.faults({"path": "/api/now/table/sys_user", "status": 403, "body": echo, "times": 1})
+    server.faults({"path": "/api/now/table/sys_db_object", "status": 403, "body": echo, "times": 1})
     rc, _, err = run("SELECT * FROM servicenow_ping('sn');", server.url)
     assert rc != 0

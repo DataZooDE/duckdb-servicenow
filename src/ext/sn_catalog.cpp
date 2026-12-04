@@ -2,6 +2,7 @@
 // (HLD section 5.2). One schema, `main`; a table's entry is built from the dictionary on first
 // lookup. Shape follows duckdb-sharepoint's catalog, which compiles against both DuckDB lines.
 #include "sn_catalog.hpp"
+#include "sn_functions.hpp"
 #include "sn_meta.hpp"
 #include "sn_scan.hpp"
 #include "sn_secret.hpp"
@@ -376,15 +377,11 @@ public:
 		NotSupported("DROP SCHEMA");
 	}
 
-	//! BR-6: say how to open the catalog for writing.
+	//! Until writes exist, do not send anyone to READ_ONLY false.
 	[[noreturn]] void RefuseWrite() {
-		if (!config.writable) {
-			throw InvalidInputException("'" + duckdb_compat::Str(GetName()) +
-			                            "' is attached read-only. To write to ServiceNow, attach it with READ_ONLY false: "
-			                            "ATTACH '' AS " + duckdb_compat::Str(GetName()) +
-			                            " (TYPE servicenow, SECRET ..., READ_ONLY false)");
-		}
-		throw NotImplementedException("writing to ServiceNow is not implemented yet");
+		throw NotImplementedException("this version of the servicenow extension can only read; INSERT, UPDATE and DELETE on '" +
+		                              duckdb_compat::Str(GetName()) +
+		                              "' are not implemented yet (READ_ONLY false does not change that)");
 	}
 
 	SnSchema &Main() {
@@ -449,10 +446,6 @@ bool IsDuckOption(const string &key) {
 	return false;
 }
 
-InstanceUrl ParsePath(const string &path, bool loopback) {
-	return ParseInstance(path, loopback);
-}
-
 unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context, AttachedDatabase &db,
                              const string &name, AttachInfo &info, AttachOptions &) {
 	AttachConfig config;
@@ -477,25 +470,26 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 			explicit_access = true;
 		} else if (!IsDuckOption(key)) {
 			throw BinderException("unknown ATTACH option '" + key +
-			                      "' for TYPE servicenow (known: SECRET, READ_ONLY, ALLOW_DELETE, INCLUDE, "
-			                      "WRITE_ROUTES)");
+			                      "' for TYPE servicenow (known: SECRET, INCLUDE, READ_ONLY)");
 		}
 	}
 	if (secret.empty()) {
-		throw BinderException("ATTACH ... (TYPE servicenow) needs SECRET <name> of a TYPE servicenow secret");
+		throw BinderException("ATTACH ... (TYPE servicenow) needs SECRET <name>: ATTACH '' AS " + name +
+		                      " (TYPE servicenow, SECRET <name>). Create it with: CREATE SECRET <name> (TYPE servicenow, "
+		                      "INSTANCE 'https://acme.service-now.com', USERNAME '...', PASSWORD '...')");
 	}
 	config.creds = ResolveCredentials(context, secret);
 	auto instance = ResolveInstance(context, config.creds);
 	if (!info.path.empty()) {
-		InstanceUrl wanted;
+		bool matches = false;
 		try {
-			wanted = ParsePath(info.path, AllowInsecureLoopback(context));
-		} catch (std::invalid_argument &e) {
-			throw BinderException(string("ATTACH path: ") + e.what());
+			matches = ParseInstance(info.path, AllowInsecureLoopback(context)).base == instance.base;
+		} catch (std::invalid_argument &) {
 		}
-		if (wanted.base != instance.base) {
-			throw BinderException("ATTACH '" + info.path + "' does not match the instance of secret '" + secret +
-			                      "' (" + instance.base + ")");
+		if (!matches) {
+			auto shown = ShownInput(info.path).empty() ? string() : " '" + info.path + "'";
+			throw BinderException("ATTACH path" + shown + " is not the instance of the secret. Leave it empty; the secret "
+			                      "names the instance: ATTACH '' AS " + name + " (TYPE servicenow, SECRET " + secret + ")");
 		}
 	}
 	// BR-6: read-only unless the ATTACH says otherwise.
@@ -506,7 +500,6 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 	                                       {"sysparm_fields", "sys_id"},
 	                                       {"sysparm_no_count", "true"},
 	                                       {"sysparm_suppress_pagination_header", "true"}});
-	(void)name;
 	return make_uniq<SnCatalog>(db, std::move(config));
 }
 
@@ -600,7 +593,13 @@ unique_ptr<FunctionData> RefreshBindFn(ClientContext &context, TableFunctionBind
                                        vector<LogicalType> &types, duckdb_compat::BindNames &names) {
 	auto data = make_uniq<RefreshBind>();
 	data->catalog = input.inputs[0].ToString();
-	data->table = input.inputs.size() > 1 ? StringUtil::Lower(input.inputs[1].ToString()) : "";
+	if (input.inputs.size() > 1) {
+		if (input.inputs[1].IsNull() || input.inputs[1].ToString().empty()) {
+			throw InvalidInputException("servicenow_refresh_metadata: the table must be a non-empty name; leave it out to "
+			                            "refresh all tables");
+		}
+		data->table = StringUtil::Lower(input.inputs[1].ToString());
+	}
 	GetSnCatalog(context, data->catalog);
 	types = {LogicalType::VARCHAR, LogicalType::BOOLEAN};
 	duckdb_compat::AssignBindNames(names, {"table_name", "was_cached"});
@@ -614,6 +613,7 @@ unique_ptr<GlobalTableFunctionState> RefreshInit(ClientContext &context, TableFu
 		state->rows.emplace_back(t, true);
 	}
 	if (state->rows.empty() && !bind.table.empty()) {
+		DescribeTable(context, bind.catalog, bind.table); // a typo is an error, not "was not cached"
 		state->rows.emplace_back(bind.table, false);
 	}
 	return std::move(state);
@@ -635,7 +635,8 @@ TableSchema DescribeTable(ClientContext &context, const string &catalog, const s
 	auto &sn = GetSnCatalog(context, catalog);
 	auto entry = sn.Main().Table(context, StringUtil::Lower(table));
 	if (!entry) {
-		throw CatalogException("ServiceNow table '" + table + "' does not exist on " + sn.Config().creds.instance);
+		throw CatalogException("ServiceNow table '" + table + "' does not exist on " + sn.Config().creds.instance +
+		                       ", or this user may not see it");
 	}
 	return entry->sn;
 }
@@ -648,14 +649,23 @@ void RegisterCatalog(ExtensionLoader &loader) {
 	ScalarFunction writable("servicenow_attach_writable", {LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                        AttachWritable);
 	writable.SetFallible();
-	loader.RegisterFunction(writable);
+	CreateScalarFunctionInfo writable_info(Named(writable, {"catalog"}));
+	FunctionDescription wd;
+	wd.parameter_names = {"catalog"};
+	wd.description = "servicenow_attach_writable(catalog): true if the instance was attached with READ_ONLY false.";
+	wd.examples = {"SELECT servicenow_attach_writable('sn')"};
+	wd.categories = {"servicenow"};
+	writable_info.descriptions.push_back(std::move(wd));
+	loader.RegisterFunction(std::move(writable_info));
 
 	TableFunctionSet refresh(duckdb_compat::FunctionName("servicenow_refresh_metadata"));
-	refresh.AddFunction(TableFunction({LogicalType::VARCHAR}, RefreshScan, RefreshBindFn, RefreshInit));
-	refresh.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, RefreshScan, RefreshBindFn, RefreshInit));
+	refresh.AddFunction(Named(TableFunction({LogicalType::VARCHAR}, RefreshScan, RefreshBindFn, RefreshInit), {"catalog"}));
+	refresh.AddFunction(Named(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, RefreshScan, RefreshBindFn, RefreshInit),
+	                          {"catalog", "table"}));
 	CreateTableFunctionInfo refresh_info(refresh);
 	FunctionDescription rd;
-	rd.description = "Forget the cached columns of one attached table, or of all, so a field added in ServiceNow "
+	rd.parameter_names = {"catalog", "table"};
+	rd.description = "servicenow_refresh_metadata(catalog[, table]): forget the cached columns of one attached table, or of all, so a field added in ServiceNow "
 	                 "shows up in the next statement.";
 	rd.examples = {"SELECT * FROM servicenow_refresh_metadata('sn', 'incident')",
 	               "SELECT * FROM servicenow_refresh_metadata('sn')"};
@@ -665,10 +675,12 @@ void RegisterCatalog(ExtensionLoader &loader) {
 
 	TableFunction describe("servicenow_describe", {LogicalType::VARCHAR, LogicalType::VARCHAR}, DescribeScan,
 	                       DescribeBindFn, DescribeInit);
-	CreateTableFunctionInfo info(describe);
+	CreateTableFunctionInfo info(Named(describe, {"catalog", "table"}));
 	FunctionDescription d;
-	d.description = "The ServiceNow view of an attached table's columns: internal type, reference target, "
-	                "defining ancestor, DuckDB type, flags.";
+	d.parameter_names = {"catalog", "table"};
+	d.description = "servicenow_describe(catalog, table): the columns of an attached table as ServiceNow defines them "
+	                "(internal type, reference target, DuckDB type, ...). Reference and choice fields are structs: compare "
+	                "priority.value = '1' or priority.display = '1 - Critical', not priority = 1.";
 	d.examples = {"SELECT * FROM servicenow_describe('sn', 'incident')"};
 	d.categories = {"servicenow"};
 	info.descriptions.push_back(std::move(d));

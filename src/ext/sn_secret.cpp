@@ -111,7 +111,7 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "Allow http:// instance URLs on 127.0.0.1/localhost (test mocks only).",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("servicenow_max_retries",
-	                          "Retries for 429/502/503/504 responses before a request fails.", LogicalType::INTEGER,
+	                          "How often a request is repeated after 429, 502, 503 or 504, and a read after a dropped connection.", LogicalType::INTEGER,
 	                          Value::INTEGER(5));
 	config.AddExtensionOption("servicenow_ca_cert_file",
 	                          "CA bundle for TLS verification (default: SSL_CERT_FILE, else the system store).",
@@ -124,7 +124,8 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "(0: for every statement; servicenow_refresh_metadata() does it at once).",
 	                          LogicalType::BIGINT, Value::BIGINT(3600), TtlIsNotNegative);
 	config.AddExtensionOption("servicenow_pushdown",
-	                          "Translate WHERE clauses into encoded queries (exact-or-refuse; false: filter locally).",
+	                          "Send WHERE conditions to the instance where that cannot lose rows; DuckDB re-checks them where "
+	                          "needed. false: read all rows and filter in DuckDB.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 }
 

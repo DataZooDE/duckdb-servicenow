@@ -1,0 +1,30 @@
+# name: test/sql/servicenow_discovery.test
+# description: duckdb_functions() and duckdb_settings() explain the extension: agents and people discover it there
+# group: [servicenow]
+
+require servicenow
+
+# every function has a description, an example and named parameters
+query I
+SELECT function_name FROM duckdb_functions()
+WHERE function_name LIKE 'servicenow%' AND (description IS NULL OR len(examples) = 0 OR list_contains(parameters, 'col0'))
+ORDER BY ALL;
+----
+
+query II
+SELECT DISTINCT function_name, list_aggregate(parameters, 'string_agg', ',') FROM duckdb_functions()
+WHERE function_name IN ('servicenow_ping', 'servicenow_describe', 'servicenow_refresh_metadata') ORDER BY ALL;
+----
+servicenow_describe	catalog,table
+servicenow_ping	secret
+servicenow_refresh_metadata	catalog
+servicenow_refresh_metadata	catalog,table
+
+query I
+SELECT description LIKE '%DATAZOO_DISABLE_TELEMETRY%' FROM duckdb_settings() WHERE name = 'servicenow_telemetry_enabled';
+----
+true
+
+query I
+SELECT name FROM duckdb_settings() WHERE name LIKE 'servicenow%' AND (description IS NULL OR length(description) < 30);
+----

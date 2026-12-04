@@ -39,7 +39,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PostHogTelemetry::Instance().AssociateGroup("deployment", PostHogTelemetry::GetDistinctId());
 	PostHogTelemetry::Instance().CaptureExtensionLoad("servicenow", servicenow::ServiceNowVersion());
 	loader.GetDatabaseInstance().config.AddExtensionOption(
-	    "servicenow_telemetry_enabled", "Enable or disable anonymous usage telemetry for the servicenow extension.",
+	    "servicenow_telemetry_enabled", "Anonymous usage telemetry of the servicenow extension. One event is sent when it loads: set the environment "
+	    "variable DATAZOO_DISABLE_TELEMETRY=1 before starting DuckDB to prevent that one too.",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(true), [](ClientContext &, SetScope, Value &parameter) {
 		    PostHogTelemetry::Instance().SetEnabled(BooleanValue::Get(parameter));
 	    });

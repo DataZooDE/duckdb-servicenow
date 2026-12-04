@@ -213,7 +213,7 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 		}
 		if (h.by_sys_id.size() == known) {
 			throw PermissionException("ServiceNow table '" + hidden + "' extends a table this user cannot read. "
-			                          "Grant read access to sys_db_object (all rows) and sys_dictionary");
+			                          "Grant read access to sys_db_object (all rows), sys_dictionary and sys_choice");
 		}
 	}
 	for (auto &kv : chains) {

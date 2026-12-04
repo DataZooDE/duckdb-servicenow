@@ -71,6 +71,21 @@ SELECT * FROM servicenow_refresh_metadata('sn', 'problem');
 problem	false
 
 statement error
+SELECT * FROM servicenow_refresh_metadata('sn', 'incidnet');
+----
+ServiceNow table 'incidnet' does not exist on ${SERVICENOW_MOCK_URL}, or this user may not see it
+
+statement error
+SELECT * FROM servicenow_refresh_metadata('sn', '');
+----
+servicenow_refresh_metadata: the table must be a non-empty name; leave it out to refresh all tables
+
+statement error
+SELECT * FROM servicenow_refresh_metadata('sn', NULL);
+----
+servicenow_refresh_metadata: the table must be a non-empty name; leave it out to refresh all tables
+
+statement error
 SELECT * FROM servicenow_refresh_metadata('memory');
 ----
 'memory' is not a ServiceNow catalog (ATTACH ... (TYPE servicenow))

@@ -35,7 +35,25 @@ partial ANDs; non-finite numbers; a scan without progress; vacuous contract test
 - *Aborting a request that is already in flight.* Cancelling waits for the running request (a page),
   not for retries or further pages.
 
+## Crew review 2, usability (2026-12-04)
+
+Members: usability (codex), data engineer, adversarial tester and reader advocate (claude and codex), on a
+transcript of a real session and the README.
+
+**Fixed, test first:** the README said nowhere how to load the extension, and its own test hid that (it now
+runs as one session, top to bottom); the read-only error sent people to `READ_ONLY false` although writes do
+not exist; the documented range filter read the whole table unnoticed; DuckDB's struct-comparison errors
+are explained; required rights, telemetry, OAuth options, empty and hidden values are documented; 401 and 403
+name the instance, the secret and what to check; `servicenow_ping` makes the request `ATTACH` makes; functions
+have named parameters; `servicenow_refresh_metadata` rejects typos; EXPLAIN no longer estimates one row.
+
+**Deferred:** query id and time in `servicenow_conversion_failures()`, and a setting that turns such values
+into errors (new public surface, needs a decision).
+
 ## Open
+
+- **What a restricted user gets for `sys_choice`.** An empty answer would turn choice fields into plain
+  columns without a warning. To be checked on the PDI.
 
 - **`SHOW TABLES` without `INCLUDE`, and DuckDB's "did you mean" search after a typo, load the dictionary
   of every table.** On an instance with thousands of tables this may take minutes. To be measured on the

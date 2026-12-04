@@ -41,7 +41,7 @@ InstanceUrl ParseInstance(const std::string &input, bool allow_insecure_loopback
 		const bool host = s.find('.') != std::string::npos;
 		for (char c : s) {
 			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && !(host && (c == '.' || c == ':'))) {
-				throw std::invalid_argument("servicenow: INSTANCE must be https://<host> or an instance name" + ShownInput(input));
+				throw std::invalid_argument("servicenow: INSTANCE must look like https://acme.service-now.com, or be the instance name alone (acme)" + ShownInput(input));
 			}
 		}
 		s = "https://" + Lower(s) + (host ? "" : ".service-now.com");
@@ -53,8 +53,8 @@ InstanceUrl ParseInstance(const std::string &input, bool allow_insecure_loopback
 		throw std::invalid_argument("servicenow: INSTANCE must use https://" + ShownInput(input));
 	}
 	if (rest.find_first_of("/?#@") != std::string::npos) {
-		throw std::invalid_argument("servicenow: INSTANCE must be scheme://host[:port] without path, query or "
-		                            "credentials" + ShownInput(input));
+		throw std::invalid_argument("servicenow: INSTANCE must look like https://acme.service-now.com, without path, "
+		                            "query or credentials; put the login in USERNAME and PASSWORD" + ShownInput(input));
 	}
 	InstanceUrl u;
 	u.secure = scheme == "https";

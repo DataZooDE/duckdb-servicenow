@@ -23,12 +23,22 @@ needs SECRET
 statement error
 ATTACH '' AS bad (TYPE servicenow, SECRET 'sn', INCLDUE ['incident']);
 ----
-unknown ATTACH option 'incldue'
+unknown ATTACH option 'incldue' for TYPE servicenow (known: SECRET, INCLUDE, READ_ONLY)
 
 statement error
 ATTACH 'other.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
-does not match the instance of secret 'sn'
+ATTACH path 'other.service-now.com' is not the instance of the secret
+
+statement error
+ATTACH 'http://acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
+----
+ATTACH path 'http://acme.service-now.com' is not the instance of the secret. Leave it empty; the secret names the instance: ATTACH '' AS bad (TYPE servicenow, SECRET sn)
+
+statement error
+ATTACH 'https://admin:hunter2@acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
+----
+ATTACH path is not the instance of the secret. Leave it empty
 
 statement ok
 ATTACH '' AS sn (TYPE servicenow, SECRET 'sn', INCLUDE ['incident', 'cmdb_ci*']);

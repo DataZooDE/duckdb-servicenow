@@ -773,11 +773,18 @@ void PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_
 	}
 }
 
+//! Planning must not cost a request, so this is a guess: a ServiceNow table is not one row (DuckDB's default),
+//! and each condition sent narrows it.
+unique_ptr<NodeStatistics> Cardinality(ClientContext &, const FunctionData *bind_data) {
+	auto &bind = bind_data->Cast<ScanBind>();
+	return make_uniq<NodeStatistics>(bind.pushed_query.empty() ? 100000 : 10000);
+}
+
 InsertionOrderPreservingMap<string> ToString(TableFunctionToStringInput &input) {
 	InsertionOrderPreservingMap<string> result;
 	auto &bind = input.bind_data->Cast<ScanBind>();
 	result["Table"] = bind.schema.name;
-	result["Encoded Query"] = bind.pushed_query.empty() ? "none" : bind.pushed_query;
+	result["Encoded Query"] = bind.pushed_query.empty() ? "none (reads the whole table)" : bind.pushed_query;
 	return result;
 }
 
@@ -841,8 +848,8 @@ void RegisterScanFunctions(ExtensionLoader &loader) {
 	TableFunction fn("servicenow_conversion_failures", {}, FailuresScan, FailuresBind, FailuresInit);
 	CreateTableFunctionInfo info(fn);
 	FunctionDescription d;
-	d.description = "Wire values this connection's scans could not convert (returned as NULL), newest last; "
-	                "the last 10000 are kept.";
+	d.description = "servicenow_conversion_failures(): values that did not parse and were read as NULL, in all scans of this "
+	                "connection so far, newest last. Ask in the same connection as the load; the last 10000 are kept.";
 	d.examples = {"SELECT column_name, count(*) FROM servicenow_conversion_failures() GROUP BY ALL"};
 	d.categories = {"servicenow"};
 	info.descriptions.push_back(std::move(d));
@@ -893,6 +900,7 @@ TableFunction ScanFunction() {
 	fn.verify_serialization = false;
 	fn.projection_pushdown = true;
 	fn.pushdown_complex_filter = PushdownComplexFilter;
+	fn.cardinality = Cardinality;
 	fn.to_string = ToString;
 	return fn;
 }

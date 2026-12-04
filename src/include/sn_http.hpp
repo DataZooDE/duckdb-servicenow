@@ -49,6 +49,8 @@ public:
 	string Redact(const string &text) const;
 
 private:
+	//! What to do about a 401 or 403, to append to the instance's own words.
+	string Advice(int status) const;
 	void Sleep(long ms);
 	string AuthorizationHeader(bool force_refresh);
 	HttpResponse Exchange(const string &method, const string &target, const string &body,

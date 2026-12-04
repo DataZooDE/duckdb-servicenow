@@ -219,6 +219,17 @@ string SnClient::Redact(const string &text) const {
 	return RedactSecrets(text, secrets);
 }
 
+string SnClient::Advice(int status) const {
+	if (status == 401) {
+		return ". " + instance.base + " rejected the credentials of secret '" + creds.secret_name + "'; check its " +
+		       (creds.kind == AuthKind::BASIC ? "USERNAME and PASSWORD" : "CLIENT_ID and CLIENT_SECRET");
+	}
+	if (status == 403) {
+		return ". The user of secret '" + creds.secret_name + "' lacks a role or an ACL denies it on " + instance.base;
+	}
+	return "";
+}
+
 string SnClient::AuthorizationHeader(bool force_refresh) {
 	if (creds.kind == AuthKind::BASIC) {
 		return "Basic " + duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password);
@@ -240,7 +251,7 @@ string SnClient::AuthorizationHeader(bool force_refresh) {
 	}
 	auto r = Exchange("POST", "/oauth_token.do", QueryString(form), "application/x-www-form-urlencoded", "");
 	if (r.status < 200 || r.status >= 300) {
-		throw IOException(FormatError(ParseError(r.status, Redact(r.body)), "POST", "/oauth_token.do"));
+		throw IOException(FormatError(ParseError(r.status, Redact(r.body)), "POST", "/oauth_token.do") + Advice(r.status));
 	}
 	auto doc = yyjson_read(r.body.data(), r.body.size(), 0);
 	string token;
@@ -284,7 +295,7 @@ HttpResponse SnClient::Send(const string &method, const string &path, const Quer
 	auto r = SendRaw(method, path, query, json_body, "application/json");
 	auto err = ParseError(r.status, r.status >= 200 && r.status < 300 ? "" : Redact(r.body));
 	if (r.status < 200 || r.status >= 300) {
-		throw IOException(FormatError(err, method, PathOnly(path)));
+		throw IOException(FormatError(err, method, PathOnly(path)) + Advice(r.status));
 	}
 	// a 200 with an HTML body is a login or hibernation page, not data
 	auto first = r.body.find_first_not_of(" \t\r\n");

@@ -1,0 +1,283 @@
+# name: test/sql/mock/readme_filters.test
+# description: the README's table "What runs on the instance": every "sent" row is sent, every "not sent" row is not
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET 'sn');
+
+statement ok
+CREATE MACRO sent_any(tbl) AS (
+SELECT bool_and(e->>'$.args.sysparm_query' <> 'ORDERBYsys_id')
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE sys_mod_count = 1;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE sys_mod_count IN (1, 2);
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE sys_mod_count BETWEEN 1 AND 3;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE opened_at >= now() - INTERVAL 7 DAY;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE active;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE NOT active;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE short_description = 'VPN';
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE short_description IN ('VPN', 'Mail');
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE short_description LIKE 'VPN%';
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE short_description LIKE '%VPN%';
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE short_description IS NULL;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE priority.value = '1';
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE caller_id.value IN ('a', 'b');
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE assigned_to IS NULL;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE closed_at IS NULL;
+
+query I
+SELECT sent_any('incident');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE priority.value::INTEGER <= 2;
+
+query I
+SELECT sent_any('incident');
+----
+false
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE priority.display = '1 - Critical';
+
+query I
+SELECT sent_any('incident');
+----
+false
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE priority.value LIKE '1%';
+
+query I
+SELECT sent_any('incident');
+----
+false
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE priority.value < '3';
+
+query I
+SELECT sent_any('incident');
+----
+false
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE short_description > 'M';
+
+query I
+SELECT sent_any('incident');
+----
+false
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE short_description <> 'VPN';
+
+query I
+SELECT sent_any('incident');
+----
+false
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE length(short_description) > 5;
+
+query I
+SELECT sent_any('incident');
+----
+false
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn.incident WHERE business_duration > INTERVAL 1 DAY;
+
+query I
+SELECT sent_any('incident');
+----
+false
+

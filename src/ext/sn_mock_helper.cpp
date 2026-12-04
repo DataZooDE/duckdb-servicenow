@@ -58,15 +58,17 @@ void RegisterMockHelper(ExtensionLoader &loader) {
 	ScalarFunction two({LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR, Fn);
 	duckdb_compat::SetStability(two, FunctionStability::VOLATILE);
 	two.SetFallible();
-	set.AddFunction(two);
+	set.AddFunction(Named(two, {"method", "url"}));
 	ScalarFunction three({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR, Fn);
 	duckdb_compat::SetStability(three, FunctionStability::VOLATILE);
 	three.SetFallible();
-	set.AddFunction(three);
+	set.AddFunction(Named(three, {"method", "url", "body"}));
 	CreateScalarFunctionInfo info(set);
 	FunctionDescription d;
 	d.description = "Test helper: HTTP call to a loopback ServiceNow mock (e.g. /__mock/reset). Loopback only, "
 	                "requires servicenow_allow_insecure_loopback.";
+	d.parameter_names = {"method", "url", "body"};
+	d.examples = {"SELECT servicenow_mock_http('POST', 'http://127.0.0.1:8099/__mock/reset')"};
 	d.categories = {"servicenow", "test"};
 	info.descriptions.push_back(std::move(d));
 	loader.RegisterFunction(std::move(info));

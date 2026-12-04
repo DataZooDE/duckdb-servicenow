@@ -82,7 +82,7 @@ SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 statement error
 SELECT count(*) FROM limited.incident;
 ----
-ServiceNow table 'incident' extends a table this user cannot read. Grant read access to sys_db_object (all rows) and sys_dictionary
+ServiceNow table 'incident' extends a table this user cannot read. Grant read access to sys_db_object (all rows), sys_dictionary and sys_choice
 
 query I
 SELECT requested('sys_db_object') <= 4;

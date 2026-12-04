@@ -44,7 +44,7 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 	auto &bind = input.bind_data->Cast<PingBind>();
 	SnClient client(context, bind.creds);
 	auto t0 = std::chrono::steady_clock::now();
-	auto r = client.Get("/api/now/table/sys_user", {{"sysparm_limit", "1"},
+	auto r = client.Get("/api/now/table/sys_db_object", {{"sysparm_limit", "1"},
 	                                                {"sysparm_fields", "sys_id"},
 	                                                {"sysparm_no_count", "true"},
 	                                                {"sysparm_suppress_pagination_header", "true"}});
@@ -60,10 +60,11 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 
 void RegisterPing(ExtensionLoader &loader) {
 	TableFunction fn("servicenow_ping", {LogicalType::VARCHAR}, Scan, Bind, Init);
-	CreateTableFunctionInfo info(fn);
+	CreateTableFunctionInfo info(Named(fn, {"secret"}));
 	FunctionDescription d;
-	d.description = "One authenticated request to the instance of a TYPE servicenow secret. Fails with the "
-	                "instance's own error text (e.g. 401 User is not authenticated).";
+	d.parameter_names = {"secret"};
+	d.description = "servicenow_ping(secret): one request with the credentials of a TYPE servicenow secret, the same one "
+	                "ATTACH makes. If it succeeds, ATTACH does too; if not, the error is the instance's own text.";
 	d.examples = {"SELECT * FROM servicenow_ping('sn')"};
 	d.categories = {"servicenow"};
 	info.descriptions.push_back(std::move(d));
