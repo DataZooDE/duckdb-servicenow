@@ -69,14 +69,14 @@ def client(target):
                 pytest.exit("the PDI rejected the credentials (401)", 4)
             yield c
         return
-    from werkzeug.serving import make_server
+    from mock_servicenow.server import serve
 
     from mock_servicenow.app import create_app
 
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server = make_server("127.0.0.1", port, create_app(), threaded=True)
+    server = serve(create_app(), "127.0.0.1", port)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", auth=("admin", "mockpass"), timeout=30.0) as c:
         yield c

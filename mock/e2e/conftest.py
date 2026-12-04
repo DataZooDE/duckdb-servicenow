@@ -27,12 +27,12 @@ def free_port() -> int:
 
 class Server:
     def __init__(self, ssl_context: ssl.SSLContext | None = None, verify: str | bool = True) -> None:
-        from werkzeug.serving import make_server
+        from mock_servicenow.server import serve
 
         from mock_servicenow.app import create_app
         self.port = free_port()
         self.url = f"{'https' if ssl_context else 'http'}://localhost:{self.port}"
-        self.httpd = make_server("127.0.0.1", self.port, create_app(), threaded=True, ssl_context=ssl_context)
+        self.httpd = serve(create_app(), "127.0.0.1", self.port, ssl_context=ssl_context)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.control = httpx.Client(base_url=self.url, verify=verify, trust_env=False, timeout=30)
 

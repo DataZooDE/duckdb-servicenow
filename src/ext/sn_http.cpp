@@ -75,6 +75,75 @@ unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instanc
 	return client;
 }
 
+//! Open connections, process-wide. A connection belongs to one set of credentials and one way of reaching the
+//! instance, and to one thread while it is lent out. No cookies are kept: an instance processes requests of one
+//! session one after the other.
+class ConnectionPool {
+public:
+	using Client = duckdb_httplib_openssl::Client;
+
+	static ConnectionPool &Get() {
+		static auto pool = new ConnectionPool(); // never destroyed: OpenSSL may be gone before static destructors run
+		return *pool;
+	}
+
+	unique_ptr<Client> Take(const string &key) {
+		std::lock_guard<std::mutex> guard(lock);
+		DropIdle();
+		auto it = idle.find(key);
+		if (it == idle.end() || it->second.empty()) {
+			return nullptr;
+		}
+		auto client = std::move(it->second.back().client);
+		it->second.pop_back();
+		return client;
+	}
+
+	void Return(const string &key, unique_ptr<Client> client) {
+		std::lock_guard<std::mutex> guard(lock);
+		DropIdle();
+		auto &list = idle[key];
+		if (list.size() < kMaxIdle) {
+			list.push_back({std::move(client), std::chrono::steady_clock::now()});
+		}
+	}
+
+private:
+	static constexpr size_t kMaxIdle = 16;
+	static constexpr std::chrono::seconds kIdleTime {30};
+
+	struct Entry {
+		unique_ptr<Client> client;
+		std::chrono::steady_clock::time_point since;
+	};
+
+	void DropIdle() {
+		const auto oldest = std::chrono::steady_clock::now() - kIdleTime;
+		for (auto it = idle.begin(); it != idle.end();) {
+			auto &list = it->second;
+			list.erase(std::remove_if(list.begin(), list.end(), [&](const Entry &e) { return e.since < oldest; }),
+			           list.end());
+			it = list.empty() ? idle.erase(it) : std::next(it);
+		}
+	}
+
+	std::mutex lock;
+	std::unordered_map<string, vector<Entry>> idle;
+};
+
+constexpr std::chrono::seconds ConnectionPool::kIdleTime;
+
+string PoolKey(const InstanceUrl &instance, const Credentials &c, const string &ca_file) {
+	string key;
+	for (auto &part : {instance.base, c.username, c.password, c.client_id, c.client_secret, c.oauth_scope, ca_file,
+	                   EnvOr("SSL_CERT_FILE"), EnvOr("HTTPS_PROXY"), EnvOr("https_proxy"), EnvOr("NO_PROXY"),
+	                   EnvOr("no_proxy")}) {
+		key += part;
+		key += '\n';
+	}
+	return key;
+}
+
 HttpResponse Convert(const duckdb_httplib_openssl::Result &res) {
 	HttpResponse r;
 	r.status = res->status;
@@ -183,7 +252,14 @@ void SnClient::Sleep(long ms) {
 
 HttpResponse SnClient::Exchange(const string &method, const string &target, const string &body,
                                 const string &content_type, const string &authorization) {
-	auto client = MakeClient(instance, ca_file);
+	const auto key = PoolKey(instance, creds, ca_file);
+	auto client = ConnectionPool::Get().Take(key);
+	bool reused = client != nullptr;
+	if (!client) {
+		client = MakeClient(instance, ca_file);
+	}
+	// what may be sent twice: reads, and the request for a token
+	const bool repeatable = method == "GET" || target == "/oauth_token.do";
 	duckdb_httplib_openssl::Headers headers = {
 	    {"Accept", "application/json"}, {"User-Agent", UserAgent()}, {"X-UserAgent", UserAgent()}};
 	if (!authorization.empty()) {
@@ -194,11 +270,20 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		string error;
 		bool tls_error = false;
 		auto r = Do(*client, method, target, body, content_type, headers, error, tls_error);
+		if (!error.empty() && reused && repeatable && !tls_error) {
+			// the instance had closed the idle connection: not a failed attempt
+			client = MakeClient(instance, ca_file);
+			reused = false;
+			attempt--;
+			continue;
+		}
 		if (!error.empty()) {
 			// a read can be repeated; whether a write arrived is unknown
 			if (method != "GET" || tls_error || attempt >= max_retries) {
 				ThrowTransport(method, target, error, tls_error, attempt + 1);
 			}
+			client = MakeClient(instance, ca_file);
+			reused = false;
 			Sleep(RetryDelayMs("", attempt));
 			continue;
 		}
@@ -208,6 +293,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			Sleep(RetryDelayMs(r.Header("retry-after"), attempt));
 			continue;
 		}
+		ConnectionPool::Get().Return(key, std::move(client));
 		return r;
 	}
 }

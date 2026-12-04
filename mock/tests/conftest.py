@@ -19,13 +19,13 @@ def _free_port() -> int:
 
 @pytest.fixture(scope="session")
 def base_url():
-    from werkzeug.serving import make_server
+    from mock_servicenow.server import serve
 
     from mock_servicenow.app import create_app
 
     app = create_app()
     port = _free_port()
-    server = make_server("127.0.0.1", port, app, threaded=True)
+    server = serve(app, "127.0.0.1", port)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

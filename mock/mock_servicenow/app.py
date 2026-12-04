@@ -42,6 +42,8 @@ def _truthy(v: str | None) -> bool:
 class Control:
     """Everything a test can configure; cleared by /__mock/reset."""
     max_limit: int = 10000
+    fixed_ms: float = 0  # per request, and per rendered cell: the shape measured on a PDI is 180 ms and 0.03 ms
+    cell_ms: float = 0
     max_url: int = 8192  # bytes of path and query; longer requests get a 414
     token_ttl: int = 1800
     clients: dict[str, str] = field(default_factory=lambda: {"mock-client": "mock-secret"})
@@ -70,7 +72,7 @@ def create_app() -> Flask:
         hit, delay = None, 0
         with fault_lock:
             for f in ctl.faults:
-                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "body"}
+                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "body", "close_after"}
                 if f.get("times", 1) <= 0 or (hit and not only_delay):
                     continue
                 if not request.path.startswith(f.get("path", "/")):
@@ -103,6 +105,7 @@ def create_app() -> Flask:
         g.drop = False
         g.corrupt = None
         g.ignore_query = False
+        g.close_after = False
         if request.path.startswith("/__mock"):
             return None
         entry = {
@@ -112,6 +115,8 @@ def create_app() -> Flask:
             "headers": {k: v for k, v in request.headers.items()
                         if k.lower() in ("user-agent", "x-useragent", "content-type", "accept", "x-mock-batch")},
             "body": request.get_data(as_text=True) or None,
+            "conn": f"{request.remote_addr}:{request.environ.get('REMOTE_PORT')}",
+            "cookie": request.headers.get("Cookie"),
         }
         ctl.log.append(entry)
         g.entry = entry
@@ -121,7 +126,9 @@ def create_app() -> Flask:
         if f:
             if "body" in f:  # a 2xx whose body is not the expected one
                 return Response(json.dumps(f["body"]), status=f.get("status", 200), mimetype="application/json")
-            if f.get("ignore_query"):  # what a non-strict instance does with a condition it does not know
+            if f.get("close_after"):
+                g.close_after = True
+            elif f.get("ignore_query"):  # what a non-strict instance does with a condition it does not know
                 g.ignore_query = True
             elif f.get("corrupt"):
                 g.corrupt = dict(f["corrupt"])
@@ -137,6 +144,7 @@ def create_app() -> Flask:
         if request.path == "/oauth_token.do":
             return None
         g.user = auth.check(request.headers.get("Authorization"))
+        entry["user"] = g.user
         if request.path.startswith("/api/") and g.user is None:
             resp = envelope(401, "User is not authenticated", "Required to provide Auth information")
             resp.headers["WWW-Authenticate"] = 'Basic realm="Service-now"'
@@ -148,6 +156,10 @@ def create_app() -> Flask:
         entry = getattr(g, "entry", None)
         if entry is not None:
             entry["status"] = resp.status_code
+            resp.headers["Set-Cookie"] = f"JSESSIONID={secrets.token_hex(8)}; Path=/; HttpOnly"
+            if getattr(g, "close_after", False):  # an idle timeout: the connection just goes away
+                sock = request.environ.get("werkzeug.socket")
+                resp.call_on_close(lambda: sock.shutdown(2))
         if getattr(g, "corrupt", None) and resp.is_json:
             body = resp.get_json()
             rows = body.get("result") if isinstance(body, dict) else None
@@ -254,7 +266,10 @@ def create_app() -> Flask:
         except ValueError:
             return envelope(400, "Invalid sysparm_limit or sysparm_offset")
         rows = store.select(table, cq.where, cq.params, cq.order_sql(), limit, offset)
-        resp = jsonify({"result": renderer(table).render(visible(table, rows))})
+        shown = renderer(table).render(visible(table, rows))
+        if ctl.fixed_ms or ctl.cell_ms:
+            time.sleep((ctl.fixed_ms + ctl.cell_ms * sum(len(r) for r in shown)) / 1000)
+        resp = jsonify({"result": shown})
         # Observed on a PDI: without a count there is no Link header, and X-Total-Count is the number of rows
         # this page had before ACLs hid some.
         if _truthy(request.args.get("sysparm_no_count")):
@@ -418,6 +433,8 @@ def create_app() -> Flask:
         for k, v in (request.get_json() or {}).items():
             if k in ("max_limit", "max_url", "token_ttl"):
                 setattr(ctl, k, int(v))
+            if k in ("fixed_ms", "cell_ms"):
+                setattr(ctl, k, float(v))
         return jsonify({"ok": True})
 
     @app.post("/__mock/rules")
