@@ -86,6 +86,7 @@ def create_app() -> Flask:
     def _before() -> Response | None:
         g.drop = False
         g.corrupt = None
+        g.ignore_query = False
         if request.path.startswith("/__mock"):
             return None
         entry = {
@@ -102,7 +103,9 @@ def create_app() -> Flask:
         if f:
             if f.get("delay_ms"):
                 time.sleep(f["delay_ms"] / 1000)
-            if f.get("corrupt"):
+            if f.get("ignore_query"):  # what a non-strict instance does with a condition it does not know
+                g.ignore_query = True
+            elif f.get("corrupt"):
                 g.corrupt = dict(f["corrupt"])
             elif f.get("drop"):
                 if not f.get("apply"):
@@ -211,7 +214,7 @@ def create_app() -> Flask:
         check_table(table)
         check_acl(table, "read")
         try:
-            cq = compile_query(table, request.args.get("sysparm_query"))
+            cq = compile_query(table, None if g.ignore_query else request.args.get("sysparm_query"))
         except QueryError as e:
             if strict():
                 return envelope(400, "Invalid query", str(e))

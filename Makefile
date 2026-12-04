@@ -15,7 +15,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 # `make test` must run every offline layer, not just the SQL suite.
 .PHONY: test
-test: check_scripts unit_test test_release mock_test mock_contract test_mock
+test: check_scripts unit_test test_release mock_test mock_contract test_mock test_stories test_readme
 
 # Catch2: pure logic, no DuckDB linkage, no network.
 .PHONY: unit_test
@@ -51,6 +51,18 @@ test_mock: release
 .PHONY: test_pdi
 test_pdi: release
 	@./scripts/run_pdi_sql_tests.sh
+
+# End-user stories (test/sql/stories) against the mock, and the README's SQL in a stock CLI.
+.PHONY: test_stories test_readme
+test_stories: release
+	scripts/run_story_tests.sh
+test_readme: release
+	scripts/run_readme_tests.sh
+
+# The shipped artifact in a stock DuckDB CLI of the same version.
+.PHONY: smoke_loadable
+smoke_loadable: release
+	scripts/smoke_loadable.sh
 
 .PHONY: check_pin
 check_pin:

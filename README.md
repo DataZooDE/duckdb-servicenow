@@ -1,54 +1,99 @@
 # duckdb-servicenow
 
-A DuckDB extension that attaches a ServiceNow instance as a SQL catalog:
+A DuckDB extension that attaches a ServiceNow instance as a SQL catalog. Every table your user may
+read is a SQL table; filters run on the instance.
 
 ```sql
 CREATE SECRET sn (TYPE servicenow, INSTANCE 'https://acme.service-now.com',
                   USERNAME 'svc_duckdb', PASSWORD '...');
 ATTACH '' AS sn (TYPE servicenow, SECRET sn);
-SELECT number, priority.display FROM sn.incident WHERE active AND priority.value <= 2;
-UPDATE sn.incident SET state = 2 WHERE number = 'INC0010001';
+
+SELECT number, short_description, priority.display
+FROM sn.incident
+WHERE active AND priority.value IN ('1', '2')
+ORDER BY number;
 ```
 
-Status: under construction (red/green TDD). Design: see the BRD/HLD in the research repo
-(`2026-12-02-duckdb-servicenow-extension/`).
+**Status:** reads work, on DuckDB 2.0.1 and 1.5.6. Writes (`INSERT`, `UPDATE`, `DELETE`) are in
+development. Design: BRD and HLD in the research repo (`2026-12-02-duckdb-servicenow-extension/`).
 
-## Usage (current state)
+## Explore
 
 ```sql
 CREATE SECRET sn (TYPE servicenow, INSTANCE 'https://acme.service-now.com',
                   USERNAME 'svc_duckdb', PASSWORD '...');
+SELECT * FROM servicenow_ping('sn');                    -- does the login work?
+
 ATTACH '' AS sn (TYPE servicenow, SECRET sn, INCLUDE ['incident', 'cmdb_ci*']);
-
-SELECT number, priority.display, caller_id.display
-FROM sn.incident
-WHERE active = true AND opened_at >= now() - INTERVAL 7 DAY;   -- pushed as an encoded query
-
-DESCRIBE sn.incident;                                  -- dictionary types, inherited fields first
-SELECT * FROM servicenow_describe('sn', 'incident');    -- internal type, reference, defined_on, ...
-SELECT * FROM servicenow_conversion_failures();         -- wire values that did not parse
+SHOW TABLES FROM sn;                                    -- only what INCLUDE lists ...
+DESCRIBE sn.problem;                                    -- ... but every table can be queried
+SELECT * FROM servicenow_describe('sn', 'incident');    -- ServiceNow types, references, labels
 ```
 
-The ATTACH path may be empty: the secret names the instance. If given, it must match the
-secret's instance. On DuckDB 1.5, DuckDB reserves `http://`/`https://` paths for httpfs, so
-there give the host without a scheme (`'acme.service-now.com'`) or `''`.
+- **`INCLUDE`** limits the listing, not the access. Use it on large instances, where listing
+  thousands of tables is slow.
+- **The ATTACH path may be empty,** because the secret names the instance. If you give one, it must
+  match. On DuckDB 1.5, write the host without a scheme (`'acme.service-now.com'`) or `''`.
+- **The attached instance is read-only** unless you attach with `READ_ONLY false`.
 
-Attached instances are read-only unless `READ_ONLY false` is given (BR-6); writes arrive in a
-later phase.
+## References and choices
+
+Reference fields (`caller_id`) and choice fields (`priority`) are structs with three members:
+
+| Member | Reference (`caller_id`) | Choice (`priority`) |
+|---|---|---|
+| `value` | the `sys_id` | the stored code, **as text**: `'1'`, not `1` |
+| `display` | the name shown in ServiceNow | the label: `1 - Critical` |
+| `link` | REST link to the record | `NULL` |
+
+```sql
+CREATE SECRET sn (TYPE servicenow, INSTANCE 'https://acme.service-now.com',
+                  USERNAME 'svc_duckdb', PASSWORD '...');
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+-- compare the stored code; cast it for a range
+SELECT count(*) FROM sn.incident WHERE priority.value::INTEGER <= 2;
+
+-- join on the sys_id
+SELECT i.number, u.name, u.email
+FROM sn.incident i JOIN sn.sys_user u ON i.caller_id.value = u.sys_id
+WHERE i.opened_at >= now() - INTERVAL 7 DAY;
+```
+
+## What runs on the instance
+
+`EXPLAIN` shows the encoded query each scan sends. A filter is sent only if the instance cannot lose
+rows by applying it; DuckDB re-checks it wherever the two might disagree, for example because
+ServiceNow compares text case-insensitively. Everything else is filtered in DuckDB, so results are the same with and
+without pushdown (`SET servicenow_pushdown = false` to compare).
+
+```sql
+CREATE SECRET sn (TYPE servicenow, INSTANCE 'https://acme.service-now.com',
+                  USERNAME 'svc_duckdb', PASSWORD '...');
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
+SELECT * FROM servicenow_conversion_failures();         -- values that did not parse (read as NULL)
+```
 
 ## Build and test
 
 ```bash
-make release                 # DuckDB v2.0.1 + extension
-make unit_test               # Catch2, pure code
-make mock_test               # pytest, ServiceNow mock fidelity
-make test_mock               # sqllogictests against the mock
+export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake
+GEN=ninja make release       # always through make: a bare ninja stamps the wrong DuckDB version
+make test                    # every offline suite: unit, SQL, mock, contract, stories, README
+make smoke_loadable          # the shipped artifact in a stock DuckDB CLI
+make pdi_contract            # the API assumptions against a real instance (.env, see .env.example)
 ```
 
-The mock (`mock/`, Flask + DuckDB, run with `uv`) speaks the Table, Aggregate, Batch and OAuth
-APIs and exposes `/__mock/*` control endpoints for resets, request logs, business rules, ACLs,
-fault injection and synthetic scale tables.
+| Suite | Location |
+|---|---|
+| Pure logic, property tests (Catch2) | `test/cpp/` |
+| SQL against the mock | `test/sql/mock/` |
+| End-user stories | `test/sql/stories/` |
+| API assumptions, mock and real instance | `mock/contract/` |
+| ServiceNow mock (Flask + DuckDB) | `mock/` |
 
 ## License
 
-Business Source License 1.1 — see [LICENSE](LICENSE).
+Business Source License 1.1, see [LICENSE](LICENSE).
