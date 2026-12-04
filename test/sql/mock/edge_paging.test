@@ -1,0 +1,133 @@
+# name: test/sql/mock/edge_paging.test
+# description: no row is lost or repeated at page boundaries, under an instance limit cap, or behind row ACLs
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_0", "rows": 0}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_1", "rows": 1}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_999", "rows": 999}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_1000", "rows": 1000}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_1001", "rows": 1001}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_2000", "rows": 2000}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_0;
+----
+0	0
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_1;
+----
+1	1
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_999;
+----
+999	999
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_1000;
+----
+1000	1000
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_1001;
+----
+1001	1001
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_2000;
+----
+2000	2000
+
+foreach page 1 7 10000 50000
+
+statement ok
+SET servicenow_page_size = ${page};
+
+query III
+SELECT count(*), count(DISTINCT sys_id), count(*) FILTER (active) FROM sn.incident;
+----
+60	60	30
+
+endloop
+
+statement ok
+RESET servicenow_page_size;
+
+# The instance caps sysparm_limit below the page size: a short page is not the end.
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 100}');
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_2000;
+----
+2000	2000
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 10000}');
+
+# Row-level ACLs hide records after the limit is applied: pages are short, some are empty.
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "u_synth_2000", "hide": "u_flag=true"}]');
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_2000;
+----
+1000	1000
+
+statement ok
+SET servicenow_page_size = 3;
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_2000;
+----
+1000	1000
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "u_synth_999", "hide": "u_valueISNOTEMPTY"}]');
+
+query I
+SELECT count(*) FROM sn.u_synth_999;
+----
+0
+
+# The metadata reads page the same way: a capped instance must not lose columns.
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 10}');
+
+statement ok
+ATTACH '' AS capped (TYPE servicenow, SECRET sn);
+
+query I
+SELECT count(*) = (SELECT count(*) FROM (DESCRIBE sn.incident)) AND count(*) > 30 FROM (DESCRIBE capped.incident);
+----
+true

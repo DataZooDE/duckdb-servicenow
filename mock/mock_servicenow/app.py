@@ -47,6 +47,7 @@ class Control:
     refresh: dict[str, tuple[str, str]] = field(default_factory=dict)  # token -> (client, user)
     rules: list[dict[str, Any]] = field(default_factory=list)
     acls: list[dict[str, Any]] = field(default_factory=list)
+    row_acls: list[dict[str, Any]] = field(default_factory=list)  # {table, hide: encoded query}
     faults: list[dict[str, Any]] = field(default_factory=list)
     log: list[dict[str, Any]] = field(default_factory=list)
 
@@ -169,6 +170,17 @@ def create_app() -> Flask:
             if store.count(table, f"sys_id = ? AND ({cq.where})", [sys_id, *cq.params]):
                 raise Abort(envelope(403, "Operation Failed", r.get("message", "Rejected by business rule")))
 
+    def visible(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Row-level read ACLs act after the limit: a page can come back short, or empty, mid-table."""
+        for a in ctl.row_acls:
+            if rows and a["table"] in registry.ancestors(table):
+                cq = compile_query(table, a["hide"])
+                ids = [r["sys_id"] for r in rows]
+                hidden = {r["sys_id"] for r in store.select(
+                    table, f"sys_id IN ({', '.join('?' for _ in ids)}) AND ({cq.where})", [*ids, *cq.params])}
+                rows = [r for r in rows if r["sys_id"] not in hidden]
+        return rows
+
     def renderer(table: str) -> Renderer:
         fields = request.args.get("sysparm_fields")
         return Renderer(
@@ -225,7 +237,7 @@ def create_app() -> Flask:
         except ValueError:
             return envelope(400, "Invalid sysparm_limit or sysparm_offset")
         rows = store.select(table, cq.where, cq.params, cq.order_sql(), limit, offset)
-        resp = jsonify({"result": renderer(table).render(rows)})
+        resp = jsonify({"result": renderer(table).render(visible(table, rows))})
         total = None if _truthy(request.args.get("sysparm_no_count")) else store.count(table, cq.where, cq.params)
         if total is not None:
             resp.headers["X-Total-Count"] = str(total)
@@ -396,6 +408,18 @@ def create_app() -> Flask:
     @app.post("/__mock/acls")
     def mock_acls() -> Response:
         ctl.acls = list(request.get_json() or [])
+        return jsonify({"ok": True})
+
+    @app.post("/__mock/row_acls")
+    def mock_row_acls() -> Response:
+        ctl.row_acls = list(request.get_json() or [])
+        return jsonify({"ok": True})
+
+    @app.post("/__mock/field")
+    def mock_field() -> Response:
+        """A platform owner adds a field to a table: {table, name, internal_type}."""
+        spec = request.get_json() or {}
+        store.add_field(spec["table"], registry.Field(spec["name"], spec.get("internal_type", "string"), spec["name"]))
         return jsonify({"ok": True})
 
     @app.post("/__mock/faults")

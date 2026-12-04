@@ -1,0 +1,52 @@
+#include "sn_paging.hpp"
+
+namespace duckdb {
+namespace servicenow {
+
+int64_t NextOffset(const std::string &link) {
+	auto rel = link.find("rel=\"next\"");
+	if (rel == std::string::npos) {
+		return -1;
+	}
+	auto open = link.rfind('<', rel);
+	auto close = link.rfind('>', rel);
+	if (open == std::string::npos || close == std::string::npos || close < open) {
+		return -1;
+	}
+	static const std::string kKey = "sysparm_offset=";
+	auto key = link.find(kKey, open);
+	if (key == std::string::npos || key > close) {
+		return -1;
+	}
+	int64_t offset = 0;
+	auto i = key + kKey.size(), start = i;
+	for (; i < close && i - start < 16 && link[i] >= '0' && link[i] <= '9'; i++) {
+		offset = offset * 10 + (link[i] - '0');
+	}
+	return i == start || i - start > 15 ? -1 : offset;
+}
+
+bool PageCursor::Advance(uint64_t rows, uint64_t page_size, const std::string &page_last, const std::string &link) {
+	const auto next = NextOffset(link);
+	if (rows == 0) {
+		if (next > offset) {
+			offset = next; // every row of this page is hidden from the user
+		} else {
+			done = true;
+		}
+		return true;
+	}
+	done = rows < page_size && !link.empty() && next < 0;
+	if (done) {
+		return true;
+	}
+	if (page_last.empty()) {
+		return false;
+	}
+	last_sys_id = page_last;
+	offset = 0;
+	return true;
+}
+
+} // namespace servicenow
+} // namespace duckdb

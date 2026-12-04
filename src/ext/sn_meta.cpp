@@ -1,4 +1,5 @@
 #include "sn_meta.hpp"
+#include "sn_paging.hpp"
 #include "sn_url.hpp"
 
 #include "yyjson.hpp"
@@ -100,24 +101,28 @@ string JoinIn(const vector<string> &names) {
 vector<std::map<string, string>> FetchAll(SnClient &client, const string &table, const string &query,
                                           const string &fields) {
 	vector<std::map<string, string>> rows;
-	string last;
+	PageCursor cursor;
 	const string path = TablePath(table);
-	while (true) {
+	while (!cursor.done) {
 		string q = query;
-		if (!last.empty()) {
-			q += (q.empty() ? "" : "^") + string("sys_id>") + last;
+		if (!cursor.last_sys_id.empty()) {
+			q += (q.empty() ? "" : "^") + string("sys_id>") + cursor.last_sys_id;
 		}
 		q += (q.empty() ? "" : "^") + string("ORDERBYsys_id");
-		auto r = client.Get(path, {{"sysparm_query", q},
-		                           {"sysparm_fields", fields + ",sys_id"},
-		                           {"sysparm_limit", std::to_string(kPage)},
-		                           {"sysparm_display_value", "false"},
-		                           {"sysparm_exclude_reference_link", "true"},
-		                           {"sysparm_no_count", "true"},
-		                           {"sysparm_suppress_pagination_header", "true"}});
+		QueryParams params = {{"sysparm_query", q},
+		                      {"sysparm_fields", fields + ",sys_id"},
+		                      {"sysparm_limit", std::to_string(kPage)},
+		                      {"sysparm_display_value", "false"},
+		                      {"sysparm_exclude_reference_link", "true"},
+		                      {"sysparm_no_count", "true"}};
+		if (cursor.offset > 0) {
+			params.emplace_back("sysparm_offset", std::to_string(cursor.offset));
+		}
+		auto r = client.Get(path, params);
 		yyjson_val *result;
 		auto doc = ParseResult(r, "GET " + path, result);
 		idx_t n = 0;
+		string last;
 		size_t idx, max;
 		yyjson_val *row;
 		yyjson_arr_foreach(result, idx, max, row) {
@@ -132,10 +137,12 @@ vector<std::map<string, string>> FetchAll(SnClient &client, const string &table,
 			n++;
 		}
 		yyjson_doc_free(doc);
-		if (n < kPage || last.empty()) {
-			return rows;
+		if (!cursor.Advance(n, kPage, last, r.Header("link"))) {
+			throw IOException("ServiceNow: cannot read all of " + table +
+			                  ": its records carry no sys_id to page by (may the user read the sys_id field?)");
 		}
 	}
+	return rows;
 }
 
 void MetadataCache::FetchObjects(SnClient &client, const string &query) {

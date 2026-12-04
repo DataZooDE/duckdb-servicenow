@@ -14,6 +14,8 @@ endif
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 # `make test` must run every offline layer, not just the SQL suite.
+# The 1.5 ci-tools make `test` depend on test_release first, which does not build.
+test_release: release
 .PHONY: test
 test: check_scripts unit_test test_release mock_test mock_contract test_mock test_stories test_readme
 

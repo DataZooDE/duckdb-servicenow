@@ -173,3 +173,26 @@ def test_keyset_paging_visits_every_row_once(records):
         seen += [r["sys_id"] for r in page]
         last = seen[-1]
     assert seen == ids
+
+
+@pytest.mark.assumption("A-12")
+def test_link_header_tells_whether_a_page_is_the_last(records):
+    """Without a count, rel=next must be present whenever rows follow: the scan ends on its absence."""
+    for i in range(5):
+        records.create(short_description=f"row {i}")
+
+    def link(limit):
+        r = records.client.get("/api/now/table/incident", params={
+            "sysparm_query": f"correlation_id={records.tag}^ORDERBYsys_id", "sysparm_fields": "sys_id",
+            "sysparm_limit": limit, "sysparm_no_count": "true"})
+        return r.headers.get("Link", "")
+    assert 'rel="next"' in link(2)
+    short = link(50)  # an absent header is fine: the scan then reads until an empty page
+    assert short == "" or 'rel="next"' not in short
+
+
+@pytest.mark.assumption("A-1")
+def test_limit_above_the_instance_maximum(client, observe):
+    r = client.get("/api/now/table/sys_dictionary", params={
+        "sysparm_limit": 10001, "sysparm_fields": "sys_id", "sysparm_no_count": "true"})
+    observe("A-1.limit_10001_is_accepted", r.status_code == 200)

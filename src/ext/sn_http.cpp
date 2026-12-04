@@ -112,7 +112,8 @@ HttpResponse Convert(const duckdb_httplib_openssl::Result &res) {
 		for (auto &ch : name) {
 			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 		}
-		r.headers[name] = h.second;
+		auto &slot = r.headers[name]; // a repeated header (Link) is one comma-separated list
+		slot += (slot.empty() ? "" : ",") + h.second;
 	}
 	return r;
 }

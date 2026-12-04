@@ -146,3 +146,20 @@ def test_sys_choice_lists_values(client):
 def test_display_field_marked_in_dictionary(client):
     rows = client.get(f"{T}/sys_dictionary", params={"sysparm_query": "name=sys_user^display=true"}).json()["result"]
     assert [r["element"] for r in rows] == ["name"]
+
+
+def test_row_acls_shorten_pages_but_keep_the_next_link(client):
+    """The limit counts hidden rows, so a page can be empty while more readable records follow."""
+    client.post("/__mock/row_acls", json=[{"table": "incident", "hide": "active=true"}])
+    params = {"sysparm_query": "ORDERBYDESCactive", "sysparm_fields": "sys_id,active", "sysparm_limit": 5,
+              "sysparm_no_count": "true"}
+    r = client.get("/api/now/table/incident", params=params)
+    assert r.json()["result"] == [] and 'rel="next"' in r.headers["Link"]
+
+
+def test_a_field_can_be_added_at_runtime_and_reset_removes_it(client, base_url):
+    client.post("/__mock/field", json={"table": "incident", "name": "u_new", "internal_type": "integer"})
+    q = {"sysparm_query": "name=incident^element=u_new", "sysparm_fields": "element"}
+    assert len(client.get("/api/now/table/sys_dictionary", params=q).json()["result"]) == 1
+    client.post("/__mock/reset")
+    assert client.get("/api/now/table/sys_dictionary", params=q).json()["result"] == []

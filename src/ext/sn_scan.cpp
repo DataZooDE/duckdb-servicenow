@@ -1,6 +1,7 @@
 #include "sn_scan.hpp"
 #include "sn_http.hpp"
 #include "sn_meta.hpp"
+#include "sn_paging.hpp"
 #include "sn_pushdown.hpp"
 #include "sn_types.hpp"
 #include "sn_url.hpp"
@@ -85,8 +86,7 @@ struct ScanState : public GlobalTableFunctionState {
 	DisplayMode mode = DisplayMode::RAW;
 
 	mutex lock;
-	string last_sys_id;
-	bool done = false;
+	PageCursor cursor;
 	yyjson_doc *doc = nullptr;
 	vector<yyjson_val *> rows;
 	idx_t pos = 0;
@@ -262,20 +262,23 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	state.rows.clear();
 	state.pos = 0;
 	string q = bind.pushed_query.empty() ? string() : bind.pushed_query + "^";
-	if (!state.last_sys_id.empty()) {
-		q += "sys_id>" + state.last_sys_id + "^";
+	if (!state.cursor.last_sys_id.empty()) {
+		q += "sys_id>" + state.cursor.last_sys_id + "^";
 	}
 	q += "ORDERBYsys_id";
 	auto path = TablePath(bind.schema.name);
-	auto r = state.client->Get(path, {{"sysparm_query", q},
-	                                  {"sysparm_fields", state.fields},
-	                                  {"sysparm_limit", std::to_string(bind.page_size)},
-	                                  {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
-	                                                           : state.mode == DisplayMode::DISPLAY ? "true"
-	                                                                                                : "false"},
-	                                  {"sysparm_exclude_reference_link", "true"},
-	                                  {"sysparm_no_count", "true"},
-	                                  {"sysparm_suppress_pagination_header", "true"}});
+	QueryParams params = {{"sysparm_query", q},
+	                      {"sysparm_fields", state.fields},
+	                      {"sysparm_limit", std::to_string(bind.page_size)},
+	                      {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
+	                                                : state.mode == DisplayMode::DISPLAY ? "true"
+	                                                                                     : "false"},
+	                      {"sysparm_exclude_reference_link", "true"},
+	                      {"sysparm_no_count", "true"}}; // the Link header stays: it tells whether a short page is the end
+	if (state.cursor.offset > 0) {
+		params.emplace_back("sysparm_offset", std::to_string(state.cursor.offset));
+	}
+	auto r = state.client->Get(path, params);
 	state.doc = yyjson_read(r.body.data(), r.body.size(), 0);
 	auto result = state.doc ? yyjson_obj_get(yyjson_doc_get_root(state.doc), "result") : nullptr;
 	if (!result || !yyjson_is_arr(result)) {
@@ -286,15 +289,17 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	yyjson_arr_foreach(result, idx, max, row) {
 		state.rows.push_back(row);
 	}
+	string last;
 	if (!state.rows.empty()) {
 		auto id = yyjson_obj_get(state.rows.back(), "sys_id");
 		if (state.mode == DisplayMode::ALL && id && yyjson_is_obj(id)) {
 			id = yyjson_obj_get(id, "value");
 		}
-		state.last_sys_id = Text(id);
+		last = Text(id);
 	}
-	if (state.rows.size() < bind.page_size || state.last_sys_id.empty()) {
-		state.done = true;
+	if (!state.cursor.Advance(state.rows.size(), bind.page_size, last, r.Header("link"))) {
+		throw IOException("ServiceNow: cannot read all of " + bind.schema.name +
+		                  ": its records carry no sys_id to page by (may the user read the sys_id field?)");
 	}
 }
 
@@ -347,7 +352,7 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 	idx_t out = 0;
 	while (out < STANDARD_VECTOR_SIZE) {
 		if (state.pos >= state.rows.size()) {
-			if (state.done) {
+			if (state.cursor.done) {
 				break;
 			}
 			FetchPage(context, bind, state);

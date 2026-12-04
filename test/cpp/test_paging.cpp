@@ -1,0 +1,69 @@
+#include <catch2/catch_test_macros.hpp>
+#include "sn_paging.hpp"
+
+using namespace duckdb::servicenow;
+
+static const std::string kNext = "<https://x/api/now/table/t?sysparm_limit=100&sysparm_offset=0>;rel=\"first\","
+                                 "<https://x/api/now/table/t?sysparm_query=a%2Cb&sysparm_offset=100&sysparm_limit=100>;rel=\"next\","
+                                 "<https://x/api/now/table/t?sysparm_offset=900>;rel=\"last\"";
+static const std::string kLast = "<https://x/api/now/table/t?sysparm_offset=0>;rel=\"first\",<https://x/t?sysparm_offset=900>;rel=\"last\"";
+
+TEST_CASE("NextOffset reads the next link only", "[paging]") {
+	CHECK(NextOffset(kNext) == 100);
+	CHECK(NextOffset(kLast) == -1);
+	CHECK(NextOffset("") == -1);
+	CHECK(NextOffset("<https://x?sysparm_offset=7>; rel=\"next\"") == 7);
+	CHECK(NextOffset("<https://x?sysparm_offset=>;rel=\"next\"") == -1);
+	CHECK(NextOffset("<https://x?sysparm_offset=99999999999999999999>;rel=\"next\"") == -1);
+	CHECK(NextOffset("garbage rel=\"next\"") == -1);
+}
+
+TEST_CASE("a full page always continues", "[paging]") {
+	PageCursor c;
+	CHECK(c.Advance(100, 100, "aa", kLast));
+	CHECK_FALSE(c.done);
+	CHECK(c.last_sys_id == "aa");
+}
+
+TEST_CASE("a short page ends the scan only when the instance names no next page", "[paging]") {
+	PageCursor capped;
+	capped.Advance(100, 1000, "aa", kNext);
+	CHECK_FALSE(capped.done);
+	PageCursor last;
+	last.Advance(5, 1000, "aa", kLast);
+	CHECK(last.done);
+	PageCursor silent; // no Link header: only an empty page proves the end
+	silent.Advance(5, 1000, "aa", "");
+	CHECK_FALSE(silent.done);
+	silent.Advance(0, 1000, "", "");
+	CHECK(silent.done);
+}
+
+TEST_CASE("pages whose rows are all hidden are stepped over, then keyset paging resumes", "[paging]") {
+	PageCursor c;
+	c.last_sys_id = "aa";
+	CHECK(c.Advance(0, 100, "", kNext));
+	CHECK_FALSE(c.done);
+	CHECK(c.offset == 100);
+	CHECK(c.last_sys_id == "aa");
+	CHECK(c.Advance(0, 100, "", "<https://x?sysparm_offset=200>;rel=\"next\""));
+	CHECK(c.offset == 200);
+	CHECK(c.Advance(3, 100, "bb", kNext));
+	CHECK(c.offset == 0);
+	CHECK(c.last_sys_id == "bb");
+}
+
+TEST_CASE("a next link that does not move forward cannot loop forever", "[paging]") {
+	PageCursor c;
+	c.offset = 100;
+	c.Advance(0, 100, "", kNext);
+	CHECK(c.done);
+}
+
+TEST_CASE("rows without a sys_id cannot be continued", "[paging]") {
+	PageCursor c;
+	CHECK_FALSE(c.Advance(100, 100, "", kNext));
+	PageCursor last;
+	CHECK(last.Advance(5, 100, "", kLast));
+	CHECK(last.done);
+}

@@ -40,6 +40,7 @@ class Store:
         self.lock = threading.RLock()
         self.con: duckdb.DuckDBPyConnection | None = None
         self._snapshot: list[str] = []
+        self._added: list[tuple[str, registry.Field]] = []
         self.reset()
 
     # ---------------------------------------------------------------- setup
@@ -50,6 +51,9 @@ class Store:
         with self.lock:
             for name in [n for n in registry.TABLES if n.startswith("u_synth_")]:
                 del registry.TABLES[name]
+            for table, f in self._added:
+                registry.TABLES[table].fields.remove(f)
+            self._added.clear()
             if self.con is not None and seed and self._snapshot:
                 tables = [r[0] for r in self.con.execute(
                     "SELECT table_name FROM duckdb_tables() WHERE database_name = 'memory'").fetchall()]
@@ -86,6 +90,17 @@ class Store:
         with self.lock:
             self._create_physical(table.name)
             self.register_metadata(table.name)
+
+    def add_field(self, table: str, f: registry.Field) -> None:
+        with self.lock:
+            self.con.execute(f"ALTER TABLE {q(registry.physical_table(table))} "
+                             f"ADD COLUMN {q(f.name)} {registry.STORAGE[f.internal_type]}")
+            registry.TABLES[table].fields.append(f)
+            self._added.append((table, f))
+            self.insert("sys_dictionary", {
+                "name": table, "element": f.name, "column_label": f.label, "internal_type": f.internal_type,
+                "max_length": f.max_length, "read_only": False, "mandatory": False, "display": False, "active": True,
+            }, user="system")
 
     def register_metadata(self, name: str) -> None:
         t = registry.TABLES[name]
