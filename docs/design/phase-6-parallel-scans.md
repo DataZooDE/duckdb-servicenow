@@ -94,5 +94,7 @@ One per instance and process, shared by all connections. Pure state machine with
 - **No `sys_created_on` fallback** (product owner): tables with unusual ids are read on one stream.
 - Direct vector writes are still open; the instance, not decoding, is the limit in every measurement so far.
 - **After review 5:** the slow-answer rule and the threshold use the time of the successful HTTP attempt only. A window that
-  comes from slow answers does not bind metadata; one from a 429 or 503 does, and ends after a minute without a scan. A
+  comes from slow answers does not bind metadata; one from a 429 or 503 does. A
   LIMIT directly above the scan stops the other streams once enough rows are handed out.
+- **Recovery:** a window grows by one stream after 50 successes or after a minute, whichever comes first, also while nothing runs.
+  Otherwise last night's throttle would slow down tonight's load.

@@ -442,7 +442,7 @@ Governor::Permit SnClient::Acquire(const string &method, const string &target, b
 
 void SnClient::ReportSlow() {
 	std::lock_guard<std::mutex> guard(governor->lock);
-	governor->governor.Slow(last_permit);
+	governor->governor.Slow(last_permit, NowMs());
 }
 
 void SnClient::Sleep(long ms) {

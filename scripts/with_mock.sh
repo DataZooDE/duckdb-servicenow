@@ -14,4 +14,7 @@ for _ in $(seq 1 100); do
 done
 curl --noproxy "*" -sf -X POST "http://127.0.0.1:$PORT/__mock/reset" >/dev/null || { cat "$LOG"; echo "mock did not start"; exit 1; }
 export SERVICENOW_MOCK_URL="http://127.0.0.1:$PORT"
+# The same mock under another name. Throttling is remembered per instance URL and process, so a test that counts streams must
+# not share the URL with tests that provoke a 429.
+export SERVICENOW_MOCK_URL2="http://localhost:$PORT"
 "$@"

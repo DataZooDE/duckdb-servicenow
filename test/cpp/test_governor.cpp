@@ -243,15 +243,15 @@ TEST_CASE("slow answers halve the streams without a pause, once per burst", "[go
 	for (auto &p : held) {
 		g.Release(p, Outcome::SUCCESS, 100);
 	}
-	g.Slow(held[0]);
+	g.Slow(held[0], 0);
 	CHECK(g.Limit() == 4);
-	g.Slow(held[1]); // sent before that cut
+	g.Slow(held[1], 0); // sent before that cut
 	CHECK(g.Limit() == 4);
 	auto next = Fill(g, 100); // no pause
 	REQUIRE(next.size() == 4);
 	for (int i = 0; i < 10; i++) {
 		Governor::Permit p = next[0];
-		g.Slow(p);
+		g.Slow(p, 0);
 	}
 	CHECK(g.Limit() == 2);
 	for (auto &p : next) {
@@ -307,10 +307,38 @@ TEST_CASE("metadata does not wait for scans after slow answers", "[governor]") {
 	g.AddScan(2);
 	auto held = Fill(g, 0);
 	REQUIRE(held.size() == 2);
-	g.Slow(held[0]);
+	g.Slow(held[0], 0);
 	REQUIRE(g.Limit() == 1);
 	Governor::Permit p;
 	int64_t wait;
 	CHECK_FALSE(g.TryAcquire(0, p, wait));
 	CHECK(g.TryAcquire(0, p, wait, true));
+}
+
+TEST_CASE("last night's throttle does not slow down tonight's load", "[governor]") {
+	constexpr int64_t kHour = 3600000;
+	Governor g;
+	g.AddScan(4);
+	auto held = Fill(g, 0);
+	for (auto &p : held) {
+		g.Release(p, Outcome::THROTTLED, 0, 0);
+	}
+	REQUIRE(g.Limit() == 2);
+	g.RemoveScan(4);
+	g.AddScan(4); // registered before its first request
+	CHECK(Fill(g, kHour).size() == 4);
+}
+
+TEST_CASE("a throttled scan gets its streams back by time as well, one a minute", "[governor]") {
+	Governor g;
+	g.AddScan(4);
+	for (auto &p : Fill(g, 0)) {
+		g.Release(p, Outcome::THROTTLED, 0, 0);
+	}
+	auto held = Fill(g, 59000);
+	REQUIRE(held.size() == 2);
+	auto more = Fill(g, 61000);
+	CHECK(more.size() == 1);
+	CHECK(Fill(g, 62000).empty());
+	CHECK(Fill(g, 121000).size() == 1);
 }

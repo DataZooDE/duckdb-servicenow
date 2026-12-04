@@ -25,7 +25,7 @@ public:
 	void Release(const Permit &permit, Outcome outcome, int64_t now, int64_t retry_after_ms = -1);
 
 	//! The answer to this request took much longer than earlier ones: half the streams, without a pause.
-	void Slow(const Permit &permit);
+	void Slow(const Permit &permit, int64_t now);
 
 	//! 0 until the first throttle, and again once it has grown past every scan's ceiling.
 	uint32_t Window() const {
@@ -44,7 +44,10 @@ private:
 	uint32_t throttles = 0; // in a row, for the backoff without Retry-After
 	uint64_t epoch = 0;     // raised by every cut
 	bool throttled = false; // the window comes from a 429 or 503, not from slow answers
-	int64_t cut_at = 0;
+	int64_t changed_at = 0; // the window, for its recovery by time
+
+	//! One more stream, or no window any more.
+	void Grow(int64_t now);
 	int64_t not_before = INT64_MIN;
 };
 

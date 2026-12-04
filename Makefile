@@ -11,6 +11,11 @@ DUCKDB_VERSION := $(shell git -C $(PROJ_DIR)duckdb describe --tags --exact-match
 export DUCKDB_VERSION
 endif
 
+# One compilation per 3 GB of memory: GitHub's small runners were killed half-way with one per core and two more.
+ifeq ($(shell uname -s),Linux)
+export CMAKE_BUILD_PARALLEL_LEVEL ?= $(shell python3 $(PROJ_DIR)scripts/build_jobs.py 2>/dev/null || echo 2)
+endif
+
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 # `make test` must run every offline layer, not just the SQL suite.

@@ -9,7 +9,7 @@ namespace {
 constexpr uint32_t kSuccessesPerStream = 50;
 constexpr int64_t kFirstPause = 500;
 constexpr int64_t kLongestPause = 30000;
-constexpr int64_t kForget = 60000; // a throttle is old news when no scan has run since
+constexpr int64_t kGrowMs = 60000; // a window grows by one this often, also without requests: a throttle gets old
 constexpr int64_t kRecheck = 20; // all permits are out: one comes back any moment
 } // namespace
 
@@ -34,9 +34,8 @@ bool Governor::TryAcquire(int64_t now, Permit &permit, int64_t &wait_ms, bool sm
 		wait_ms = not_before - now;
 		return false;
 	}
-	if (window != 0 && scans.empty() && now - cut_at >= kForget) {
-		window = 0;
-		throttled = false;
+	while (window != 0 && now - changed_at >= kGrowMs) {
+		Grow(changed_at + kGrowMs);
 	}
 	if (in_flight >= Limit() && !(small && !throttled)) {
 		wait_ms = kRecheck;
@@ -47,11 +46,22 @@ bool Governor::TryAcquire(int64_t now, Permit &permit, int64_t &wait_ms, bool sm
 	return true;
 }
 
-void Governor::Slow(const Permit &permit) {
+void Governor::Grow(int64_t now) {
+	window++;
+	successes = 0;
+	changed_at = now;
+	if (window >= (scans.empty() ? 2 : std::max<uint32_t>(2, *scans.rbegin()))) {
+		window = 0; // back to what the scans ask for
+		throttled = false;
+	}
+}
+
+void Governor::Slow(const Permit &permit, int64_t now) {
 	if (permit.epoch != epoch || Limit() < 2) {
 		return;
 	}
 	window = Limit() / 2;
+	changed_at = now;
 	epoch++;
 	successes = 0;
 }
@@ -66,7 +76,7 @@ void Governor::Release(const Permit &permit, Outcome outcome, int64_t now, int64
 			successes = 0;
 			throttles++;
 			throttled = true;
-			cut_at = now;
+			changed_at = now;
 		}
 		// also an answer from before the cut may name a longer pause; it never shortens one
 		int64_t pause = retry_after_ms;
@@ -85,12 +95,7 @@ void Governor::Release(const Permit &permit, Outcome outcome, int64_t now, int64
 	}
 	throttles = 0;
 	if (window != 0 && ++successes >= kSuccessesPerStream) {
-		successes = 0;
-		window++;
-		if (window >= (scans.empty() ? 2 : std::max<uint32_t>(2, *scans.rbegin()))) {
-			window = 0; // back to what the scans ask for
-			throttled = false;
-		}
+		Grow(now);
 	}
 }
 
