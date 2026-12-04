@@ -1,0 +1,62 @@
+# name: test/sql/mock/plan_sharing.test
+# description: two scans are never merged into one, and a CTE can be used twice (crew F1, F2)
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO requested(tbl) AS (
+SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl);
+
+foreach push true false
+
+statement ok
+SET servicenow_pushdown = ${push};
+
+query II rowsort
+SELECT 'one', max(sys_mod_count) FROM sn.incident WHERE sys_mod_count = 1 UNION ALL SELECT 'five', max(sys_mod_count) FROM sn.incident WHERE sys_mod_count = 5;
+----
+five	5
+one	1
+
+query II rowsort
+SELECT 'problem', max(number)[1:3] FROM sn.problem UNION ALL SELECT 'incident', max(number)[1:3] FROM sn.incident;
+----
+incident	INC
+problem	PRB
+
+query II rowsort
+SELECT 'p', sum(h)::HUGEINT IS NOT NULL FROM (SELECT count(*) AS h FROM sn.problem WHERE active GROUP BY sys_mod_count) UNION ALL
+SELECT 'i', sum(h) = (SELECT count(*) FROM sn.incident WHERE active) FROM (SELECT count(*) AS h FROM sn.incident WHERE active GROUP BY sys_mod_count);
+----
+i	true
+p	true
+
+endloop
+
+query I
+SELECT count(*) FROM (WITH t AS (SELECT number, sys_id FROM sn.incident) SELECT * FROM t a JOIN t b USING (sys_id) LIMIT 10);
+----
+10
+
+query I
+WITH t AS MATERIALIZED (SELECT * FROM sn.incident WHERE active) SELECT (SELECT count(*) FROM t) = (SELECT count(*) FROM t WHERE number IS NOT NULL);
+----
+true

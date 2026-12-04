@@ -27,18 +27,21 @@ def test_date_time_round_trip(records, wire):
 
 
 @pytest.mark.assumption("A-6")
-def test_date_time_literals_in_queries_are_utc(records, client, observe):
+def test_date_time_literals_in_queries_are_utc(records, observe, target):
     """Pushed as EXACT: a literal must mean the same instant as the stored wire value."""
     sys_id = records.create(short_description="dt", opened_at="2026-07-01 12:00:00")
     cell = records.query(f"sys_id={sys_id}", "opened_at", sysparm_display_value="all")[0]["opened_at"]
     # a user in UTC cannot tell UTC literals from user-time literals
-    observe("env.test_user_is_not_utc", "12:00:00" not in cell["display_value"])
+    not_utc = "12:00:00" not in cell["display_value"]
+    observe("env.test_user_is_not_utc", not_utc)
     assert records.match("opened_at=2026-07-01 12:00:00") == {sys_id}
     assert records.match("opened_at>=2026-07-01 12:00:00") == {sys_id}
     assert records.match("opened_at<=2026-07-01 12:00:00") == {sys_id}
     assert records.match("opened_at>2026-07-01 12:00:00") == set()
     assert records.match("opened_at<2026-07-01 12:00:00") == set()
     assert records.match("opened_at>2026-07-01 11:59:59") == {sys_id}
+    if target == "pdi" and not not_utc:
+        pytest.skip("INCONCLUSIVE: the PDI user's time zone is UTC; set it to Europe/Berlin and run again")
 
 
 # --- A-9: string comparison ----------------------------------------------------------------------
@@ -108,21 +111,38 @@ def test_not_equal_is_a_superset_and_empties(records, observe):
 
 
 @pytest.mark.assumption("A-10")
-def test_boolean_equality_never_returns_empty_values(records):
-    """active = false is pushed as EXACT, so no row with an empty wire value may match."""
+def test_boolean_equality(records, observe):
+    """active = true is pushed as EXACT; active = false only as SUPERSET because of empty values."""
     on = records.create(short_description="t", active="true")
-    for q in ("active=true", "active=false"):
-        rows = records.query(q, "sys_id,active")
-        want = q.split("=")[1]
-        assert all(r["active"] == want for r in rows), f"{q} returned another wire value"
-    assert on in records.match("active=true")
+    off = records.create(short_description="f", active="false")
+    raws = {r["sys_id"]: r["active"] for r in records.query("", "sys_id,active")}
+    assert raws == {on: "true", off: "false"}, "the records did not keep their values: the check would be vacuous"
+    assert records.match("active=true") == {on}
+    assert records.match("active=false") >= {off}
+    observe("A-10.boolean_false_is_exact", records.match("active=false") == {off})
 
 
 @pytest.mark.assumption("A-10")
-def test_integer_comparisons_never_return_empty_values(records, client):
-    r = client.get("/api/now/table/sys_dictionary", params={
-        "sysparm_query": "max_length<10", "sysparm_fields": "max_length", "sysparm_limit": 500})
-    assert all(x["max_length"] != "" and int(x["max_length"]) < 10 for x in r.json()["result"])
+def test_empty_booleans_and_integers(client, observe):
+    """Out-of-the-box metadata has rows with empty values; none may match a pushed comparison."""
+    def rows(table, query, field):
+        r = client.get(f"/api/now/table/{table}", params={
+            "sysparm_query": query, "sysparm_fields": field, "sysparm_limit": 1000})
+        assert r.status_code == 200
+        return [x[field] for x in r.json()["result"]]
+    for op, keep in {"=": lambda v: v == 40, "<": lambda v: v < 40, "<=": lambda v: v <= 40, ">": lambda v: v > 40,
+                     ">=": lambda v: v >= 40}.items():
+        got = rows("sys_dictionary", f"name=incident^ORname=task^max_length{op}40", "max_length")
+        everything = rows("sys_dictionary", "name=incident^ORname=task", "max_length")
+        assert sorted(got) == sorted(v for v in everything if v != "" and keep(int(v))), op
+    falses = rows("sys_dictionary", "name=incident^ORname=task^mandatory=false", "mandatory")
+    observe("A-10.empty_boolean_matches_false", "" in falses)
+
+
+@pytest.mark.assumption("A-6")
+def test_date_comparisons(client):
+    """glide_date against a literal: the table and field exist out of the box and on the mock."""
+    pytest.skip("NOT VERIFIED: no out-of-the-box incident field is a glide_date; DATE is pushed as SUPERSET")
 
 
 # --- A-11: no escaping -----------------------------------------------------------------------------
@@ -149,6 +169,21 @@ def test_literals_the_instance_interprets(records, observe):
     observe("A-11.NULL_literal_matches_the_text", null in records.match("short_description=NULL"))
     observe("A-11.javascript_literal_matches_the_text",
             script in records.match("short_description=javascript:gs.beginningOfToday()"))
+
+
+@pytest.mark.assumption("A-11")
+def test_characters_with_a_possible_meaning(records, observe):
+    """% and _ are sent; edge spaces and backslashes are not until this has run against an instance."""
+    values = {"percent": "100% sure", "underscore": "a_b", "backslash": "c:\\temp", "trailing": "tail ", "leading": " head"}
+    ids = {k: records.create(short_description=v) for k, v in values.items()}
+    stored = {r["sys_id"]: r["short_description"] for r in records.query("", "sys_id,short_description")}
+    for name in ("percent", "underscore"):
+        for op in ("=", "IN", "LIKE", "STARTSWITH"):
+            assert ids[name] in records.match(f"short_description{op}{values[name]}"), f"{name} {op}"
+    for name in ("backslash", "trailing", "leading"):
+        observe(f"A-11.{name}_is_stored_verbatim", stored[ids[name]] == values[name])
+        for op in ("=", "IN", "LIKE"):
+            observe(f"A-11.{name}_matches_{op}", ids[name] in records.match(f"short_description{op}{values[name]}"))
 
 
 # --- A-5 / A-12: combinators and keyset order -------------------------------------------------------

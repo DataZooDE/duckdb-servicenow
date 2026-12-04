@@ -12,6 +12,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/catalog/similar_catalog_entry.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -141,6 +142,41 @@ public:
 		return table ? optional_ptr<CatalogEntry>(table.get()) : nullptr;
 	}
 
+	//! "Did you mean ...?" after a typo, also one in a local table name: names only, read once. An instance
+	//! that does not answer must not replace DuckDB's own error.
+	SimilarCatalogEntry GetSimilarEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup) override {
+		SimilarCatalogEntry result;
+		if (lookup.GetCatalogType() != CatalogType::TABLE_ENTRY || !transaction.context) {
+			return result;
+		}
+		vector<string> names;
+		{
+			lock_guard<mutex> guard(lock);
+			names = known_names;
+		}
+		if (names.empty()) {
+			try {
+				SnClient client(*transaction.context, config.creds);
+				names = meta.List(client, config.include);
+			} catch (const InterruptException &) {
+				throw;
+			} catch (std::exception &) {
+				return result;
+			}
+			lock_guard<mutex> guard(lock);
+			known_names = names;
+		}
+		const auto wanted = string(lookup.GetEntryName());
+		for (auto &name : names) {
+			auto score = StringUtil::SimilarityRating(name, wanted);
+			if (score > result.score) {
+				result.score = score;
+				result.name = decltype(result.name)(name);
+			}
+		}
+		return result;
+	}
+
 	optional_ptr<SnTable> Table(ClientContext &context, const string &name) {
 		{
 			lock_guard<mutex> guard(lock);
@@ -164,6 +200,7 @@ public:
 		meta.Clear();
 		vector<string> dropped;
 		lock_guard<mutex> guard(lock);
+		known_names.clear();
 		for (auto it = tables.begin(); it != tables.end();) {
 			auto next = std::next(it);
 			if (name.empty() || it->first == name) {
@@ -246,10 +283,7 @@ private:
 		if (todo.empty()) {
 			return;
 		}
-		if (reload) {
-			meta.Clear();
-		}
-		auto schemas = meta.Load(client, todo);
+		auto schemas = meta.Load(client, todo, reload);
 		lock_guard<mutex> guard(lock);
 		for (auto &n : todo) { // a table that was dropped on the instance
 			auto it = tables.find(n);
@@ -279,6 +313,7 @@ private:
 	mutex lock;
 	std::map<string, unique_ptr<SnTable>> tables;
 	vector<unique_ptr<SnTable>> retired;
+	vector<string> known_names; // for GetSimilarEntry; dropped by Refresh
 };
 
 // --- Catalog ----------------------------------------------------------------------------------
@@ -415,11 +450,7 @@ bool IsDuckOption(const string &key) {
 }
 
 InstanceUrl ParsePath(const string &path, bool loopback) {
-	try {
-		return ParseInstance(path, loopback);
-	} catch (std::invalid_argument &) {
-		return ParseInstance("https://" + path, loopback);
-	}
+	return ParseInstance(path, loopback);
 }
 
 unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context, AttachedDatabase &db,
@@ -460,7 +491,7 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 		try {
 			wanted = ParsePath(info.path, AllowInsecureLoopback(context));
 		} catch (std::invalid_argument &e) {
-			throw BinderException(string("ATTACH '") + info.path + "': " + e.what());
+			throw BinderException(string("ATTACH path: ") + e.what());
 		}
 		if (wanted.base != instance.base) {
 			throw BinderException("ATTACH '" + info.path + "' does not match the instance of secret '" + secret +

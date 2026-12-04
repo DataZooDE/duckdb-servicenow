@@ -1,0 +1,107 @@
+# name: test/sql/mock/bad_responses.test
+# description: a 2xx with an error or an unexpected body is never taken for data (crew F4, F7)
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO requested(tbl) AS (
+SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl);
+
+statement ok
+SET servicenow_page_size = 20;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "skip": 1, "times": 1, "body": {"result": [], "error": {"message": "Transaction cancelled: maximum execution time exceeded", "detail": "Transaction cancelled"}, "status": "failure"}}]');
+
+statement ok
+DESCRIBE sn.incident;
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow answered GET /api/now/table/incident with an error after it had started: Transaction cancelled: maximum execution time exceeded (Transaction cancelled). Read less per request: a narrower filter or a smaller servicenow_page_size (now 20)
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "times": 1, "body": {"result": null}}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "times": 1, "body": {"result": {"a": 1}}}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "times": 1, "body": {"status": "failure"}}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "times": 1, "body": []}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "times": 1, "body": {}}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow
+
+# a malformed metadata answer is reported, and the cached table survives
+query I
+SELECT count(*) FROM sn.problem;
+----
+10
+
+statement ok
+SET servicenow_metadata_ttl = 0;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/sys_db_object", "times": 1, "body": {"result": null}}]');
+
+statement error
+SELECT count(*) FROM sn.problem;
+----
+ServiceNow: unexpected response to GET /api/now/table/sys_db_object (no JSON "result" array)
+
+query I
+SELECT count(*) FROM sn.problem;
+----
+10

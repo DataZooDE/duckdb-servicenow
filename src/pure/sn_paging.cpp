@@ -26,7 +26,7 @@ int64_t NextOffset(const std::string &link) {
 	return i == start || i - start > 15 ? -1 : offset;
 }
 
-bool PageCursor::Advance(uint64_t rows, uint64_t page_size, const std::string &page_last, const std::string &link) {
+PageStep PageCursor::Advance(uint64_t rows, uint64_t page_size, const std::string &page_last, const std::string &link) {
 	const auto next = NextOffset(link);
 	if (rows == 0) {
 		if (next > offset) {
@@ -34,18 +34,21 @@ bool PageCursor::Advance(uint64_t rows, uint64_t page_size, const std::string &p
 		} else {
 			done = true;
 		}
-		return true;
+		return PageStep::OK;
 	}
 	done = rows < page_size && !link.empty() && next < 0;
 	if (done) {
-		return true;
+		return PageStep::OK;
 	}
 	if (page_last.empty()) {
-		return false;
+		return PageStep::NO_SYS_ID;
+	}
+	if (page_last == last_sys_id) {
+		return PageStep::NO_PROGRESS;
 	}
 	last_sys_id = page_last;
 	offset = 0;
-	return true;
+	return PageStep::OK;
 }
 
 } // namespace servicenow

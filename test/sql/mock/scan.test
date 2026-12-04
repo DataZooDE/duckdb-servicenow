@@ -108,3 +108,19 @@ all
 
 statement ok
 DETACH sn;
+
+# a reference to a deleted record has a value but no display: NULL, whichever columns are read with it
+query I
+SELECT count(*) FROM sn.problem WHERE opened_by.display IS NULL;
+----
+1
+
+query II
+SELECT count(*), count(short_description) FROM sn.problem WHERE opened_by.display IS NULL;
+----
+1	1
+
+query III
+SELECT count(opened_by.display), count(opened_by.value), count(number) FROM sn.problem;
+----
+9	10	10

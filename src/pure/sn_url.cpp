@@ -17,6 +17,16 @@ static bool IsLoopback(const std::string &host) {
 	return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
 }
 
+//! " (got ...)" for an error text; nothing when the input may hold credentials. `host:text` without a
+//! numeric port can be user:password typed into the wrong place.
+std::string ShownInput(const std::string &input) {
+	auto authority = input.find("://");
+	auto colon = input.rfind(':');
+	bool odd_port = colon != std::string::npos && colon != authority &&
+	                input.find_first_not_of("0123456789/", colon + 1) != std::string::npos;
+	return odd_port || input.find_first_of("@?#") != std::string::npos ? std::string() : " (got " + input + ")";
+}
+
 InstanceUrl ParseInstance(const std::string &input, bool allow_insecure_loopback) {
 	if (input.empty()) {
 		throw std::invalid_argument("servicenow: INSTANCE is empty");
@@ -27,25 +37,24 @@ InstanceUrl ParseInstance(const std::string &input, bool allow_insecure_loopback
 	}
 	auto scheme_end = s.find("://");
 	if (scheme_end == std::string::npos) {
-		// bare instance name, e.g. dev12345
+		// a host name (acme.service-now.com[:port]) or a bare instance name (dev12345)
+		const bool host = s.find('.') != std::string::npos;
 		for (char c : s) {
-			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-') {
-				throw std::invalid_argument("servicenow: INSTANCE must be https://<host> or an instance name (got " +
-				                            input + ")");
+			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && !(host && (c == '.' || c == ':'))) {
+				throw std::invalid_argument("servicenow: INSTANCE must be https://<host> or an instance name" + ShownInput(input));
 			}
 		}
-		s = "https://" + Lower(s) + ".service-now.com";
+		s = "https://" + Lower(s) + (host ? "" : ".service-now.com");
 		scheme_end = 5;
 	}
 	auto scheme = Lower(s.substr(0, scheme_end));
 	auto rest = s.substr(scheme_end + 3);
 	if (scheme != "https" && scheme != "http") {
-		throw std::invalid_argument("servicenow: INSTANCE must use https:// (got " + input + ")");
+		throw std::invalid_argument("servicenow: INSTANCE must use https://" + ShownInput(input));
 	}
 	if (rest.find_first_of("/?#@") != std::string::npos) {
 		throw std::invalid_argument("servicenow: INSTANCE must be scheme://host[:port] without path, query or "
-		                            "credentials (got " +
-		                            input + ")");
+		                            "credentials" + ShownInput(input));
 	}
 	InstanceUrl u;
 	u.secure = scheme == "https";
@@ -57,20 +66,20 @@ InstanceUrl ParseInstance(const std::string &input, bool allow_insecure_loopback
 		auto port_str = rest.substr(colon + 1);
 		if (port_str.empty() || port_str.size() > 5 ||
 		    port_str.find_first_not_of("0123456789") != std::string::npos) {
-			throw std::invalid_argument("servicenow: invalid port in INSTANCE (got " + input + ")");
+			throw std::invalid_argument("servicenow: invalid port in INSTANCE" + ShownInput(input));
 		}
 		u.port = std::stoi(port_str);
 		if (u.port < 1 || u.port > 65535) {
-			throw std::invalid_argument("servicenow: invalid port in INSTANCE (got " + input + ")");
+			throw std::invalid_argument("servicenow: invalid port in INSTANCE" + ShownInput(input));
 		}
 	}
 	u.host = Lower(host);
 	if (u.host.empty()) {
-		throw std::invalid_argument("servicenow: INSTANCE has no host (got " + input + ")");
+		throw std::invalid_argument("servicenow: INSTANCE has no host" + ShownInput(input));
 	}
 	if (!u.secure) {
 		if (!IsLoopback(u.host)) {
-			throw std::invalid_argument("servicenow: INSTANCE must use https:// (got " + input + ")");
+			throw std::invalid_argument("servicenow: INSTANCE must use https://" + ShownInput(input));
 		}
 		if (!allow_insecure_loopback) {
 			throw std::invalid_argument(

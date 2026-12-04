@@ -20,7 +20,7 @@ TEST_CASE("NextOffset reads the next link only", "[paging]") {
 
 TEST_CASE("a full page always continues", "[paging]") {
 	PageCursor c;
-	CHECK(c.Advance(100, 100, "aa", kLast));
+	CHECK(PageStep::OK == c.Advance(100, 100, "aa", kLast));
 	CHECK_FALSE(c.done);
 	CHECK(c.last_sys_id == "aa");
 }
@@ -42,13 +42,13 @@ TEST_CASE("a short page ends the scan only when the instance names no next page"
 TEST_CASE("pages whose rows are all hidden are stepped over, then keyset paging resumes", "[paging]") {
 	PageCursor c;
 	c.last_sys_id = "aa";
-	CHECK(c.Advance(0, 100, "", kNext));
+	CHECK(PageStep::OK == c.Advance(0, 100, "", kNext));
 	CHECK_FALSE(c.done);
 	CHECK(c.offset == 100);
 	CHECK(c.last_sys_id == "aa");
-	CHECK(c.Advance(0, 100, "", "<https://x?sysparm_offset=200>;rel=\"next\""));
+	CHECK(PageStep::OK == c.Advance(0, 100, "", "<https://x?sysparm_offset=200>;rel=\"next\""));
 	CHECK(c.offset == 200);
-	CHECK(c.Advance(3, 100, "bb", kNext));
+	CHECK(PageStep::OK == c.Advance(3, 100, "bb", kNext));
 	CHECK(c.offset == 0);
 	CHECK(c.last_sys_id == "bb");
 }
@@ -62,8 +62,14 @@ TEST_CASE("a next link that does not move forward cannot loop forever", "[paging
 
 TEST_CASE("rows without a sys_id cannot be continued", "[paging]") {
 	PageCursor c;
-	CHECK_FALSE(c.Advance(100, 100, "", kNext));
+	CHECK(c.Advance(100, 100, "", kNext) == PageStep::NO_SYS_ID);
 	PageCursor last;
-	CHECK(last.Advance(5, 100, "", kLast));
+	CHECK(PageStep::OK == last.Advance(5, 100, "", kLast));
 	CHECK(last.done);
+}
+
+TEST_CASE("an instance that ignores the keyset condition is an error, not an endless scan", "[paging]") {
+	PageCursor c;
+	CHECK(c.Advance(100, 100, "aa", kNext) == PageStep::OK);
+	CHECK(c.Advance(100, 100, "aa", kNext) == PageStep::NO_PROGRESS);
 }

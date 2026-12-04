@@ -1,0 +1,121 @@
+# name: test/sql/mock/metadata_robust.test
+# description: typos, unreadable ancestors and concurrent reloads (crew F5, F6, F10)
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO requested(tbl) AS (
+SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+# a typo in a LOCAL table name must not load the dictionary of the instance
+statement error
+SELECT * FROM local_tabel;
+----
+Table with name local_tabel does not exist!
+
+query II
+SELECT requested('sys_dictionary'), requested('sys_choice');
+----
+0	0
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+# a typo in a ServiceNow table still gets its hint
+statement error
+SELECT * FROM sn.incidnet;
+----
+Did you mean "incident"?
+
+# columns of every listed table are still available
+query I
+SELECT count(*) > 100 FROM duckdb_columns() WHERE database_name = 'sn';
+----
+true
+
+# an instance that is down must not hide DuckDB's own error about a local table
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/sys_db_object", "status": 500, "times": 5}]');
+
+statement error
+SELECT * FROM local_tabel;
+----
+Table with name local_tabel does not exist!
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+# an ancestor the user may not read: say so, after a few requests
+statement ok
+ATTACH '' AS limited (TYPE servicenow, SECRET sn);
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "sys_db_object", "hide": "name=task"}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement error
+SELECT count(*) FROM limited.incident;
+----
+ServiceNow table 'incident' extends a table this user cannot read. Grant read access to sys_db_object (all rows) and sys_dictionary
+
+query I
+SELECT requested('sys_db_object') <= 4;
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+query I
+SELECT count(*) FROM limited.incident;
+----
+60
+
+# reloads racing with lookups never make a table disappear
+statement ok
+SET GLOBAL servicenow_metadata_ttl = 0;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/sys_", "delay_ms": 3, "times": 100000}]');
+
+concurrentloop i 0 8
+
+loop k 0 6
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60
+
+endloop
+
+endloop
+
+statement ok
+RESET GLOBAL servicenow_metadata_ttl;

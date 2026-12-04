@@ -1,10 +1,12 @@
 #include "sn_meta.hpp"
 #include "sn_paging.hpp"
+#include "sn_result.hpp"
 #include "sn_url.hpp"
 
 #include "yyjson.hpp"
 
 #include <algorithm>
+#include <set>
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -72,18 +74,6 @@ string ValueText(yyjson_val *v) {
 	return "";
 }
 
-yyjson_doc *ParseResult(const HttpResponse &r, const string &what, yyjson_val *&result) {
-	auto doc = yyjson_read(r.body.data(), r.body.size(), 0);
-	result = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "result") : nullptr;
-	if (!result) {
-		if (doc) {
-			yyjson_doc_free(doc);
-		}
-		throw IOException("ServiceNow: unexpected response to " + what + " (no JSON \"result\")");
-	}
-	return doc;
-}
-
 bool Truthy(const string &s) {
 	return s == "true" || s == "1";
 }
@@ -118,14 +108,10 @@ vector<std::map<string, string>> FetchAll(SnClient &client, const string &table,
 		if (cursor.offset > 0) {
 			params.emplace_back("sysparm_offset", std::to_string(cursor.offset));
 		}
-		auto r = client.Get(path, params);
-		yyjson_val *result;
-		auto doc = ParseResult(r, "GET " + path, result);
-		idx_t n = 0;
+		ResultDoc page;
+		auto r = GetRows(client, path, params, page);
 		string last;
-		size_t idx, max;
-		yyjson_val *row;
-		yyjson_arr_foreach(result, idx, max, row) {
+		for (auto row : page.rows) {
 			std::map<string, string> out;
 			size_t fi, fmax;
 			yyjson_val *k, *v;
@@ -134,37 +120,40 @@ vector<std::map<string, string>> FetchAll(SnClient &client, const string &table,
 			}
 			last = out["sys_id"];
 			rows.push_back(std::move(out));
-			n++;
 		}
-		yyjson_doc_free(doc);
-		if (!cursor.Advance(n, kPage, last, r.Header("link"))) {
-			throw IOException("ServiceNow: cannot read all of " + table +
-			                  ": its records carry no sys_id to page by (may the user read the sys_id field?)");
-		}
+		CheckStep(cursor.Advance(page.rows.size(), kPage, last, r.Header("link")), table);
 	}
 	return rows;
 }
 
-void MetadataCache::FetchObjects(SnClient &client, const string &query) {
-	auto rows = FetchAll(client, "sys_db_object", query, "name,super_class");
-	std::lock_guard<std::mutex> guard(lock);
+void CheckStep(PageStep step, const string &table) {
+	if (step == PageStep::NO_SYS_ID) {
+		throw IOException("ServiceNow: cannot read all of " + table +
+		                  ": its records carry no sys_id to page by (may the user read the sys_id field?)");
+	}
+	if (step == PageStep::NO_PROGRESS) {
+		throw IOException("ServiceNow: cannot read all of " + table +
+		                  ": the instance returned the same page twice, so it ignores the condition on sys_id");
+	}
+}
+
+void MetadataCache::Hierarchy::Add(vector<std::map<string, string>> &rows) {
 	for (auto &r : rows) {
 		by_sys_id[r["sys_id"]] = DbObject {r["name"], r["super_class"]};
 		sys_id_by_name[r["name"]] = r["sys_id"];
 	}
 }
 
-vector<string> MetadataCache::Chain(const string &table) {
+vector<string> MetadataCache::Hierarchy::Chain(const string &table, string &missing) const {
 	vector<string> chain;
+	missing.clear();
 	auto it = sys_id_by_name.find(table);
-	if (it == sys_id_by_name.end()) {
-		return chain;
-	}
-	string id = it->second;
+	string id = it == sys_id_by_name.end() ? "" : it->second;
 	while (!id.empty() && chain.size() < 64) {
 		auto obj = by_sys_id.find(id);
 		if (obj == by_sys_id.end()) {
-			return {}; // an ancestor is missing: caller fetches it
+			missing = id;
+			break;
 		}
 		chain.push_back(obj->second.name);
 		id = obj->second.super_sys_id;
@@ -173,61 +162,79 @@ vector<string> MetadataCache::Chain(const string &table) {
 	return chain;
 }
 
-std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector<string> &tables) {
-	// 1. sys_db_object rows for the tables and their ancestors
-	vector<string> wanted;
+std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector<string> &tables, bool fresh) {
+	const string kFields = "name,super_class";
+	Hierarchy h;
+	uint64_t started;
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		for (auto &t : tables) {
-			if (IsValidTableName(t) && !sys_id_by_name.count(t)) {
-				wanted.push_back(t);
-			}
+		started = generation;
+		if (!fresh) {
+			h = cached;
+		}
+	}
+	// 1. the tables themselves, then their ancestors, level by level
+	vector<string> wanted;
+	for (auto &t : tables) {
+		if (IsValidTableName(t) && !h.sys_id_by_name.count(t)) {
+			wanted.push_back(t);
 		}
 	}
 	for (size_t i = 0; i < wanted.size(); i += kNamesPerRequest) {
 		vector<string> part(wanted.begin() + i, wanted.begin() + std::min(wanted.size(), i + kNamesPerRequest));
-		FetchObjects(client, "nameIN" + JoinIn(part));
+		auto rows = FetchAll(client, "sys_db_object", "nameIN" + JoinIn(part), kFields);
+		h.Add(rows);
 	}
-	for (int depth = 0; depth < 64; depth++) {
-		vector<string> missing;
-		{
-			std::lock_guard<std::mutex> guard(lock);
-			for (auto &kv : by_sys_id) {
-				auto &s = kv.second.super_sys_id;
-				if (!s.empty() && !by_sys_id.count(s) &&
-				    std::find(missing.begin(), missing.end(), s) == missing.end()) {
-					missing.push_back(s);
-				}
+	std::map<string, vector<string>> chains;
+	vector<string> levels;
+	while (true) {
+		std::set<string> missing;
+		chains.clear();
+		string hidden;
+		for (auto &t : tables) {
+			string m;
+			auto chain = h.Chain(t, m);
+			if (!m.empty()) {
+				missing.insert(m);
+				hidden = t;
+			} else if (!chain.empty()) {
+				chains[t] = std::move(chain);
 			}
 		}
 		if (missing.empty()) {
 			break;
 		}
-		for (size_t i = 0; i < missing.size(); i += kNamesPerRequest) {
-			vector<string> part(missing.begin() + i,
-			                    missing.begin() + std::min(missing.size(), i + kNamesPerRequest));
-			FetchObjects(client, "sys_idIN" + JoinIn(part));
+		vector<string> ids(missing.begin(), missing.end());
+		const auto known = h.by_sys_id.size();
+		for (size_t i = 0; i < ids.size(); i += kNamesPerRequest) {
+			vector<string> part(ids.begin() + i, ids.begin() + std::min(ids.size(), i + kNamesPerRequest));
+			auto rows = FetchAll(client, "sys_db_object", "sys_idIN" + JoinIn(part), kFields);
+			h.Add(rows);
+		}
+		if (h.by_sys_id.size() == known) {
+			throw PermissionException("ServiceNow table '" + hidden + "' extends a table this user cannot read. "
+			                          "Grant read access to sys_db_object (all rows) and sys_dictionary");
 		}
 	}
-	// 2. chains, and the union of their tables
-	std::map<string, vector<string>> chains;
-	vector<string> levels;
+	for (auto &kv : chains) {
+		for (auto &l : kv.second) {
+			if (std::find(levels.begin(), levels.end(), l) == levels.end()) {
+				levels.push_back(l);
+			}
+		}
+	}
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		for (auto &t : tables) {
-			auto chain = Chain(t);
-			if (chain.empty()) {
-				continue;
+		if (generation == started) {
+			for (auto &kv : h.by_sys_id) {
+				cached.by_sys_id[kv.first] = kv.second;
 			}
-			for (auto &l : chain) {
-				if (std::find(levels.begin(), levels.end(), l) == levels.end()) {
-					levels.push_back(l);
-				}
+			for (auto &kv : h.sys_id_by_name) {
+				cached.sys_id_by_name[kv.first] = kv.second;
 			}
-			chains[t] = std::move(chain);
 		}
 	}
-	// 3. dictionary rows and choice-bearing fields of those tables
+	// 2. dictionary rows and choice-bearing fields of those tables
 	vector<DictRow> dict;
 	ChoiceFields choices;
 	for (size_t i = 0; i < levels.size(); i += kNamesPerRequest) {
@@ -267,17 +274,18 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 
 void MetadataCache::Clear() {
 	std::lock_guard<std::mutex> guard(lock);
-	by_sys_id.clear();
-	sys_id_by_name.clear();
+	cached = Hierarchy();
+	generation++;
 }
 
 vector<string> MetadataCache::List(SnClient &client, const vector<string> &include) {
 	auto rows = FetchAll(client, "sys_db_object", IncludeQuery(include), "name,super_class");
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		cached.Add(rows);
+	}
 	vector<string> names;
-	std::lock_guard<std::mutex> guard(lock);
 	for (auto &r : rows) {
-		by_sys_id[r["sys_id"]] = DbObject {r["name"], r["super_class"]};
-		sys_id_by_name[r["name"]] = r["sys_id"];
 		bool keep = include.empty();
 		for (auto &p : include) {
 			keep = keep || MatchGlob(p, r["name"]);

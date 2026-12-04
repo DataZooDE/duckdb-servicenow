@@ -82,7 +82,9 @@ def load(store) -> None:
               "resolved_at": v["opened_at"] + dt.timedelta(days=1) if v["state"] >= 6 else None}
         store.insert("incident", v)
     for i in range(10):
-        store.insert("problem", task_values(i) | {"number": f"PRB{40001 + i:07d}", "known_error": i % 3 == 0})
+        # the first problem was opened by a user who was deleted since: a value without a display
+        gone = {"opened_by": "f" * 32} if i == 0 else {}
+        store.insert("problem", task_values(i) | gone | {"number": f"PRB{40001 + i:07d}", "known_error": i % 3 == 0})
     for i in range(10):
         v = task_values(i)
         store.insert("change_request", v | {

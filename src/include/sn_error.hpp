@@ -1,6 +1,7 @@
 #pragma once
 // Pure: ServiceNow error envelopes -> one error shape and message format.
 #include <string>
+#include <vector>
 
 namespace duckdb {
 namespace servicenow {
@@ -27,6 +28,9 @@ bool IsRetryable(ErrorKind kind);
 //! Milliseconds to wait before retry number `attempt` (0-based): Retry-After seconds if given (max 60 s),
 //! else 500 ms * 2^attempt capped at 30 s.
 long RetryDelayMs(const std::string &retry_after, int attempt);
+
+//! Replaces every occurrence of the secrets by "***". Secrets shorter than 4 characters are ignored.
+std::string RedactSecrets(std::string text, const std::vector<std::string> &secrets);
 
 } // namespace servicenow
 } // namespace duckdb

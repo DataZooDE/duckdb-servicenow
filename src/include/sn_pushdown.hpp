@@ -41,6 +41,7 @@ struct Pred {
 	Member member = Member::NONE;
 	std::vector<std::string> values; // wire-format literals (UTC date-times, true/false, decimal numbers)
 	std::vector<Pred> children;      // AND / OR
+	bool partial = false;            // an AND whose untranslatable conjuncts were left out: never EXACT
 };
 
 enum class Pushed { REFUSED, SUPERSET, EXACT };

@@ -17,7 +17,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # The ci-tools run the SQL suite without building; on 1.5 even before our own prerequisites.
 test_release test_release_internal: release
 .PHONY: test
-test: check_scripts unit_test test_release mock_test mock_contract test_mock test_stories test_readme
+test: check_scripts unit_test test_release mock_test mock_contract test_mock test_stories test_readme test_e2e
 
 # Catch2: pure logic, no DuckDB linkage, no network.
 .PHONY: unit_test
@@ -70,6 +70,11 @@ sanitize_build:
 	cmake --build build/sanitize --config Release
 sanitize: sanitize_build
 	scripts/run_sanitized_tests.sh build/sanitize
+
+# TLS, proxies, cancellation, sandbox: through a stock CLI (mock/e2e).
+.PHONY: test_e2e
+test_e2e: release
+	scripts/run_e2e_tests.sh
 
 # The shipped artifact in a stock DuckDB CLI of the same version.
 .PHONY: smoke_loadable

@@ -1,0 +1,44 @@
+# Decisions
+
+Newest last. Crew reviews add their findings, including the rejected ones and why.
+
+| Date | Decision | Why |
+|---|---|---|
+| 2026-12-04 | A page shorter than requested does not end a scan; only a missing `rel="next"` (or an empty page without one) does. | Instances may cap `sysparm_limit`, and row-level ACLs hide records after the limit. The old rule truncated results silently. `sysparm_offset` is used only to step over pages whose rows are all hidden. |
+| 2026-12-04 | `NULL` and anything containing `javascript:` is never sent as a literal. | An instance interprets both. Besides losing rows, it would run script from a SQL string. |
+| 2026-12-04 | A filter or field list beyond its share of an 8 KB URL is not sent. | Long `IN` lists and `SELECT *` on wide tables would fail with 414. The result is the same, with more transfer. |
+| 2026-12-04 | `servicenow_refresh_metadata(catalog[, table])` and `servicenow_metadata_ttl` (default 3600 s). Replaced table entries live until DETACH. | BR-15. The function is HLD §5.3 (the table is positional: `table` is a reserved word); the setting name is new. |
+| 2026-12-04 | Full CI matrix on demand and on tags only. | Private repository: macOS and Windows minutes are billed at a multiple. |
+| 2026-12-04 | Catalog scans refuse to be serialized. | DuckDB compares plans by serializing them; on 1.5.6 two different ServiceNow scans were merged and one query returned the other's rows. |
+| 2026-12-04 | `active = false`, dates, and strings with edge spaces or backslashes are not trusted to the instance (re-checked or not sent). | No contract test has run against a real instance yet. Relax after the PDI run. |
+| 2026-12-04 | A read is retried after a dropped connection, a write never. | Whether a write arrived is unknown (Phase 9 reports it as such). |
+| 2026-12-04 | `enable_external_access = false` blocks every request, also of catalogs attached before. | The extension must not bypass DuckDB's sandbox. |
+
+## Crew review 1, end of test hardening (2026-12-04)
+
+Members: correctness (claude), maintainability (codex), security (codex), testing (claude). The first
+security and testing runs failed on an exhausted backend quota and were repeated.
+
+**Fixed, each with a test that failed first:** merged scans (wrong results on 1.5.6); passwords echoed from
+instance URLs; error bodies in 2xx answers taken for the end of the data; tables disappearing while
+another connection reloads metadata; a typo in a local table name reading the instance's dictionary; 64
+rounds for an unreadable parent table, without saying so; `.display` depending on the projection;
+uninterruptible waits; a proxy without a port bypassed, its credentials dropped; `NO_PROXY` with `*` and ports;
+secrets echoed by a server; one dropped connection ending a scan; the misleading second ATTACH error;
+partial ANDs; non-finite numbers; a scan without progress; vacuous contract tests; no 1.5.6 job on push.
+
+**Not changed:**
+- *`IS NULL` and exact comparisons versus values that do not decode.* A value DuckDB cannot decode reads as
+  NULL, while the instance does not call it empty. ServiceNow stores these fields in typed database
+  columns, so such values would point to a gap in our decoder, and `servicenow_conversion_failures()`
+  lists them. Refusing `closed_at IS NULL` would transfer whole tables for a common filter.
+- *Aborting a request that is already in flight.* Cancelling waits for the running request (a page),
+  not for retries or further pages.
+
+## Open
+
+- **`SHOW TABLES` without `INCLUDE`, and DuckDB's "did you mean" search after a typo, load the dictionary
+  of every table.** On an instance with thousands of tables this may take minutes. To be measured on the
+  PDI.
+- **Counting on the server can differ from counting rows** for a user with row-level ACLs, if the
+  Aggregate API ignores them. Decides whether aggregate pushdown may ever be on by default (Phase 7).

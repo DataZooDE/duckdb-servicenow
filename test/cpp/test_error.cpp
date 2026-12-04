@@ -66,3 +66,10 @@ TEST_CASE("retry delay honours Retry-After, else exponential backoff with a cap"
 	REQUIRE(RetryDelayMs("junk", 0) == 500);
 	REQUIRE(RetryDelayMs("100000", 0) == 60000);
 }
+
+TEST_CASE("secrets are cut out of server text", "[error][security]") {
+	CHECK(RedactSecrets("a hunter2 b hunter2", {"hunter2"}) == "a *** b ***");
+	CHECK(RedactSecrets("token hunter2hunter2x", {"hunter2", "hunter2x"}) == "token ******");
+	CHECK(RedactSecrets("abc", {"", "abc"}) == "abc");
+	CHECK(RedactSecrets("*** stays", {"****"}) == "*** stays");
+}

@@ -32,6 +32,11 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(pytest.mark.skip(reason="cannot be provoked on a PDI"))
 
 
+def pytest_terminal_summary(terminalreporter, config):
+    if config.getoption("--target") == "mock" and not (OBSERVED / "pdi.json").exists():
+        terminalreporter.write_line("NOTE: observed/pdi.json is missing: the mock was compared with no real instance.")
+
+
 def pytest_sessionfinish(session, exitstatus):
     seen = session.config._observed
     target = session.config.getoption("--target")

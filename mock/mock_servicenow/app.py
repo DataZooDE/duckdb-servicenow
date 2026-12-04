@@ -70,12 +70,15 @@ def create_app() -> Flask:
         hit, delay = None, 0
         with fault_lock:
             for f in ctl.faults:
-                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query"}
+                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "body"}
                 if f.get("times", 1) <= 0 or (hit and not only_delay):
                     continue
                 if not request.path.startswith(f.get("path", "/")):
                     continue
                 if f.get("method") and f["method"].upper() != request.method:
+                    continue
+                if f.get("skip", 0) > 0:  # let the first requests through
+                    f["skip"] -= 1
                     continue
                 f["times"] = f.get("times", 1) - 1
                 delay += f.get("delay_ms", 0)
@@ -116,6 +119,8 @@ def create_app() -> Flask:
             return envelope(414, "Request-URI Too Long")
         f = _fault()
         if f:
+            if "body" in f:  # a 2xx whose body is not the expected one
+                return Response(json.dumps(f["body"]), status=f.get("status", 200), mimetype="application/json")
             if f.get("ignore_query"):  # what a non-strict instance does with a condition it does not know
                 g.ignore_query = True
             elif f.get("corrupt"):

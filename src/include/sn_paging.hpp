@@ -9,6 +9,12 @@ namespace servicenow {
 //! The sysparm_offset of the rel="next" entry of a Link header; -1 when there is no next page.
 int64_t NextOffset(const std::string &link_header);
 
+enum class PageStep {
+	OK,
+	NO_SYS_ID,  // more rows exist but the page gave no sys_id to continue from
+	NO_PROGRESS // the instance returned the same page again: it ignores the keyset condition
+};
+
 //! A position in `... ^sys_id><last>^ORDERBYsys_id`. A short page is not the end: the instance may cap
 //! sysparm_limit, and row-level ACLs hide records after the limit was applied (even a whole page).
 struct PageCursor {
@@ -17,8 +23,7 @@ struct PageCursor {
 	bool done = false;
 
 	//! `link`: the response's Link header, empty when the instance sent none.
-	//! Returns false when more rows exist but the page gave no sys_id to continue from.
-	bool Advance(uint64_t rows, uint64_t page_size, const std::string &page_last_sys_id, const std::string &link);
+	PageStep Advance(uint64_t rows, uint64_t page_size, const std::string &page_last_sys_id, const std::string &link);
 };
 
 } // namespace servicenow

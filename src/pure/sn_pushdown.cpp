@@ -28,6 +28,11 @@ bool SafeLiteral(const std::string &v, bool in_list) {
 	if (low == "null" || low.find("javascript:") != std::string::npos) {
 		return false;
 	}
+	// Unproven on a real instance (contract A-11): it may trim edge spaces or read a backslash as an escape,
+	// and then return fewer rows than it should.
+	if (v.front() == ' ' || v.back() == ' ' || v.find('\\') != std::string::npos) {
+		return false;
+	}
 	return v.find_first_of(in_list ? "^@,\r\n" : "^@\r\n") == std::string::npos;
 }
 
@@ -70,8 +75,8 @@ const char *OpText(PredOp op) {
 
 //! How a simple predicate on a column of this kind is pushed.
 Pushed Classify(const Pred &p, const ColumnSpec &c) {
-	const bool exact_ordered = c.kind == SnKind::INTEGER || c.kind == SnKind::BIGINT ||
-	                           c.kind == SnKind::TIMESTAMP || c.kind == SnKind::DATE;
+	// DATE: no contract test has run against an instance yet, so DuckDB re-checks it.
+	const bool exact_ordered = c.kind == SnKind::INTEGER || c.kind == SnKind::BIGINT || c.kind == SnKind::TIMESTAMP;
 	switch (c.kind) {
 	case SnKind::INTEGER:
 	case SnKind::BIGINT:
@@ -100,7 +105,11 @@ Pushed Classify(const Pred &p, const ColumnSpec &c) {
 		if (p.member != Member::NONE) {
 			return Pushed::REFUSED;
 		}
-		return p.op == PredOp::EQ ? Pushed::EXACT : Pushed::REFUSED;
+		if (p.op != PredOp::EQ) {
+			return Pushed::REFUSED;
+		}
+		// an instance may read an empty value as false
+		return p.values == std::vector<std::string> {"true"} ? Pushed::EXACT : Pushed::SUPERSET;
 	case SnKind::VARCHAR:
 		if (p.member != Member::NONE) {
 			return Pushed::REFUSED;
@@ -163,7 +172,7 @@ bool IsGroup(const Pred &p) {
 Translation Translate(const Pred &p, const TableSchema &schema) {
 	if (p.op == PredOp::AND) {
 		std::vector<Translation> parts;
-		Pushed pushed = Pushed::EXACT;
+		Pushed pushed = p.partial ? Pushed::SUPERSET : Pushed::EXACT;
 		for (auto &child : p.children) {
 			auto t = Translate(child, schema);
 			pushed = Weaker(pushed, t.pushed == Pushed::REFUSED ? Pushed::SUPERSET : t.pushed);

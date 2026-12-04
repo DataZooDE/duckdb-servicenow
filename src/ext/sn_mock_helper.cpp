@@ -33,7 +33,7 @@ string Call(ClientContext &context, const string &method, const string &url, con
 	if (!AllowInsecureLoopback(context)) {
 		throw InvalidInputException("servicenow_mock_http needs SET servicenow_allow_insecure_loopback = true");
 	}
-	auto r = PlainHttp(inst, method, target, body);
+	auto r = PlainHttp(context, inst, method, target, body);
 	if (r.status < 200 || r.status >= 300) {
 		throw IOException("servicenow_mock_http " + method + " " + url + ": HTTP " + std::to_string(r.status) + " " + r.body);
 	}

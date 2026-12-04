@@ -3,6 +3,7 @@
 #include "sn_meta.hpp"
 #include "sn_paging.hpp"
 #include "sn_pushdown.hpp"
+#include "sn_result.hpp"
 #include "sn_types.hpp"
 #include "sn_url.hpp"
 
@@ -25,6 +26,7 @@
 #include "yyjson.hpp"
 
 #include <cerrno>
+#include <cmath>
 #include <deque>
 #include <cstdlib>
 
@@ -76,11 +78,6 @@ struct ScanBind : public TableFunctionData {
 enum class DisplayMode { RAW, DISPLAY, ALL };
 
 struct ScanState : public GlobalTableFunctionState {
-	~ScanState() override {
-		if (doc) {
-			yyjson_doc_free(doc);
-		}
-	}
 	idx_t MaxThreads() const override {
 		return 1;
 	}
@@ -92,8 +89,7 @@ struct ScanState : public GlobalTableFunctionState {
 
 	mutex lock;
 	PageCursor cursor;
-	yyjson_doc *doc = nullptr;
-	vector<yyjson_val *> rows;
+	ResultDoc page;
 	idx_t pos = 0;
 	int64_t row_id = 0;
 	shared_ptr<ConversionLog> failures;
@@ -225,7 +221,7 @@ Value Decode(const ColumnSpec &c, const string &raw, const string *display, cons
 	case SnKind::REFERENCE:
 	case SnKind::CHOICE: {
 		child_list_t<Value> s = {{"value", Value(raw)},
-		                         {"display", display ? Value(*display) : Value()},
+		                         {"display", display && !display->empty() ? Value(*display) : Value()},
 		                         {"link", c.kind == SnKind::REFERENCE ? link_of(raw) : Value()}};
 		return Value::STRUCT(std::move(s));
 	}
@@ -236,7 +232,7 @@ Value Decode(const ColumnSpec &c, const string &raw, const string *display, cons
 			links.push_back(c.reference.empty() ? Value() : link_of(id));
 		}
 		child_list_t<Value> s = {{"value", ListOf(ids)},
-		                         {"display", display ? ListOf(SplitGlideList(*display)) : Value()},
+		                         {"display", display && !display->empty() ? ListOf(SplitGlideList(*display)) : Value()},
 		                         {"link", c.reference.empty() ? Value() : Value::LIST(LogicalType::VARCHAR, links)}};
 		return Value::STRUCT(std::move(s));
 	}
@@ -260,11 +256,6 @@ Value DisplayOnly(const ColumnSpec &c, const string &display) {
 }
 
 void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
-	if (state.doc) {
-		yyjson_doc_free(state.doc);
-		state.doc = nullptr;
-	}
-	state.rows.clear();
 	state.pos = 0;
 	string q = bind.pushed_query.empty() ? string() : bind.pushed_query + "^";
 	if (!state.cursor.last_sys_id.empty()) {
@@ -285,29 +276,18 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 	if (state.cursor.offset > 0) {
 		params.emplace_back("sysparm_offset", std::to_string(state.cursor.offset));
 	}
-	auto r = state.client->Get(path, params);
-	state.doc = yyjson_read(r.body.data(), r.body.size(), 0);
-	auto result = state.doc ? yyjson_obj_get(yyjson_doc_get_root(state.doc), "result") : nullptr;
-	if (!result || !yyjson_is_arr(result)) {
-		throw IOException("ServiceNow: unexpected response to GET " + path + " (no JSON \"result\" array)");
-	}
-	size_t idx, max;
-	yyjson_val *row;
-	yyjson_arr_foreach(result, idx, max, row) {
-		state.rows.push_back(row);
-	}
+	auto r = GetRows(*state.client, path, params, state.page,
+	                 "Read less per request: a narrower filter or a smaller servicenow_page_size (now " +
+	                     std::to_string(bind.page_size) + ")");
 	string last;
-	if (!state.rows.empty()) {
-		auto id = yyjson_obj_get(state.rows.back(), "sys_id");
+	if (!state.page.rows.empty()) {
+		auto id = yyjson_obj_get(state.page.rows.back(), "sys_id");
 		if (state.mode == DisplayMode::ALL && id && yyjson_is_obj(id)) {
 			id = yyjson_obj_get(id, "value");
 		}
 		last = Text(id);
 	}
-	if (!state.cursor.Advance(state.rows.size(), bind.page_size, last, r.Header("link"))) {
-		throw IOException("ServiceNow: cannot read all of " + bind.schema.name +
-		                  ": its records carry no sys_id to page by (may the user read the sys_id field?)");
-	}
+	CheckStep(state.cursor.Advance(state.page.rows.size(), bind.page_size, last, r.Header("link")), bind.schema.name);
 }
 
 bool IsStruct(SnKind k) {
@@ -358,14 +338,14 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 	lock_guard<mutex> guard(state.lock);
 	idx_t out = 0;
 	while (out < STANDARD_VECTOR_SIZE) {
-		if (state.pos >= state.rows.size()) {
+		if (state.pos >= state.page.rows.size()) {
 			if (state.cursor.done) {
 				break;
 			}
 			FetchPage(context, bind, state);
 			continue;
 		}
-		auto row = state.rows[state.pos++];
+		auto row = state.page.rows[state.pos++];
 		for (idx_t i = 0; i < state.cols.size(); i++) {
 			if (state.cols[i] == DConstants::INVALID_INDEX) {
 				output.SetValue(i, out, Value::BIGINT(state.row_id));
@@ -557,6 +537,8 @@ bool Literal(const Expression &e, string &out, PredOp op = PredOp::EQ) {
 	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::DOUBLE:
 	case LogicalTypeId::FLOAT:
+		out = v.ToString();
+		return std::isfinite(v.GetValue<double>());
 	case LogicalTypeId::DECIMAL:
 	case LogicalTypeId::VARCHAR:
 		out = v.ToString();
@@ -640,7 +622,8 @@ bool ToPred(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pr
 				if (out.op == PredOp::OR) {
 					return false;
 				}
-				continue; // an AND keeps its translatable conjuncts; DuckDB re-checks the rest
+				out.partial = true; // the rest of an AND still narrows the transfer, but DuckDB must re-check it
+				continue;
 			}
 			out.children.push_back(std::move(p));
 		}
@@ -881,10 +864,33 @@ struct BindInfoThunk<BindInfo (*)(ARG)> {
 };
 } // namespace
 
+namespace {
+//! A scan's identity (table, pushed filters) lives in its bind data, which DuckDB does not serialize. It
+//! compares and copies plans by serializing them: this exception is how it learns not to merge two scans
+//! or copy one (1.5 merged different scans into one without it).
+template <class FN>
+struct NoSerialize;
+template <class FUNCTION>
+struct NoSerialize<void (*)(Serializer &, const optional_ptr<FunctionData>, FUNCTION)> {
+	static void Call(Serializer &, const optional_ptr<FunctionData>, FUNCTION) {
+		throw NotImplementedException("a ServiceNow scan cannot be serialized");
+	}
+};
+template <class FUNCTION>
+struct NoSerialize<unique_ptr<FunctionData> (*)(Deserializer &, FUNCTION)> {
+	static unique_ptr<FunctionData> Call(Deserializer &, FUNCTION) {
+		throw NotImplementedException("a ServiceNow scan cannot be deserialized");
+	}
+};
+} // namespace
+
 TableFunction ScanFunction() {
 	TableFunction fn("servicenow_scan", {}, Scan, nullptr, InitGlobal);
 	fn.get_bind_info = BindInfoThunk<table_function_get_bind_info_t>::Call; // without it DuckDB refuses UPDATE/DELETE ("base table") before we can
 	duckdb_compat::SetTableEntryGetter(fn, TableEntryOf);
+	fn.serialize = NoSerialize<table_function_serialize_t>::Call;
+	fn.deserialize = NoSerialize<table_function_deserialize_t>::Call;
+	fn.verify_serialization = false;
 	fn.projection_pushdown = true;
 	fn.pushdown_complex_filter = PushdownComplexFilter;
 	fn.to_string = ToString;

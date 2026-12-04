@@ -42,7 +42,14 @@ public:
 
 	static string UserAgent();
 
+	//! Throws when the user cancelled the query.
+	void CheckInterrupt();
+
+	//! The text without this client's password, secret or token (a server may echo them).
+	string Redact(const string &text) const;
+
 private:
+	void Sleep(long ms);
 	string AuthorizationHeader(bool force_refresh);
 	HttpResponse Exchange(const string &method, const string &target, const string &body,
 	                      const string &content_type, const string &authorization);
@@ -52,10 +59,18 @@ private:
 	InstanceUrl instance;
 	int max_retries;
 	string ca_file;
+	string last_token;
 };
 
+class ResultDoc;
+//! GET on the Table API: `doc` holds the rows, or an exception says what the instance sent instead.
+//! `advice` ends the text of an error the instance reports inside a 2xx answer.
+HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc,
+                     const string &advice = "");
+
 //! Plain HTTP call without credentials (used by the loopback-only mock helper).
-HttpResponse PlainHttp(const InstanceUrl &instance, const string &method, const string &target, const string &body);
+HttpResponse PlainHttp(ClientContext &context, const InstanceUrl &instance, const string &method, const string &target,
+                       const string &body);
 
 } // namespace servicenow
 } // namespace duckdb

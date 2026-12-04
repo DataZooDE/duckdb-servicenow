@@ -18,6 +18,9 @@ struct InstanceUrl {
 //! http:// only for loopback hosts and only with allow_insecure_loopback. Throws std::invalid_argument.
 InstanceUrl ParseInstance(const std::string &input, bool allow_insecure_loopback);
 
+//! " (got <input>)", or nothing when the input may contain credentials. For error texts.
+std::string ShownInput(const std::string &input);
+
 //! RFC 3986 percent-encoding; unreserved characters (A-Z a-z 0-9 - _ . ~) pass through.
 std::string UrlEncode(const std::string &s);
 

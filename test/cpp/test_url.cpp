@@ -60,3 +60,24 @@ TEST_CASE("table paths validate table and sys_id", "[url]") {
 	REQUIRE_THROWS_AS(TablePath("Incident"), std::invalid_argument);
 	REQUIRE_THROWS_AS(TablePath("incident", "not-a-sys-id"), std::invalid_argument);
 }
+
+TEST_CASE("a rejected instance URL never shows credentials", "[url][security]") {
+	for (auto &v : {"https://admin:hunter2@acme.service-now.com", "admin:hunter2@acme.service-now.com", "ftp://admin:hunter2@acme",
+	                "https://acme.service-now.com?password=hunter2", "https://acme.service-now.com/#hunter2", "http://u:hunter2@acme",
+	                "https://acme:hunter2@"}) {
+		INFO(v);
+		try {
+			ParseInstance(v, true);
+			FAIL("accepted");
+		} catch (const std::invalid_argument &e) {
+			CHECK(std::string(e.what()).find("hunter2") == std::string::npos);
+			CHECK(std::string(e.what()).find("INSTANCE") != std::string::npos);
+		}
+	}
+}
+
+TEST_CASE("a host name without a scheme means https", "[url]") {
+	CHECK(ParseInstance("acme.service-now.com", false).base == "https://acme.service-now.com");
+	CHECK(ParseInstance("Acme.service-now.com/", false).base == "https://acme.service-now.com");
+	CHECK(ParseInstance("servicenow.example.org:8443", false).base == "https://servicenow.example.org:8443");
+}

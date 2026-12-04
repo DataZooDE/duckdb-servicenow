@@ -1,5 +1,7 @@
 #include "sn_error.hpp"
 
+#include <algorithm>
+
 #include "yyjson.hpp"
 
 using namespace duckdb_yyjson; // NOLINT
@@ -83,6 +85,21 @@ std::string FormatError(const SnError &error, const std::string &method, const s
 		out += " (" + error.detail + ")";
 	}
 	return out;
+}
+
+std::string RedactSecrets(std::string text, const std::vector<std::string> &secrets) {
+	auto ordered = secrets; // longest first: one secret may contain another
+	std::sort(ordered.begin(), ordered.end(),
+	          [](const std::string &a, const std::string &b) { return a.size() > b.size(); });
+	for (auto &secret : ordered) {
+		if (secret.size() < 4) {
+			continue;
+		}
+		for (size_t at = 0; (at = text.find(secret, at)) != std::string::npos; at += 3) {
+			text.replace(at, secret.size(), "***");
+		}
+	}
+	return text;
 }
 
 bool IsRetryable(ErrorKind kind) {

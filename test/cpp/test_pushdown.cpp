@@ -137,3 +137,22 @@ TEST_CASE("literals the instance would interpret are never sent", "[pushdown][se
 	}
 	CHECK(Translate(P(PredOp::EQ, "short_description", {"nullable"}), s).pushed == Pushed::SUPERSET);
 }
+
+TEST_CASE("an AND that lost a conjunct is never claimed", "[pushdown]") {
+	auto s = Schema();
+	auto p = Group(PredOp::AND, {P(PredOp::EQ, "sys_mod_count", {"1"})});
+	CHECK(Translate(p, s).pushed == Pushed::EXACT);
+	p.partial = true;
+	CHECK(Translate(p, s).pushed == Pushed::SUPERSET);
+	CHECK(Translate(Group(PredOp::AND, {p, P(PredOp::EQ, "active", {"true"})}), s).pushed == Pushed::SUPERSET);
+}
+
+TEST_CASE("what no contract test has proven is re-checked or not sent", "[pushdown]") {
+	auto s = Schema();
+	CHECK(Translate(P(PredOp::EQ, "active", {"true"}), s).pushed == Pushed::EXACT);
+	CHECK(Translate(P(PredOp::EQ, "active", {"false"}), s).pushed == Pushed::SUPERSET);
+	for (auto &v : {" lead", "trail ", "back\\slash"}) {
+		CHECK(Translate(P(PredOp::EQ, "short_description", {v}), s).pushed == Pushed::REFUSED);
+	}
+	CHECK(Translate(P(PredOp::EQ, "short_description", {"100%_a"}), s).pushed == Pushed::SUPERSET);
+}
