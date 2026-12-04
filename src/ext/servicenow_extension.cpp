@@ -62,6 +62,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	servicenow::RegisterPing(loader);
 	servicenow::RegisterMockHelper(loader);
 	servicenow::RegisterCatalog(loader);
+	servicenow::RegisterOptimizer(loader);
 
 	datazoo::RegisterBannerOption(loader);
 	// Last, so a load that fails earlier never advertises itself.

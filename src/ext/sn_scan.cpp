@@ -69,6 +69,7 @@ struct ScanBind : public TableFunctionData {
 	TableSchema schema;
 	string base_url;
 	idx_t page_size = kDefaultPage;
+	idx_t first_page = 0; // rows of the first page when a LIMIT needs fewer than page_size; 0: page_size
 	bool pushdown = true;
 	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
 	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
@@ -89,6 +90,7 @@ struct ScanState : public GlobalTableFunctionState {
 
 	mutex lock;
 	PageCursor cursor;
+	bool started = false;
 	ResultDoc page;
 	idx_t pos = 0;
 	int64_t row_id = 0;
@@ -262,9 +264,12 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 		q += "sys_id>" + state.cursor.last_sys_id + "^";
 	}
 	q += "ORDERBYsys_id";
+	// the first request only: later ones mean that the instance hid rows
+	const idx_t limit = state.started || bind.first_page == 0 ? bind.page_size : MinValue(bind.first_page, bind.page_size);
+	state.started = true;
 	auto path = TablePath(bind.schema.name);
 	QueryParams params = {{"sysparm_query", q},
-	                      {"sysparm_limit", std::to_string(bind.page_size)},
+	                      {"sysparm_limit", std::to_string(limit)},
 	                      {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
 	                                                : state.mode == DisplayMode::DISPLAY ? "true"
 	                                                                                     : "false"},
@@ -287,7 +292,7 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 		}
 		last = Text(id);
 	}
-	CheckStep(state.cursor.Advance(state.page.rows.size(), bind.page_size, last, r.Header("link"), ParseCount(r.Header("x-total-count"))), bind.schema.name);
+	CheckStep(state.cursor.Advance(state.page.rows.size(), limit, last, r.Header("link"), ParseCount(r.Header("x-total-count"))), bind.schema.name);
 }
 
 bool IsStruct(SnKind k) {
@@ -339,8 +344,8 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 	idx_t out = 0;
 	while (out < STANDARD_VECTOR_SIZE) {
 		if (state.pos >= state.page.rows.size()) {
-			if (state.cursor.done) {
-				break;
+			if (state.cursor.done || out > 0) {
+				break; // hand on what this page had: a LIMIT may be satisfied, and the next page takes a while
 			}
 			FetchPage(context, bind, state);
 			continue;
@@ -854,6 +859,13 @@ void RegisterScanFunctions(ExtensionLoader &loader) {
 	d.categories = {"servicenow"};
 	info.descriptions.push_back(std::move(d));
 	loader.RegisterFunction(std::move(info));
+}
+
+void HintFirstPage(FunctionData &bind_data, idx_t rows) {
+	auto bind = dynamic_cast<ScanBind *>(&bind_data);
+	if (bind && rows < bind->page_size) {
+		bind->first_page = rows;
+	}
 }
 
 namespace {
