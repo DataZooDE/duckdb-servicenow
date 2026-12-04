@@ -35,15 +35,24 @@ statement ok
 SET servicenow_page_size = 10;
 
 statement ok
-CREATE TABLE incidents (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, state VARCHAR, sys_updated_on TIMESTAMPTZ);
+CREATE TABLE incident_copy (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, sys_updated_on TIMESTAMPTZ);
+
+# the README's nightly statements; on an empty copy they load everything
+loop night 0 2
 
 statement ok
-INSERT INTO incidents SELECT sys_id, number, short_description, state.display, sys_updated_on FROM sn.incident;
+SET VARIABLE since = (SELECT coalesce(max(sys_updated_on) - INTERVAL 1 DAY, TIMESTAMPTZ '1970-01-01 00:00:00+00') FROM incident_copy);
+
+statement ok
+INSERT OR REPLACE INTO incident_copy
+SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident WHERE sys_updated_on >= getvariable('since');
 
 query II
-SELECT count(*) = (SELECT count(*) FROM sn.incident), count(*) = count(DISTINCT number) FROM incidents;
+SELECT count(*) = (SELECT count(*) FROM sn.incident), count(*) = count(DISTINCT sys_id) FROM incident_copy;
 ----
 true	true
+
+endloop
 
 # nothing was lost or converted to NULL on the way
 query I
@@ -51,45 +60,68 @@ SELECT count(*) FROM servicenow_conversion_failures();
 ----
 0
 
-query I
-SELECT count(*) FROM incidents WHERE sys_updated_on IS NULL OR number IS NULL;
-----
-0
-
-# the next night: only records changed since the newest one here; the instance does the filtering
-statement ok
-SET VARIABLE since = (SELECT max(sys_updated_on) FROM incidents);
-
+# the instance does the filtering
 query II
 EXPLAIN SELECT sys_id FROM sn.incident WHERE sys_updated_on >= getvariable('since');
 ----
 physical_plan	<REGEX>:.*sys_updated_on>=.*
 
-# a record changed in the meantime: simulated by an outdated local copy
+# records that changed while the last load ran: older than the newest one here, and still corrected
 statement ok
-UPDATE incidents SET title = 'outdated' WHERE sys_updated_on = getvariable('since');
+UPDATE incident_copy SET title = 'outdated' WHERE sys_updated_on >= getvariable('since');
 
 statement ok
-INSERT OR REPLACE INTO incidents
-SELECT sys_id, number, short_description, state.display, sys_updated_on FROM sn.incident
-WHERE sys_updated_on >= getvariable('since');
+INSERT OR REPLACE INTO incident_copy
+SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident WHERE sys_updated_on >= getvariable('since');
 
-query II
-SELECT count(*) FILTER (title = 'outdated'), count(*) = (SELECT count(*) FROM sn.incident) FROM incidents;
-----
-0	true
-
-# deleted records do not show up as changes: compare the ids now and then
 query I
-SELECT count(*) FROM incidents ANTI JOIN sn.incident USING (sys_id);
+SELECT count(*) FROM incident_copy WHERE title = 'outdated';
 ----
 0
 
-# a file for the others
+# a record deleted in ServiceNow goes, but not the whole copy when the user suddenly sees (nearly) nothing
 statement ok
-COPY incidents TO '{TEST_DIR}/incidents.parquet';
+INSERT INTO incident_copy VALUES ('gone', 'INC-gone', 'deleted in ServiceNow', now());
+
+statement ok
+CREATE OR REPLACE TEMP TABLE current_ids AS SELECT sys_id FROM sn.incident;
+
+statement ok
+CREATE MACRO copied() AS (SELECT count(*) FROM incident_copy);
 
 query I
-SELECT (SELECT count(*) FROM '{TEST_DIR}/incidents.parquet') = (SELECT count(*) FROM incidents);
+SELECT copied() - (SELECT count(*) FROM current_ids);
+----
+1
+
+statement ok
+DELETE FROM incident_copy
+WHERE sys_id NOT IN (SELECT sys_id FROM current_ids)
+  AND (SELECT count(*) FROM incident_copy ANTI JOIN current_ids USING (sys_id)) <= 0.05 * (SELECT count(*) FROM incident_copy);
+
+query I
+SELECT copied() - (SELECT count(*) FROM current_ids);
+----
+0
+
+statement ok
+DELETE FROM current_ids;
+
+statement ok
+DELETE FROM incident_copy
+WHERE sys_id NOT IN (SELECT sys_id FROM current_ids)
+  AND (SELECT count(*) FROM incident_copy ANTI JOIN current_ids USING (sys_id)) <= 0.05 * (SELECT count(*) FROM incident_copy);
+
+query I
+SELECT copied() = (SELECT count(*) FROM sn.incident) AND copied() > 0;
+----
+true
+
+# a file for the others
+statement ok
+COPY incident_copy TO '{TEST_DIR}/incidents.parquet';
+
+query I
+SELECT (SELECT count(*) FROM '{TEST_DIR}/incidents.parquet') = (SELECT count(*) FROM incident_copy);
 ----
 true

@@ -99,8 +99,9 @@ static void PageSizeIsPositive(ClientContext &, SetScope, Value &v) {
 }
 
 static void StreamsInRange(ClientContext &, SetScope, Value &v) {
-	if (!v.IsNull() && (IntegerValue::Get(v) < 1 || IntegerValue::Get(v) > 32)) {
-		throw InvalidInputException("servicenow_max_streams must be between 1 and 32, got " + v.ToString());
+	if (v.IsNull() || IntegerValue::Get(v) < 1 || IntegerValue::Get(v) > 32) {
+		throw InvalidInputException("servicenow_max_streams must be between 1 and 32; RESET servicenow_max_streams restores the "
+		                            "default (2)");
 	}
 }
 
@@ -137,8 +138,9 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "slows down. 1: one after the other, in sys_id order.",
 	                          LogicalType::INTEGER, Value::INTEGER(2), StreamsInRange);
 	config.AddExtensionOption("servicenow_partition_threshold",
-	                          "Estimated rows still to read above which a scan uses several streams. NULL: when more than about "
-	                          "four seconds of work remain.",
+	                          "Use several requests at a time (servicenow_max_streams) only if more than this many rows are estimated to "
+	                          "remain after the first page. NULL: if more than three pages and about four seconds of reading "
+	                          "remain. 0: whenever rows remain.",
 	                          LogicalType::BIGINT, Value(LogicalType::BIGINT), ThresholdIsNotNegative);
 	config.AddExtensionOption("servicenow_metadata_ttl",
 	                          "Seconds before an attached table's columns are read from the instance again "

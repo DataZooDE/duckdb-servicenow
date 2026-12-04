@@ -333,7 +333,12 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]'
 statement error
 SET servicenow_max_streams = 0;
 ----
-servicenow_max_streams must be between 1 and 32, got 0
+servicenow_max_streams must be between 1 and 32; RESET servicenow_max_streams restores the default (2)
+
+statement error
+SET servicenow_max_streams = NULL;
+----
+servicenow_max_streams must be between 1 and 32; RESET servicenow_max_streams restores the default (2)
 
 statement error
 SET servicenow_partition_threshold = -1;

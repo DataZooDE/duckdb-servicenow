@@ -87,6 +87,11 @@ Not tested, only fixed: the five-second limit of suggestions when a pause starts
 Accepted and documented: the pause an instance asks for holds for all logins of this process on that instance; a LIMIT
 that is not directly above the scan (a local filter in between) may wait for a pausing stream; pages do not grow again.
 
+**Crew review 6, usability (README, settings, error texts).** All findings accepted. The README's nightly load could empty the local
+copy when the user loses a role, and missed records changed during a load: it now has an overlap of a day and a limit on
+deletions, the story runs the same statements, and the README test runs the nightly part again in a new process. Texts for
+401, 403, 429, 5xx, web pages and `CREATE TABLE` say what to do next.
+
 ## Open
 
 

@@ -57,6 +57,12 @@ auto SetSchemaName(I &info, const string &name, long)
 	                                     "data model in ServiceNow");
 }
 
+[[noreturn]] void NotHere(const string &what) {
+	throw NotImplementedException(what + " is not supported on an attached ServiceNow instance. To keep a result, create it in "
+	                                     "a local database, for example: CREATE TABLE memory.main.my_copy AS SELECT ... "
+	                                     "(with a database file, its name instead of memory)");
+}
+
 struct AttachConfig {
 	string path;
 	Credentials creds;
@@ -263,10 +269,10 @@ public:
 		NotSupported("CREATE FUNCTION");
 	}
 	optional_ptr<CatalogEntry> CreateTable(CatalogTransaction, BoundCreateTableInfo &) override {
-		NotSupported("CREATE TABLE");
+		NotHere("CREATE TABLE");
 	}
 	optional_ptr<CatalogEntry> CreateView(CatalogTransaction, CreateViewInfo &) override {
-		NotSupported("CREATE VIEW");
+		NotHere("CREATE VIEW");
 	}
 	optional_ptr<CatalogEntry> CreateSequence(CatalogTransaction, CreateSequenceInfo &) override {
 		NotSupported("CREATE SEQUENCE");
@@ -456,7 +462,7 @@ public:
 	}
 	PhysicalOperator &PlanCreateTableAs(ClientContext &, PhysicalPlanGenerator &, LogicalCreateTable &,
 	                                    PhysicalOperator &) override {
-		NotSupported("CREATE TABLE AS");
+		NotHere("CREATE TABLE AS");
 	}
 	PhysicalOperator &PlanInsert(ClientContext &, PhysicalPlanGenerator &, LogicalInsert &,
 	                             optional_ptr<PhysicalOperator>) override {

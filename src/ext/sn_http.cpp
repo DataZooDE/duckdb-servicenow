@@ -378,7 +378,7 @@ private:
 		throw IOException(text + "If the instance or a proxy uses a private CA, name its certificate file in "
 		                         "servicenow_ca_cert_file");
 	}
-	throw IOException(text + "Check that the instance is up and reachable" +
+	throw IOException(text + "Check that the instance is up and reachable from this machine; behind a proxy, set HTTPS_PROXY before starting DuckDB" +
 	                  (method == "GET" ? "; servicenow_max_retries sets how often a read is retried" : ""));
 }
 
@@ -548,6 +548,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			open();
 			continue;
 		}
+		attempts = attempt + 1;
 		last_ms = std::chrono::duration<double, std::milli>(took).count();
 		auto kind = ParseError(r.status, "").kind;
 		// a gateway gave up on the page: at once if it waited for long, otherwise when it does so again
@@ -579,14 +580,31 @@ string SnClient::Redact(const string &text) const {
 }
 
 string SnClient::Advice(int status) const {
-	if (status == 401) {
-		return ". " + instance.base + " rejected the credentials of secret '" + creds.secret_name + "'; check its " +
-		       (creds.kind == AuthKind::BASIC ? "USERNAME and PASSWORD" : "CLIENT_ID and CLIENT_SECRET");
+	const string tried = attempts > 1 ? " after " + std::to_string(attempts) + " attempts" : string();
+	switch (status) {
+	case 401:
+		if (creds.kind != AuthKind::BASIC) {
+			return ". " + instance.base + " rejected the login of secret '" + creds.secret_name +
+			       "'. Check its CLIENT_ID and CLIENT_SECRET";
+		}
+		return ". " + instance.base + " rejected the login of secret '" + creds.secret_name +
+		       "'. Check its USERNAME and PASSWORD. If they are right, the user may lack the role snc_basic_auth_api_access, "
+		       "which recent releases require for password logins: ask the instance's administrator";
+	case 403:
+		return ". The user of secret '" + creds.secret_name + "' may not read this on " + instance.base +
+		       ". Ask the administrator for read access to the table and, on recent releases, for the role "
+		       "snc_platform_rest_api_access";
+	case 429:
+		return ". The instance still limits this user's requests" + tried +
+		       ". Run the load later, lower servicenow_max_streams, or ask the administrator about the rate limit";
+	case 502:
+	case 503:
+	case 504:
+		return ". The instance or a proxy in front of it was not available" + tried +
+		       ". Try again later; servicenow_max_retries sets how often a read is repeated";
+	default:
+		return "";
 	}
-	if (status == 403) {
-		return ". The user of secret '" + creds.secret_name + "' lacks a role or an ACL denies it on " + instance.base;
-	}
-	return "";
 }
 
 string SnClient::AuthorizationHeader(bool force_refresh) {
@@ -648,7 +666,8 @@ string SnClient::AuthorizationHeader(bool force_refresh) {
 		yyjson_doc_free(doc);
 	}
 	if (token.empty()) {
-		throw IOException("ServiceNow token response from " + instance.base + "/oauth_token.do has no access_token");
+		throw IOException("ServiceNow token response from " + instance.base + "/oauth_token.do has no access_token. Check that CLIENT_ID belongs to an OAuth client on this instance that allows the client "
+		                  "credentials grant");
 	}
 	last_token = token;
 	std::lock_guard<std::mutex> guard(token_mutex);
@@ -677,7 +696,9 @@ HttpResponse SnClient::Send(const string &method, const string &path, const Quer
 	// a 200 with an HTML body is a login or hibernation page, not data
 	auto first = r.body.find_first_not_of(" \t\r\n");
 	if (first != string::npos && r.body[first] == '<') {
-		throw IOException(FormatError(ParseError(r.status, Redact(r.body)), method, PathOnly(path)));
+		throw IOException(FormatError(ParseError(r.status, Redact(r.body)), method, PathOnly(path)) +
+		                  ". Check that INSTANCE is the instance's own address, that the instance is not hibernating, and that no "
+		                  "proxy or single sign-on page answers for it");
 	}
 	return r;
 }
@@ -701,7 +722,8 @@ HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &qu
 		throw IOException(text);
 	}
 	default:
-		throw IOException("ServiceNow: unexpected response to GET " + path + " (no JSON \"result\" array)");
+		throw IOException("ServiceNow: unexpected response to GET " + path + " (no JSON \"result\" array). Check that INSTANCE points to the "
+		                  "instance itself and that no proxy changes the answer");
 	}
 }
 

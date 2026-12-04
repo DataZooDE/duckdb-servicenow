@@ -33,7 +33,7 @@ CREATE SECRET sn_bad (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNA
 statement error
 SELECT * FROM servicenow_ping('sn_bad');
 ----
-ServiceNow 401 on GET /api/now/table/sys_db_object: User is not authenticated (Required to provide Auth information). ${SERVICENOW_MOCK_URL} rejected the credentials of secret 'sn_bad'; check its USERNAME and PASSWORD
+ServiceNow 401 on GET /api/now/table/sys_db_object: User is not authenticated (Required to provide Auth information). ${SERVICENOW_MOCK_URL} rejected the login of secret 'sn_bad'. Check its USERNAME and PASSWORD. If they are right, the user may lack the role snc_basic_auth_api_access, which recent releases require for password logins: ask the instance's administrator
 
 statement ok
 CREATE SECRET sn_oauth (TYPE servicenow, PROVIDER oauth_client_credentials, INSTANCE '${SERVICENOW_MOCK_URL}',
@@ -51,7 +51,7 @@ CREATE SECRET sn_oauth_bad (TYPE servicenow, PROVIDER oauth_client_credentials, 
 statement error
 SELECT * FROM servicenow_ping('sn_oauth_bad');
 ----
-ServiceNow 401 on POST /oauth_token.do: access_denied (Client authentication failed). ${SERVICENOW_MOCK_URL} rejected the credentials of secret 'sn_oauth_bad'; check its CLIENT_ID and CLIENT_SECRET
+ServiceNow 401 on POST /oauth_token.do: access_denied (Client authentication failed). ${SERVICENOW_MOCK_URL} rejected the login of secret 'sn_oauth_bad'. Check its CLIENT_ID and CLIENT_SECRET
 
 # every request identifies the client
 query I
@@ -77,4 +77,4 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[{"ta
 statement error
 SELECT * FROM servicenow_ping('sn');
 ----
-ServiceNow 403 on GET /api/now/table/sys_db_object: User Not Authorized (ACL denies read on sys_db_object). The user of secret 'sn' lacks a role or an ACL denies it on ${SERVICENOW_MOCK_URL}
+ServiceNow 403 on GET /api/now/table/sys_db_object: User Not Authorized (ACL denies read on sys_db_object). The user of secret 'sn' may not read this on ${SERVICENOW_MOCK_URL}. Ask the administrator for read access to the table and, on recent releases, for the role snc_platform_rest_api_access

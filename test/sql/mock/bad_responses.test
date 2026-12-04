@@ -105,3 +105,48 @@ query I
 SELECT count(*) FROM sn.problem;
 ----
 10
+
+# what a nightly job's log says when the instance does not give in: what, how often tried, and what to do
+statement ok
+RESET servicenow_page_size;
+
+statement ok
+SET servicenow_max_retries = 1;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "status": 429, "message": "Rate limit", "headers": {"Retry-After": "0"}, "times": 2}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow 429 on GET /api/now/table/incident: Rate limit. The instance still limits this user's requests after 2 attempts. Run the load later, lower servicenow_max_streams, or ask the administrator about the rate limit
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "status": 503, "message": "Down", "headers": {"Retry-After": "0"}, "times": 2}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+ServiceNow 503 on GET /api/now/table/incident: Down. The instance or a proxy in front of it was not available after 2 attempts. Try again later; servicenow_max_retries sets how often a read is repeated
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "status": 403, "message": "No", "times": 1}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+The user of secret 'sn' may not read this on ${SERVICENOW_MOCK_URL}. Ask the administrator for read access to the table and, on recent releases, for the role snc_platform_rest_api_access
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "body": {"hello": 1}, "times": 1}]');
+
+statement error
+SELECT count(*) FROM sn.incident;
+----
+(no JSON "result" array). Check that INSTANCE points to the instance itself and that no proxy changes the answer
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+statement ok
+RESET servicenow_max_retries;

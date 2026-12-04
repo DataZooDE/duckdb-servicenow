@@ -37,5 +37,9 @@ Machine: AMD Ryzen 9 3950X, mock and client on the same host.
 
 Single runs on 2026-12-04; repeated runs differ by some tenths of a second.
 
+**Cost of a page on the same instance:** one request for 1,000 rows of `cmdb_ci`, sent directly: 0.3 s with `sys_id` only, 1.0 s
+with 5 fields, 5.9 s with all fields, 10.2 s with all fields and `sysparm_display_value=all` (what reading `.display` and
+`.value` sends).
+
 **Large scan on the same instance:** 134,088 rows of `sys_dictionary`, 5 fields: 229 s with one stream, 116 s with two (the
 default), 62 s with four. The same counts each time, no 429.

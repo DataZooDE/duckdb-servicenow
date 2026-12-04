@@ -8,8 +8,8 @@ real instance (a developer instance). `INSERT`, `UPDATE` and `DELETE` are in dev
 
 ## Load it
 
-There is no published build yet. Build it (see [below](#build-and-test)), start a DuckDB CLI of the same
-version with `duckdb -unsigned`, and load the file:
+There is no published build yet. Build it (see [below](#build-and-test)), start the DuckDB CLI of the version you built
+against (the `duckdb` submodule) in the repository directory with `duckdb -unsigned`, and load the file:
 
 ```sql
 LOAD 'build/release/extension/servicenow/servicenow.duckdb_extension';
@@ -36,6 +36,9 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 
 - **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`).
 - **`CREATE SECRET` does not check the login.** `servicenow_ping` does, with the same request `ATTACH` makes.
+- **In a script,** take the password from the environment (DuckDB CLI): `PASSWORD getenv('SN_PASSWORD')`.
+- **Behind a proxy,** set `HTTPS_PROXY` (and `NO_PROXY`) before you start DuckDB. For a private CA:
+  `SET servicenow_ca_cert_file = '/path/ca.pem'`.
 - **Rights the user needs:** read access to the tables you query, and to `sys_db_object` and `sys_dictionary`, where the
   column types come from; on recent releases also the roles `snc_platform_rest_api_access` (Table API) and, for a
   password login that is not a "Machine" user, `snc_basic_auth_api_access`. Without the latter, a correct password gets a 401.
@@ -49,11 +52,12 @@ DESCRIBE it.problem;                                    -- ... but every table c
 SELECT * FROM servicenow_describe('it', 'incident');    -- ServiceNow types, references, labels
 ```
 
-Without `INCLUDE`, `SHOW TABLES` lists every table by name (about 3 seconds for 6,700 tables). Columns are read when you
+Without `INCLUDE`, `SHOW TABLES` lists every table by name (3 to 5 seconds for 6,800 tables on a developer instance). Columns are read when you
 use a table, so `duckdb_columns()` and `information_schema.columns` show **one column `__` of type `UNKNOWN`** for tables
 you have not used yet. Queries and `DESCRIBE` are always complete. With `INCLUDE` the listing is complete, too.
 
-A field added in ServiceNow shows up after an hour, or at once with `servicenow_refresh_metadata('sn', 'incident')`.
+A field added in ServiceNow shows up after an hour, or at once after
+`SELECT * FROM servicenow_refresh_metadata('sn', 'incident');`
 
 ## References and choices are structs
 
@@ -66,7 +70,7 @@ A field added in ServiceNow shows up after an hour, or at once with `servicenow_
 In list fields (`watch_list`) each member is an array. Currency fields have the members `amount` and `currency`.
 
 ```sql
-SELECT count(*) FROM sn.incident WHERE priority.value IN ('1', '2');       -- runs on the instance
+SELECT count(*) FROM sn.incident WHERE priority.value IN ('1', '2');       -- the filter runs on the instance, DuckDB counts
 
 SELECT i.number, u.name, u.email                                           -- join on the sys_id
 FROM sn.incident i JOIN sn.sys_user u ON i.caller_id.value = u.sys_id
@@ -87,13 +91,15 @@ Comparing the struct itself is the most common first mistake:
 `EXPLAIN` shows the encoded query each scan sends; `none (reads the whole table)` means every row is
 transferred and filtered in DuckDB.
 
-| Sent to the instance | Filtered in DuckDB |
+| Sent to the instance | Done in DuckDB |
 |---|---|
 | `=`, `IN`, `BETWEEN` and ranges on numbers and times | casts and functions: `priority.value::INTEGER <= 2` |
 | `active`, `NOT active` | anything on `.display` |
 | `=`, `IN`, `LIKE 'x%'`, `LIKE '%x%'` on text | `<>`, `<`, `>` on text; ranges and `LIKE` on `.value` |
 | `=`, `IN` on `.value` | durations, joins, `count(*)`, `ORDER BY ... LIMIT` |
 | `IS NULL` | |
+
+`count(*)` and `ORDER BY ... LIMIT` without a filter read the whole table (`count(*)` only the `sys_id`).
 
 DuckDB re-checks a sent filter wherever the instance may be less strict, for example because it ignores
 case. So the result is the same with and without sending it (`SET servicenow_pushdown = false` to compare),
@@ -106,33 +112,53 @@ EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE '
 ## Large tables and nightly loads
 
 - **Name the columns you need.** ServiceNow takes time per field. On a developer instance, 1,000 records of `cmdb_ci` took
-  1 second with 5 fields, 6 seconds with all of them and 10 seconds with the display values too.
+  1 second with 5 fields, 6 seconds with all of them, and 10 seconds when the `.display` members were read too.
 - **Two requests at a time by default**, once more than about four seconds of reading remain. `SET servicenow_max_streams = 4`
-  was almost twice as fast again: 134,000 records with 5 fields in 229 s (1), 116 s (2) and 62 s (4). Ask the instance's
-  administrator first, because other integrations share the same capacity. The extension slows down when the instance
-  throttles it or answers much more slowly.
+  allows more: 134,000 records with 5 fields took 229 s with one request at a time, 116 s with two and 62 s with four. Ask
+  the instance's administrator first, because other integrations share the same capacity.
+- **The limit applies to all reads of one instance in one DuckDB process together.** Two jobs at the same time each have
+  their own. The extension asks for less when the instance throttles it or answers much more slowly.
+- **A throttled read is repeated up to 5 times** (`servicenow_max_retries`). After that the statement fails, and an `INSERT`
+  leaves the local table as it was, so you can run it again.
 - **Rows arrive in no particular order** unless you use `ORDER BY` or `servicenow_max_streams = 1`.
-- **A scan is not a snapshot.** A record created or deleted while the scan runs may be in the result or not.
+- **A scan is not a snapshot.** A record created, changed or deleted while the scan runs may appear in its old state, its new
+  state or not at all. Incremental loads therefore need an overlap longer than the longest load.
 
-Load everything once, then only what changed. Put the date in a variable first: with a subquery in the filter, the whole
-table is read.
+All settings: `SELECT name, value, description FROM duckdb_settings() WHERE name LIKE 'servicenow%';`
+
+**A local copy that follows ServiceNow.** Use a database file (`duckdb -unsigned servicenow.duckdb`); without one, the copy is
+gone when DuckDB exits. Each night is a new session: run `LOAD`, `CREATE SECRET` and `ATTACH` again first, and start the script
+with `-bail`, so that it stops at the first error.
 
 ```sql
-CREATE TABLE incidents (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, sys_updated_on TIMESTAMPTZ);
-INSERT INTO incidents SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident;
-
-SET VARIABLE since = (SELECT max(sys_updated_on) FROM incidents);      -- the next night
-INSERT OR REPLACE INTO incidents
-SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident
-WHERE sys_updated_on >= getvariable('since');
-
-DELETE FROM incidents WHERE sys_id NOT IN (SELECT sys_id FROM sn.incident);   -- deleted in ServiceNow, or hidden from you
+-- once
+CREATE TABLE incident_copy (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, sys_updated_on TIMESTAMPTZ);
 ```
+
+```sql
+-- every night, also the first: a day back, because a record changed during the last load may have been read before the change
+SET VARIABLE since = (SELECT coalesce(max(sys_updated_on) - INTERVAL 1 DAY, TIMESTAMPTZ '1970-01-01 00:00:00+00') FROM incident_copy);
+INSERT OR REPLACE INTO incident_copy
+SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident
+WHERE sys_updated_on >= getvariable('since');     -- with a subquery here, the whole table would be read
+```
+
+Deleted records do not show up as changes. This reads the `sys_id` of every record, so run it weekly for a large table:
+
+```sql
+-- deletes from the local copy only, and nothing if more than 5 % would go: then check the user's roles first
+CREATE OR REPLACE TEMP TABLE current_ids AS SELECT sys_id FROM sn.incident;
+DELETE FROM incident_copy
+WHERE sys_id NOT IN (SELECT sys_id FROM current_ids)
+  AND (SELECT count(*) FROM incident_copy ANTI JOIN current_ids USING (sys_id)) <= 0.05 * (SELECT count(*) FROM incident_copy);
+```
+
+Adjust the 5 % to your table. Records newly hidden from the user count as deleted, too, as long as they stay below it.
 
 ## Check your data
 
 - **Missing rows or columns full of NULL can be a rights problem.** ServiceNow hides records and fields the
-  user may not read, without an error. Check the user's roles before you trust a count.
+  user may not read, without an error. Compare `SELECT count(*)` with the number of records an administrator sees in the ServiceNow list.
 - **Empty values are NULL, also in text columns.** Use `IS NULL`; `= ''` finds nothing.
 - **Values that do not parse are NULL and logged.** Ask for them in the same connection as the load.
 

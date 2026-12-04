@@ -115,6 +115,7 @@ private:
 	shared_ptr<SharedGovernor> governor;
 	Governor::Permit last_permit;
 	double last_ms = 0;
+	int attempts = 1; // for the last answer
 	std::chrono::steady_clock::time_point deadline; // the epoch: none
 	string ca_file;
 	string last_token;
