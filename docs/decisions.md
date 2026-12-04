@@ -50,6 +50,15 @@ have named parameters; `servicenow_refresh_metadata` rejects typos; EXPLAIN no l
 **Deferred:** query id and time in `servicenow_conversion_failures()`, and a setting that turns such values
 into errors (new public surface, needs a decision).
 
+## Crew review 3, design of Phase 6 (2026-12-04)
+
+Members: design, correctness, performance, pragmatist (codex and claude). Verdict on the first draft: change
+it. Accepted: no thread waits for another (the draft would have hung on `LIMIT 10`), a permit per HTTP attempt,
+throttle epochs, a window that appears only after the first 429, a guard against ids outside a range, no COUNT
+before partitioning, no offset probes, no page-size halving yet. Kept against the advice to defer: splitting a
+skewed range, in a form without requests and without waiting (a requirement of this phase). Open: whether to
+drop the `sys_created_on` fallback. Details: `docs/design/phase-6-parallel-scans.md`.
+
 ## Open
 
 - **What a restricted user gets for `sys_choice`.** An empty answer would turn choice fields into plain
