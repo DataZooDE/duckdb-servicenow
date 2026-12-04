@@ -35,6 +35,16 @@ class KeepAliveHandler(WSGIRequestHandler):
         data = b"".join(chunks)
         status, headers = started
         code, _, reason = status.partition(" ")
+        try:
+            self._answer(code, reason, headers, data, broken)
+        except OSError:  # the "close_before" fault, or a client that left
+            self.close_connection = True
+        if broken:
+            self.close_connection = True
+        if hasattr(app_iter, "close"):
+            app_iter.close()
+
+    def _answer(self, code: str, reason: str, headers, data: bytes, broken: bool) -> None:
         self.send_response(int(code), reason)
         for k, v in headers:
             if k.lower() not in ("connection", "content-length") or (broken and k.lower() == "content-length"):
@@ -45,10 +55,6 @@ class KeepAliveHandler(WSGIRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
         self.wfile.flush()
-        if broken:
-            self.close_connection = True
-        if hasattr(app_iter, "close"):
-            app_iter.close()
 
 
 def serve(app, host: str, port: int, **kw):

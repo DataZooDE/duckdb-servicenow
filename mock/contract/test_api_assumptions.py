@@ -165,6 +165,23 @@ def test_a_table_and_all_its_ancestors_in_one_request(client):
     assert r.headers["X-Total-Count"] == "1" and "Link" not in r.headers
 
 
+@pytest.mark.assumption("A-4")
+def test_the_ancestor_request_the_extension_sends(client):
+    """Hierarchy::Fields(7): id and name per level, and the id of one more parent; all keys come back."""
+    fields, path = "name,super_class", "super_class"
+    for _ in range(7):
+        fields += f",{path}.name,{path}.super_class"
+        path += ".super_class"
+    r = client.get("/api/now/table/sys_db_object", params={
+        "sysparm_query": "nameINcmdb_ci_server,sys_user", "sysparm_exclude_reference_link": "true", "sysparm_fields": fields + ",sys_id"})
+    rows = {x["name"]: x for x in r.json()["result"]}
+    for row in rows.values():
+        assert set(fields.split(",")) <= set(row)
+    assert rows["sys_user"]["super_class"] == "" and rows["sys_user"]["super_class.name"] == ""
+    walked = [v for k, v in sorted(rows["cmdb_ci_server"].items(), key=lambda kv: len(kv[0])) if k.endswith(".name") and v]
+    assert len(walked) >= 2 and walked[-1].startswith("cmdb")
+
+
 # --- A-7 / A-8 wire formats --------------------------------------------------------------------------
 @pytest.mark.assumption("A-7")
 def test_currency_wire_format(client, observe):

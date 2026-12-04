@@ -92,6 +92,17 @@ SELECT count(*) FROM duckdb_tables() WHERE database_name = 'target';
 ----
 0
 
+statement ok
+USE sn;
+
+statement error
+EXPORT DATABASE '{TEST_DIR}/exported';
+----
+<REGEX>:.*(__|not loaded).*
+
+statement ok
+USE memory;
+
 # with INCLUDE everything listed is complete from the start
 statement ok
 ATTACH '' AS few (TYPE servicenow, SECRET sn, INCLUDE ['incident', 'sys_user*']);

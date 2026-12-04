@@ -133,6 +133,15 @@ public:
 		auto names = Names(context, client);
 		if (!config.include.empty()) {
 			Ensure(context, client, names);
+		} else {
+			vector<string> used; // these show their columns, so they are as fresh as a lookup would be
+			{
+				lock_guard<mutex> guard(lock);
+				for (auto &kv : tables) {
+					used.push_back(kv.first);
+				}
+			}
+			Ensure(context, client, used);
 		}
 		lock_guard<mutex> guard(lock);
 		for (auto &n : names) {
@@ -177,7 +186,7 @@ public:
 		{
 			lock_guard<mutex> guard(lock);
 			names = known_names;
-			fetch = names.empty() && StringUtil::Lower(wanted) == last_miss && now >= no_names_before;
+			fetch = !names_valid && StringUtil::Lower(wanted) == last_miss && now >= no_names_before;
 		}
 		if (fetch) {
 			try {
@@ -218,15 +227,7 @@ public:
 			return nullptr;
 		}
 		SnClient client(context, config.creds);
-		Ensure(context, client, {name});
-		lock_guard<mutex> guard(lock);
-		auto it = tables.find(name);
-		if (it == tables.end()) {
-			last_miss = name;
-			missed_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-			return nullptr;
-		}
-		return it->second.get();
+		return Ensure(context, client, {name});
 	}
 
 	//! Drops the cached columns of one table (or all, empty name). Returns the tables dropped.
@@ -234,6 +235,8 @@ public:
 		meta.Clear();
 		vector<string> dropped;
 		lock_guard<mutex> guard(lock);
+		version++;
+		names_valid = false;
 		known_names.clear();
 		last_miss.clear();
 		for (auto it = tables.begin(); it != tables.end();) {
@@ -288,8 +291,10 @@ public:
 private:
 	static int64_t Ttl(ClientContext &context) {
 		Value v;
-		return duckdb_compat::TryGetContextSetting(context, "servicenow_metadata_ttl", v) && !v.IsNull() ? v.GetValue<int64_t>()
-		                                                                                                  : 3600;
+		const int64_t ttl = duckdb_compat::TryGetContextSetting(context, "servicenow_metadata_ttl", v) && !v.IsNull()
+		                        ? v.GetValue<int64_t>()
+		                        : 3600;
+		return MinValue<int64_t>(ttl, 10LL * 365 * 86400);
 	}
 	static bool Expired(ClientContext &context, const SnTable &table) {
 		return std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(Ttl(context));
@@ -298,16 +303,21 @@ private:
 	//! The names this catalog lists, read with one request and kept as long as other metadata.
 	vector<string> Names(ClientContext &context, SnClient &client) {
 		const auto now = std::chrono::steady_clock::now();
+		uint64_t started;
 		{
 			lock_guard<mutex> guard(lock);
-			if (!known_names.empty() && now - names_loaded < std::chrono::seconds(Ttl(context))) {
+			started = version;
+			if (names_valid && now - names_loaded < std::chrono::seconds(Ttl(context))) {
 				return known_names;
 			}
 		}
 		auto names = meta.List(client, config.include);
 		lock_guard<mutex> guard(lock);
-		known_names = names;
-		names_loaded = now;
+		if (version == started) { // not after a refresh that came in between
+			known_names = names;
+			names_loaded = now;
+			names_valid = true;
+		}
 		return names;
 	}
 
@@ -332,45 +342,63 @@ private:
 		tables.erase(it);
 	}
 
-	//! Entries for the names not loaded yet or expired; a failed request changes nothing.
-	void Ensure(ClientContext &context, SnClient &client, const vector<string> &names) {
-		vector<string> todo;
-		bool reload = false;
-		{
+	//! Loads the names not loaded yet or expired; a failed request changes nothing. Returns the entry of the first
+	//! name; null when the instance does not know it.
+	optional_ptr<SnTable> Ensure(ClientContext &context, SnClient &client, const vector<string> &names) {
+		for (int attempt = 0;; attempt++) {
+			vector<string> todo;
+			bool reload = false;
+			uint64_t started;
+			{
+				lock_guard<mutex> guard(lock);
+				started = version;
+				for (auto &n : names) {
+					auto it = tables.find(n);
+					if (it == tables.end() || Expired(context, *it->second)) {
+						reload = reload || it != tables.end();
+						todo.push_back(n);
+					}
+				}
+				if (todo.empty()) {
+					auto it = names.empty() ? tables.end() : tables.find(names[0]);
+					return it == tables.end() ? nullptr : it->second.get();
+				}
+			}
+			auto loaded = meta.Load(client, todo, Ttl(context), reload);
 			lock_guard<mutex> guard(lock);
-			for (auto &n : names) {
+			if (version != started && attempt < 5) {
+				continue; // somebody asked for fresh metadata while this was on its way
+			}
+			for (auto &n : todo) { // a table that was dropped on the instance
 				auto it = tables.find(n);
-				if (it == tables.end() || Expired(context, *it->second)) {
-					reload = reload || it != tables.end();
-					todo.push_back(n);
+				if (it != tables.end() && !loaded.count(n)) {
+					Retire(it);
 				}
 			}
-		}
-		if (todo.empty()) {
-			return;
-		}
-		auto schemas = meta.Load(client, todo, Ttl(context), reload);
-		lock_guard<mutex> guard(lock);
-		for (auto &n : todo) { // a table that was dropped on the instance
-			auto it = tables.find(n);
-			if (it != tables.end() && !schemas.count(n)) {
-				Retire(it);
-			}
-		}
-		for (auto &kv : schemas) {
-			auto it = tables.find(kv.first);
-			if (it != tables.end()) {
-				if (it->second->sn == kv.second) {
-					it->second->loaded = std::chrono::steady_clock::now();
-					continue;
+			for (auto &kv : loaded) {
+				auto it = tables.find(kv.first);
+				if (it != tables.end()) {
+					if (it->second->sn == kv.second.schema) {
+						it->second->loaded = kv.second.since;
+						continue;
+					}
+					Retire(it);
 				}
-				Retire(it);
+				CreateTableInfo info(*this, duckdb_compat::FunctionName(kv.first));
+				for (auto &c : kv.second.schema.columns) {
+					info.columns.AddColumn(ColumnDefinition(duckdb_compat::FunctionName(c.name), LogicalTypeOf(c.kind)));
+				}
+				auto entry = make_uniq<SnTable>(catalog, *this, info, kv.second.schema, config.creds);
+				entry->loaded = kv.second.since;
+				tables[kv.first] = std::move(entry);
 			}
-			CreateTableInfo info(*this, duckdb_compat::FunctionName(kv.first));
-			for (auto &c : kv.second.columns) {
-				info.columns.AddColumn(ColumnDefinition(duckdb_compat::FunctionName(c.name), LogicalTypeOf(c.kind)));
+			auto it = names.empty() ? tables.end() : tables.find(names[0]);
+			if (it == tables.end()) {
+				last_miss = names.empty() ? "" : names[0];
+				missed_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+				return nullptr;
 			}
-			tables[kv.first] = make_uniq<SnTable>(catalog, *this, info, kv.second, config.creds);
+			return it->second.get();
 		}
 	}
 
@@ -380,7 +408,9 @@ private:
 	std::map<string, unique_ptr<SnTable>> tables;
 	vector<unique_ptr<SnTable>> retired;
 	std::map<string, unique_ptr<SnTable>> placeholders;
-	vector<string> known_names; // dropped by Refresh
+	uint64_t version = 0; // raised by Refresh: what was requested before is not published afterwards
+	vector<string> known_names;
+	bool names_valid = false;
 	std::chrono::steady_clock::time_point names_loaded;
 	std::chrono::steady_clock::time_point no_names_before; // after a failed attempt to fetch them for a suggestion
 	string last_miss;

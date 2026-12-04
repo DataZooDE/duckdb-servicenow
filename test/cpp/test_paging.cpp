@@ -97,9 +97,14 @@ TEST_CASE("with a count X-Total-Count is the total of the query, not this page",
 	PageCursor all; // everything fits: no Link header, no second request
 	CHECK(all.Advance(91, 1000, "zz", "", 91, counted) == PageStep::OK);
 	CHECK(all.done);
-	PageCursor hidden; // 10 of 91 rows hidden: still everything
+	PageCursor hidden; // 10 of 91 rows hidden, or the instance capped the limit and a gateway dropped Link: ask again
 	hidden.Advance(81, 1000, "zz", "", 91, counted);
-	CHECK(hidden.done);
+	CHECK_FALSE(hidden.done);
+	CHECK(hidden.last_sys_id == "zz");
+	PageCursor nothing_seen; // all rows of this page hidden, position unknown: the caller goes on without a count
+	nothing_seen.Advance(0, 1000, "", "", 500, counted);
+	CHECK_FALSE(nothing_seen.done);
+	CHECK(nothing_seen.offset == 0);
 	PageCursor capped; // the instance returned less than asked: Link names the next page
 	capped.Advance(100, 1000, "aa", kNext, 2000, counted);
 	CHECK_FALSE(capped.done);

@@ -61,11 +61,24 @@ before partitioning, no offset probes, no page-size halving yet. Kept against th
 skewed range, in a form without requests and without waiting (a requirement of this phase). Open: whether to
 drop the `sys_created_on` fallback. Details: `docs/design/phase-6-parallel-scans.md`.
 
+## Read efficiency (2026-12-04)
+
+Researched with the web and a crew (performance, design, correctness, pragmatist, data engineer), measured on the PDI.
+ServiceNow's time is per cell, not per byte; a new connection costs 0.34 s; requests that share a session are processed
+one after the other. Decided by the product owner: listings by name with a `__` marker column, 2 streams by default,
+no `sys_created_on` fallback. Rejected: Batch API for reads (slower), `/api/now/ui/meta` (undocumented, slower), a page
+size "proven" on one table as proof of the end of another, metadata on disk, offset paging, `count(*)` on the server.
+
+**Crew review 4 (steps 1 to 3: correctness, security, maintainability, testing).** All findings accepted. Fixed, test first
+where a test can show it: a counted page counted as the end although rows were missing (capped limit without Link header);
+expired TLS connections were closed under the pool's lock and could wait minutes for a dead peer; "5 seconds at most" was
+per request and could double; a listing or load that overlapped a refresh published old metadata; metadata could live for
+two TTLs; the pool was shared across fork(); 502 to 504 were retried for writes. The pool key is hashed, the pool has a
+global cap and connections a maximum age of 5 minutes. Left for Phase 9: httplib resends any request once when a TLS peer
+closes early, so writes need a guard against that. Not built: dropping connections on DETACH (they expire).
+
 ## Open
 
 
-- **Metadata is too slow on a real instance (must fix).** Measured on a PDI with 6,784 tables: `SHOW TABLES` without
-  `INCLUDE` did not finish in 240 s, the first query on `incident` took 7.5 s, a typo in any table name, also a local
-  one, about 15 s.
-- **Counting on the server can differ from counting rows** for a user with row-level ACLs, if the
-  Aggregate API ignores them. Decides whether aggregate pushdown may ever be on by default (Phase 7).
+- **Counting on the server differs from counting rows** for a user with row-level ACLs: on the PDI the Aggregate API
+  counted 183 rows of which the user may read none. Aggregate pushdown stays off by default (Phase 7).

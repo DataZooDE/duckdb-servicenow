@@ -23,7 +23,8 @@ struct PageCursor {
 	bool done = false;
 
 	//! `raw`: X-Total-Count, -1 if absent. Without a count it is the rows of this page before ACLs hid some; with one
-	//! (`counted`) the total of the query. `link`: the Link header, sent only with a count and only if rows follow.
+	//! (`counted`) the total of the query, which proves the end if all rows arrived; otherwise the caller must go on
+	//! without a count. `link`: the Link header, sent only with a count and only if rows follow.
 	PageStep Advance(uint64_t rows, uint64_t page_size, const std::string &page_last_sys_id, const std::string &link,
 	                 int64_t raw = -1, bool counted = false);
 };

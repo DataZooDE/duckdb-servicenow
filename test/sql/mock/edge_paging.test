@@ -131,3 +131,39 @@ query I
 SELECT count(*) = (SELECT count(*) FROM (DESCRIBE sn.incident)) AND count(*) > 30 FROM (DESCRIBE capped.incident);
 ----
 true
+
+# ... also when a gateway drops the Link header, and when rows are hidden on top of it
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 10, "no_link": 1}');
+
+statement ok
+ATTACH '' AS capped2 (TYPE servicenow, SECRET sn);
+
+query I
+SELECT count(*) = (SELECT count(*) FROM (DESCRIBE sn.incident)) FROM (DESCRIBE capped2.incident);
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM (SHOW TABLES FROM sn)) FROM (SHOW TABLES FROM capped2);
+----
+true
+
+statement ok
+DESCRIBE sn.sys_dictionary;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "sys_dictionary", "hide": "sys_id<5"}]');
+
+statement ok
+ATTACH '' AS capped3 (TYPE servicenow, SECRET sn);
+
+query I
+SELECT count(*) > 20 FROM (DESCRIBE capped3.incident);
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM sn.sys_dictionary WHERE name IN ('incident', 'task') AND "element" IS NOT NULL AND active AND sys_id >= '5') FROM (DESCRIBE capped3.incident);
+----
+true

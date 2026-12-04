@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import socket
+import ssl
+import threading
+import time
+
 INC = "/api/now/table/incident"
 Q = "ATTACH '' AS sn (TYPE servicenow, SECRET sn); SELECT count(*) FROM sn.incident;"
 
@@ -48,3 +53,57 @@ def test_a_changed_ca_is_used_at_once(tls, run):
                      "SELECT ok FROM servicenow_ping('sn');", s.url, f"SET servicenow_ca_cert_file = '{s.ca_file}';")
     assert rc != 0 and "SSL" in err
 
+
+
+def test_a_connection_that_closes_without_an_answer_is_replaced_at_once(server, run):
+    server.faults({"path": "/api/now/table/sys_dictionary", "close_before": True, "times": 1})
+    rc, out, err = run("SET servicenow_max_retries = 0; " + Q, server.url)
+    assert rc == 0, err
+    assert out.strip().endswith("60")
+
+
+def test_a_slow_answer_is_not_asked_for_twice(server, run):
+    """A time-out on a reused connection is a time-out, not a closed idle connection."""
+    server.faults({"path": "/api/now/table/sys_db_object", "skip": 2, "delay_ms": 30000, "times": 100})
+    t0 = time.monotonic()
+    rc, _, err = run("ATTACH '' AS sn (TYPE servicenow, SECRET sn); SELECT * FROM sn.incidnet;", server.url)
+    took = time.monotonic() - t0
+    assert rc != 0 and "does not exist" in err and '"incident"' not in err and "sn." not in err
+    assert 4 < took < 8
+    assert sum(r["path"].endswith("/sys_db_object") for r in server.requests()) == 3
+
+
+class DeadPeer:
+    """Answers the first TLS request properly, then neither reads nor closes: a VPN that went away."""
+
+    def __init__(self, ca) -> None:
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ca.issue_cert("localhost").configure_cert(self.ctx)
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.held = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while True:
+            raw, _ = self.sock.accept()
+            c = self.ctx.wrap_socket(raw, server_side=True)
+            while b"\r\n\r\n" not in c.recv(65536):
+                pass
+            body = b'{"result": []}'
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            self.held.append(c)
+
+
+def test_a_dead_peer_blocks_nobody_when_its_connection_expires(server, run, ca, tmp_path):
+    peer = DeadPeer(ca)
+    pem = tmp_path / "ca.pem"
+    ca.cert_pem.write_to_path(str(pem))
+    sql = (f"SET servicenow_ca_cert_file = '{pem}'; CREATE SECRET dead (TYPE servicenow, INSTANCE 'https://localhost:{peer.port}', "
+           "USERNAME 'u', PASSWORD 'pppp'); SELECT ok FROM servicenow_ping('dead'); "
+           "SELECT ok FROM servicenow_ping('sn'); SELECT ok FROM servicenow_ping('sn');")
+    server.faults({"path": "/api/now/table/sys_db_object", "delay_ms": 1500, "times": 1})  # lets the other one expire
+    t0 = time.monotonic()
+    rc, _, err = run(sql, server.url, env={"SERVICENOW_POOL_IDLE_MS": "1000"})
+    assert rc == 0, err
+    assert time.monotonic() - t0 < 6

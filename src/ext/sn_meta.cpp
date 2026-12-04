@@ -93,6 +93,7 @@ vector<std::map<string, string>> FetchAll(SnClient &client, const string &table,
                                           const string &fields) {
 	vector<std::map<string, string>> rows;
 	PageCursor cursor;
+	bool counted = true; // the first page: usually it proves the end; further pages carry their raw size instead
 	const string path = TablePath(table);
 	while (!cursor.done) {
 		string q = query;
@@ -105,6 +106,9 @@ vector<std::map<string, string>> FetchAll(SnClient &client, const string &table,
 		                      {"sysparm_limit", std::to_string(kPage)},
 		                      {"sysparm_display_value", "false"},
 		                      {"sysparm_exclude_reference_link", "true"}};
+		if (!counted) {
+			params.emplace_back("sysparm_no_count", "true");
+		}
 		if (cursor.offset > 0) {
 			params.emplace_back("sysparm_offset", std::to_string(cursor.offset));
 		}
@@ -121,7 +125,9 @@ vector<std::map<string, string>> FetchAll(SnClient &client, const string &table,
 			last = out["sys_id"];
 			rows.push_back(std::move(out));
 		}
-		CheckStep(cursor.Advance(page.rows.size(), kPage, last, r.Header("link"), ParseCount(r.Header("x-total-count")), true), table);
+		CheckStep(cursor.Advance(page.rows.size(), kPage, last, r.Header("link"), ParseCount(r.Header("x-total-count")), counted),
+		          table);
+		counted = false;
 	}
 	return rows;
 }
@@ -137,24 +143,22 @@ void CheckStep(PageStep step, const string &table) {
 	}
 }
 
-std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector<string> &tables, int64_t max_age_s,
-                                                   bool fresh) {
+std::map<string, MetadataCache::Loaded> MetadataCache::Load(SnClient &client, const vector<string> &tables,
+                                                            int64_t max_age_s, bool fresh) {
 	const auto now = std::chrono::steady_clock::now();
+	const auto oldest = now - std::chrono::seconds(max_age_s);
 	Hierarchy h;
-	std::map<string, Level> dict;
+	auto since = now;
 	uint64_t started;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		started = generation;
-		if (!fresh) {
+		if (!fresh && hierarchy_since > oldest) {
 			h = cached;
-			for (auto &kv : levels) {
-				if (now - kv.second.loaded < std::chrono::seconds(max_age_s)) {
-					dict.insert(kv);
-				}
-			}
+			since = hierarchy_since;
 		}
 	}
+	const bool from_cache = since != now;
 	auto fetch = [&](const string &key, const vector<string> &values) {
 		const auto known = h.by_sys_id.size();
 		for (size_t i = 0; i < values.size(); i += kNamesPerRequest) {
@@ -197,18 +201,30 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 		}
 	}
 	// 2. dictionary rows of the levels not known yet; `choice` says which fields are dropdowns
+	std::map<string, shared_ptr<const Level>> dict;
 	vector<string> todo;
-	for (auto &kv : chains) {
-		for (auto &l : kv.second) {
-			if (!dict.count(l) && std::find(todo.begin(), todo.end(), l) == todo.end()) {
-				todo.push_back(l);
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto &kv : chains) {
+			for (auto &l : kv.second) {
+				if (dict.count(l) || std::find(todo.begin(), todo.end(), l) != todo.end()) {
+					continue;
+				}
+				auto it = levels.find(l);
+				if (!fresh && generation == started && it != levels.end() && it->second->loaded > oldest) {
+					dict[l] = it->second;
+				} else {
+					todo.push_back(l);
+				}
 			}
 		}
 	}
 	for (size_t i = 0; i < todo.size(); i += kNamesPerRequest) {
 		vector<string> part(todo.begin() + i, todo.begin() + std::min(todo.size(), i + kNamesPerRequest));
+		std::map<string, shared_ptr<Level>> read;
 		for (auto &l : part) {
-			dict[l].loaded = now; // also a table without fields of its own is known then
+			read[l] = make_shared_ptr<Level>(); // also a table without fields of its own is known then
+			read[l]->loaded = now;
 		}
 		for (auto &r : FetchAll(client, "sys_dictionary", "nameIN" + JoinIn(part) + "^active=true",
 		                        "name,element,column_label,internal_type,reference,max_length,read_only,mandatory,"
@@ -225,29 +241,40 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 			d.mandatory = Truthy(r["mandatory"]);
 			d.display = Truthy(r["display"]);
 			d.active = r["active"].empty() || Truthy(r["active"]);
-			dict[StringUtil::Lower(d.table)].rows.push_back(std::move(d));
+			auto level = read.find(StringUtil::Lower(d.table));
+			if (level != read.end()) {
+				level->second->rows.push_back(std::move(d));
+			}
 		}
 		for (auto &l : part) { // a stable column order within each level: by field name
-			auto &rows = dict[l].rows;
+			auto &rows = read[l]->rows;
 			std::stable_sort(rows.begin(), rows.end(), [](const DictRow &a, const DictRow &b) { return a.element < b.element; });
+			dict[l] = read[l];
 		}
 	}
-	std::map<string, TableSchema> out;
+	std::map<string, Loaded> out;
 	for (auto &kv : chains) {
 		vector<DictRow> rows;
+		auto oldest_part = since;
 		for (auto &l : kv.second) {
-			auto &level = dict[l].rows;
-			rows.insert(rows.end(), level.begin(), level.end());
+			auto &level = *dict[l];
+			rows.insert(rows.end(), level.rows.begin(), level.rows.end());
+			oldest_part = std::min(oldest_part, level.loaded);
 		}
-		out[kv.first] = BuildTableSchema(kv.first, kv.second, rows);
+		out[kv.first] = Loaded {BuildTableSchema(kv.first, kv.second, rows), oldest_part};
 	}
 	std::lock_guard<std::mutex> guard(lock);
 	if (generation == started) {
-		for (auto &kv : h.by_sys_id) {
-			cached.by_sys_id[kv.first] = kv.second;
-		}
-		for (auto &kv : h.sys_id_by_name) {
-			cached.sys_id_by_name[kv.first] = kv.second;
+		if (from_cache) {
+			for (auto &kv : h.by_sys_id) {
+				cached.by_sys_id[kv.first] = kv.second;
+			}
+			for (auto &kv : h.sys_id_by_name) {
+				cached.sys_id_by_name[kv.first] = kv.second;
+			}
+		} else {
+			cached = std::move(h);
+			hierarchy_since = now;
 		}
 		for (auto &l : todo) {
 			levels[l] = dict[l];
@@ -259,16 +286,28 @@ std::map<string, TableSchema> MetadataCache::Load(SnClient &client, const vector
 void MetadataCache::Clear() {
 	std::lock_guard<std::mutex> guard(lock);
 	cached = Hierarchy();
+	hierarchy_since = std::chrono::steady_clock::time_point();
 	levels.clear();
 	generation++;
 }
 
 vector<string> MetadataCache::List(SnClient &client, const vector<string> &include) {
+	const auto now = std::chrono::steady_clock::now();
+	uint64_t started;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		started = generation;
+	}
 	auto rows = FetchAll(client, "sys_db_object", IncludeQuery(include), "name,super_class");
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		for (auto &r : rows) {
-			cached.Add(r);
+		if (generation == started) {
+			if (cached.by_sys_id.empty()) {
+				hierarchy_since = now;
+			}
+			for (auto &r : rows) {
+				cached.Add(r);
+			}
 		}
 	}
 	vector<string> names;

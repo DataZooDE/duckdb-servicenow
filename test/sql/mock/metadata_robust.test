@@ -68,6 +68,9 @@ statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/sys_db_object", "skip": 1, "delay_ms": 20000, "times": 1}]');
 
 statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
 CREATE TABLE t0 AS SELECT epoch(get_current_timestamp()) AS started;
 
 statement error
@@ -84,6 +87,12 @@ query I
 SELECT epoch(get_current_timestamp()) - started < 9 FROM t0;
 ----
 true
+
+# two lookups and one attempt to fetch the names
+query I
+SELECT requested('sys_db_object');
+----
+3
 
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
@@ -115,6 +124,73 @@ query I
 SELECT count(*) FROM limited.incident;
 ----
 60
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+# columns in a listing are as fresh as the TTL says, also without a lookup
+statement ok
+SET servicenow_metadata_ttl = 2;
+
+statement ok
+DESCRIBE sn.incident;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "task", "name": "u_fresh", "internal_type": "string"}');
+
+sleep 3 seconds
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 'sn' AND table_name = 'incident' AND column_name = 'u_fresh';
+----
+1
+
+# a table built from a level that was read earlier is as old as that level
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+DESCRIBE sn.incident;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "task", "name": "u_fresh2", "internal_type": "string"}');
+
+sleep 1 seconds
+
+statement ok
+DESCRIBE sn.problem;
+
+sleep 1500 milliseconds
+
+query I
+SELECT count(*) FROM (DESCRIBE sn.problem) WHERE column_name = 'u_fresh2';
+----
+1
+
+statement ok
+RESET servicenow_metadata_ttl;
+
+# refreshes racing with lookups and listings
+concurrentloop i 0 8
+
+loop k 0 5
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60
+
+query I
+SELECT count(*) > 10 FROM (SHOW TABLES FROM sn);
+----
+true
+
+endloop
+
+endloop
 
 # reloads racing with lookups never make a table disappear
 statement ok

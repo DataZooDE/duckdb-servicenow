@@ -21,7 +21,11 @@ public:
 	//! Schemas for the named tables (lower case). A table the instance does not know is absent from the
 	//! result; one whose ancestors the user may not read is an error. Nothing is cached when a request
 	//! fails. `fresh` ignores what is cached; cached dictionary rows are used up to `max_age_s`.
-	std::map<string, TableSchema> Load(SnClient &client, const vector<string> &tables, int64_t max_age_s, bool fresh = false);
+	struct Loaded {
+		TableSchema schema;
+		std::chrono::steady_clock::time_point since; // when its oldest part was read
+	};
+	std::map<string, Loaded> Load(SnClient &client, const vector<string> &tables, int64_t max_age_s, bool fresh = false);
 
 	//! Table names matching INCLUDE (all tables when empty), sorted.
 	vector<string> List(SnClient &client, const vector<string> &include);
@@ -37,7 +41,8 @@ private:
 
 	std::mutex lock;
 	Hierarchy cached;
-	std::map<string, Level> levels;
+	std::chrono::steady_clock::time_point hierarchy_since; // its oldest row
+	std::map<string, shared_ptr<const Level>> levels;
 	uint64_t generation = 0; // Clear() while a Load runs: its result is not published
 };
 

@@ -11,7 +11,14 @@
 
 #include "yyjson.hpp"
 
+#include <openssl/sha.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <sys/socket.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
@@ -73,73 +80,134 @@ unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instanc
 	return client;
 }
 
+//! httplib ends a TLS session politely and waits for the other side, up to the read time-out. Whoever discards a
+//! connection must not wait for a peer that is gone: with the read side shut, there is nothing to wait for.
+void Discard(unique_ptr<duckdb_httplib_openssl::Client> client) {
+	if (client && client->is_socket_open()) {
+#ifdef _WIN32
+		::shutdown(client->socket(), SD_RECEIVE);
+#else
+		::shutdown(client->socket(), SHUT_RD);
+#endif
+	}
+}
+
 //! Open connections, process-wide. A connection belongs to one set of credentials and one way of reaching the
 //! instance, and to one thread while it is lent out. No cookies are kept: an instance processes requests of one
 //! session one after the other.
 class ConnectionPool {
 public:
 	using Client = duckdb_httplib_openssl::Client;
+	using Clock = std::chrono::steady_clock;
+	struct Lease {
+		unique_ptr<Client> client;
+		Clock::time_point opened;
+	};
 
 	static ConnectionPool &Get() {
-		static auto pool = new ConnectionPool(); // never destroyed: OpenSSL may be gone before static destructors run
-		return *pool;
+		// Never destroyed: OpenSSL may be gone before static destructors run. A forked child gets its own, because it
+		// must neither use the parent's connections nor wait for a lock another thread held at that moment.
+		static std::atomic<ConnectionPool *> pool {nullptr};
+		static std::once_flag once;
+		std::call_once(once, [] {
+			pool = new ConnectionPool();
+#ifndef _WIN32
+			pthread_atfork(nullptr, nullptr, [] { pool = new ConnectionPool(); });
+#endif
+		});
+		return *pool.load();
 	}
 
-	unique_ptr<Client> Take(const string &key) {
-		std::lock_guard<std::mutex> guard(lock);
-		DropIdle();
-		auto it = idle.find(key);
-		if (it == idle.end() || it->second.empty()) {
-			return nullptr;
+	Lease Take(const string &key) {
+		vector<Lease> expired;
+		Lease found;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			expired = DropIdle();
+			auto it = idle.find(key);
+			if (it != idle.end() && !it->second.empty()) {
+				found = std::move(it->second.back().lease);
+				it->second.pop_back();
+				count--;
+			}
 		}
-		auto client = std::move(it->second.back().client);
-		it->second.pop_back();
-		return client;
+		DiscardAll(expired);
+		return found;
 	}
 
-	void Return(const string &key, unique_ptr<Client> client) {
-		std::lock_guard<std::mutex> guard(lock);
-		DropIdle();
-		auto &list = idle[key];
-		if (list.size() < kMaxIdle) {
-			list.push_back({std::move(client), std::chrono::steady_clock::now()});
+	void Return(const string &key, Lease lease) {
+		vector<Lease> expired;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			expired = DropIdle();
+			if (count < kMaxIdle && Clock::now() - lease.opened < kLifetime) {
+				idle[key].push_back({std::move(lease), Clock::now()});
+				count++;
+			}
 		}
+		Discard(std::move(lease.client));
+		DiscardAll(expired);
 	}
 
 private:
-	static constexpr size_t kMaxIdle = 16;
-	static constexpr std::chrono::seconds kIdleTime {30};
+	static constexpr size_t kMaxIdle = 64;
+	static constexpr std::chrono::minutes kLifetime {5}; // a changed trust store or address is noticed then
 
 	struct Entry {
-		unique_ptr<Client> client;
-		std::chrono::steady_clock::time_point since;
+		Lease lease;
+		Clock::time_point since;
 	};
 
-	void DropIdle() {
-		const auto oldest = std::chrono::steady_clock::now() - kIdleTime;
+	ConnectionPool() {
+		auto ms = EnvOr("SERVICENOW_POOL_IDLE_MS"); // for tests
+		idle_time = std::chrono::milliseconds(ms.empty() ? 30000 : std::atoi(ms.c_str()));
+	}
+
+	//! Network calls happen outside the lock, so the caller discards what this returns.
+	vector<Lease> DropIdle() {
+		vector<Lease> out;
+		const auto oldest = Clock::now() - idle_time;
 		for (auto it = idle.begin(); it != idle.end();) {
 			auto &list = it->second;
-			list.erase(std::remove_if(list.begin(), list.end(), [&](const Entry &e) { return e.since < oldest; }),
-			           list.end());
+			for (size_t i = 0; i < list.size();) {
+				if (list[i].since < oldest) {
+					out.push_back(std::move(list[i].lease));
+					list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+					count--;
+				} else {
+					i++;
+				}
+			}
 			it = list.empty() ? idle.erase(it) : std::next(it);
+		}
+		return out;
+	}
+
+	static void DiscardAll(vector<Lease> &leases) {
+		for (auto &l : leases) {
+			Discard(std::move(l.client));
 		}
 	}
 
 	std::mutex lock;
 	std::unordered_map<string, vector<Entry>> idle;
+	size_t count = 0;
+	std::chrono::milliseconds idle_time;
 };
 
-constexpr std::chrono::seconds ConnectionPool::kIdleTime;
+constexpr std::chrono::minutes ConnectionPool::kLifetime;
 
+//! Everything that decides who is talking to what, and how it is checked. Hashed: the pool outlives secrets.
 string PoolKey(const InstanceUrl &instance, const Credentials &c, const string &ca_file) {
-	string key;
+	string text;
 	for (auto &part : {instance.base, c.username, c.password, c.client_id, c.client_secret, c.oauth_scope, ca_file,
-	                   EnvOr("SSL_CERT_FILE"), EnvOr("HTTPS_PROXY"), EnvOr("https_proxy"), EnvOr("NO_PROXY"),
-	                   EnvOr("no_proxy")}) {
-		key += part;
-		key += '\n';
+	                   EnvOr("SSL_CERT_FILE"), EnvOr("SSL_CERT_DIR"), EnvOr("HTTPS_PROXY"), EnvOr("https_proxy"),
+	                   EnvOr("NO_PROXY"), EnvOr("no_proxy")}) {
+		text += std::to_string(part.size()) + ":" + part;
 	}
-	return key;
+	unsigned char digest[32];
+	SHA256(reinterpret_cast<const unsigned char *>(text.data()), text.size(), digest);
+	return string(reinterpret_cast<const char *>(digest), sizeof(digest));
 }
 
 HttpResponse Convert(const duckdb_httplib_openssl::Result &res) {
@@ -251,17 +319,35 @@ void SnClient::Sleep(long ms) {
 HttpResponse SnClient::Exchange(const string &method, const string &target, const string &body,
                                 const string &content_type, const string &authorization) {
 	const auto key = PoolKey(instance, creds, ca_file);
+	// what may be sent twice: reads, and the request for a token. Anything else gets a connection of its own.
+	const bool repeatable = method == "GET" || target == "/oauth_token.do";
+	const bool hurried = deadline != std::chrono::steady_clock::time_point();
 	auto limited = [&](unique_ptr<duckdb_httplib_openssl::Client> c) { // a pooled connection carries the last user's limits
-		c->set_connection_timeout(deadline_s > 0 ? deadline_s : 30);
-		c->set_read_timeout(deadline_s > 0 ? deadline_s : 300);
-		c->set_max_timeout(static_cast<time_t>(deadline_s) * 1000);
+		std::chrono::milliseconds left(300000);
+		if (hurried) {
+			left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+			if (left.count() <= 0) {
+				ThrowTransport(method, target, "no answer in time", false, 1);
+			}
+		}
+		c->set_connection_timeout(std::min<std::chrono::milliseconds>(left, std::chrono::seconds(30)));
+		c->set_read_timeout(left);
+		c->set_max_timeout(hurried ? left : std::chrono::milliseconds(0));
 		return c;
 	};
-	auto client = ConnectionPool::Get().Take(key);
-	bool reused = client != nullptr;
-	client = limited(client ? std::move(client) : MakeClient(instance, ca_file));
-	// what may be sent twice: reads, and the request for a token
-	const bool repeatable = method == "GET" || target == "/oauth_token.do";
+	auto lease = repeatable ? ConnectionPool::Get().Take(key) : ConnectionPool::Lease();
+	bool reused = lease.client != nullptr;
+	auto open = [&]() {
+		Discard(std::move(lease.client));
+		lease.client = limited(MakeClient(instance, ca_file));
+		lease.opened = std::chrono::steady_clock::now();
+		reused = false;
+	};
+	if (reused) {
+		lease.client = limited(std::move(lease.client));
+	} else {
+		open();
+	}
 	duckdb_httplib_openssl::Headers headers = {
 	    {"Accept", "application/json"}, {"User-Agent", UserAgent()}, {"X-UserAgent", UserAgent()}};
 	if (!authorization.empty()) {
@@ -271,31 +357,36 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		CheckInterrupt();
 		string error;
 		bool tls_error = false;
-		auto r = Do(*client, method, target, body, content_type, headers, error, tls_error);
-		if (!error.empty() && reused && repeatable && !tls_error) {
-			// the instance had closed the idle connection: not a failed attempt
-			client = limited(MakeClient(instance, ca_file));
-			reused = false;
+		const auto sent = std::chrono::steady_clock::now();
+		auto r = Do(*lease.client, method, target, body, content_type, headers, error, tls_error);
+		if (!error.empty() && reused && !tls_error && std::chrono::steady_clock::now() - sent < std::chrono::seconds(1)) {
+			// the instance had closed the idle connection: not a failed attempt. A time-out is one.
+			open();
 			attempt--;
 			continue;
 		}
 		if (!error.empty()) {
 			// a read can be repeated; whether a write arrived is unknown
-			if (method != "GET" || tls_error || attempt >= max_retries) {
+			if (!repeatable || tls_error || attempt >= max_retries) {
+				Discard(std::move(lease.client));
 				ThrowTransport(method, target, error, tls_error, attempt + 1);
 			}
-			client = limited(MakeClient(instance, ca_file));
-			reused = false;
 			Sleep(RetryDelayMs("", attempt));
+			open();
 			continue;
 		}
 		auto kind = ParseError(r.status, "").kind;
-		if ((r.status == 429 || r.status == 502 || r.status == 503 || r.status == 504) && IsRetryable(kind) &&
-		    attempt < max_retries) {
+		// 429: refused before anything happened. After the others a write may have been applied.
+		if ((r.status == 429 || (repeatable && (r.status == 502 || r.status == 503 || r.status == 504))) &&
+		    IsRetryable(kind) && attempt < max_retries) {
 			Sleep(RetryDelayMs(r.Header("retry-after"), attempt));
 			continue;
 		}
-		ConnectionPool::Get().Return(key, std::move(client));
+		if (repeatable) {
+			ConnectionPool::Get().Return(key, std::move(lease));
+		} else {
+			Discard(std::move(lease.client));
+		}
 		return r;
 	}
 }

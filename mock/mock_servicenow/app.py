@@ -42,6 +42,7 @@ def _truthy(v: str | None) -> bool:
 class Control:
     """Everything a test can configure; cleared by /__mock/reset."""
     max_limit: int = 10000
+    no_link: int = 0  # 1: a gateway drops the Link header
     fixed_ms: float = 0  # per request, and per rendered cell: the shape measured on a PDI is 180 ms and 0.03 ms
     cell_ms: float = 0
     max_url: int = 8192  # bytes of path and query; longer requests get a 414
@@ -72,7 +73,7 @@ def create_app() -> Flask:
         hit, delay = None, 0
         with fault_lock:
             for f in ctl.faults:
-                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "body", "close_after"}
+                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "body", "close_after", "close_before"}
                 if f.get("times", 1) <= 0 or (hit and not only_delay):
                     continue
                 if not request.path.startswith(f.get("path", "/")):
@@ -126,6 +127,9 @@ def create_app() -> Flask:
         if f:
             if "body" in f:  # a 2xx whose body is not the expected one
                 return Response(json.dumps(f["body"]), status=f.get("status", 200), mimetype="application/json")
+            if f.get("close_before"):
+                request.environ["werkzeug.socket"].shutdown(2)
+                return Response(status=204)
             if f.get("close_after"):
                 g.close_after = True
             elif f.get("ignore_query"):  # what a non-strict instance does with a condition it does not know
@@ -278,7 +282,7 @@ def create_app() -> Flask:
             return resp
         total = store.count(table, cq.where, cq.params)
         resp.headers["X-Total-Count"] = str(total)
-        if not _truthy(request.args.get("sysparm_suppress_pagination_header")) and total > limit:
+        if not _truthy(request.args.get("sysparm_suppress_pagination_header")) and total > limit and not ctl.no_link:
             resp.headers["Link"] = link_header(max(limit, 1), offset, total)
         return resp
 
@@ -432,7 +436,7 @@ def create_app() -> Flask:
     @app.post("/__mock/config")
     def mock_config() -> Response:
         for k, v in (request.get_json() or {}).items():
-            if k in ("max_limit", "max_url", "token_ttl"):
+            if k in ("max_limit", "max_url", "token_ttl", "no_link"):
                 setattr(ctl, k, int(v))
             if k in ("fixed_ms", "cell_ms"):
                 setattr(ctl, k, float(v))
