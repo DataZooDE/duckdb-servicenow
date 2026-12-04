@@ -61,6 +61,16 @@ test_stories: release
 test_readme: release
 	scripts/run_readme_tests.sh
 
+# Every native suite under AddressSanitizer and UBSan, with DuckDB's assertions on (build/sanitize).
+.PHONY: sanitize sanitize_build
+sanitize_build:
+	mkdir -p build/sanitize
+	cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_RELEASE_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=Release \
+	  -DFORCE_ASSERT=1 -DDISABLE_VPTR_SANITIZER=1 -DCMAKE_CXX_FLAGS="-g1" -S $(DUCKDB_SRCDIR) -B build/sanitize
+	cmake --build build/sanitize --config Release
+sanitize: sanitize_build
+	scripts/run_sanitized_tests.sh build/sanitize
+
 # The shipped artifact in a stock DuckDB CLI of the same version.
 .PHONY: smoke_loadable
 smoke_loadable: release
@@ -68,5 +78,4 @@ smoke_loadable: release
 
 .PHONY: check_pin
 check_pin:
-	@. scripts/duckdb_version.env && test "$$(git -C duckdb rev-parse HEAD)" = "$$DUCKDB_SHA" \
-	  && echo "duckdb pinned at $$DUCKDB_TAG" || (echo "duckdb submodule is not on $$DUCKDB_TAG"; exit 1)
+	scripts/check_duckdb_pin.sh

@@ -1,0 +1,35 @@
+name: Native build setup
+description: ninja, ccache, uv, a pinned vcpkg, and the DuckDB tag the version stamp needs
+inputs:
+  cache-key:
+    required: true
+    description: ccache key (one per build flavour)
+runs:
+  using: composite
+  steps:
+    - name: Fetch the DuckDB tag (the Makefile derives DUCKDB_VERSION from it)
+      shell: bash
+      run: |
+        . scripts/duckdb_version.env
+        git -C duckdb fetch -q --depth 1 origin "refs/tags/$DUCKDB_TAG:refs/tags/$DUCKDB_TAG"
+    - shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache
+    - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
+      with:
+        key: ${{ inputs.cache-key }}
+        max-size: 2G
+    - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+    # the commit extension-ci-tools' distribution uses; never HEAD
+    - name: Install vcpkg (pinned)
+      shell: bash
+      run: |
+        git init -q "$HOME/vcpkg"
+        git -C "$HOME/vcpkg" fetch -q --depth 1 https://github.com/microsoft/vcpkg.git 84bab45d415d22042bd0b9081aea57f362da3f35
+        git -C "$HOME/vcpkg" checkout -q FETCH_HEAD
+        "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+        echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+        echo "VCPKG_TOOLCHAIN_PATH=$HOME/vcpkg/scripts/buildsystems/vcpkg.cmake" >> "$GITHUB_ENV"
+        echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+        echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+        echo "GEN=ninja" >> "$GITHUB_ENV"
+        echo "DATAZOO_DISABLE_TELEMETRY=1" >> "$GITHUB_ENV"

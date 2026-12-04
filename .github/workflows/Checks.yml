@@ -1,0 +1,115 @@
+# Linux gates on every push to main. The PDI suites run only on manual dispatch, with repository secrets.
+name: Checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pdi:
+        description: Run the contract and SQL suites against the PDI
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 2 * * *' # random-seed fuzzing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}-${{ github.event_name }}
+  # never cancel a run that may be creating records on the PDI
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+jobs:
+  hygiene:
+    name: Credentials, DuckDB pin, generated tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: scripts/test_no_credentials.sh
+      - run: scripts/test_with_pdi_env.sh
+      - run: scripts/check_no_credentials.sh
+      - run: scripts/check_duckdb_pin.sh
+      - name: Generated differential suites are current
+        run: python3 scripts/gen_differential.py && git diff --exit-code test/sql/mock
+
+  mock:
+    name: Mock and contract (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      - run: cd mock && uv run --locked pytest -q tests
+      - run: cd mock && uv run --locked pytest -q -rs contract --target=mock
+
+  build:
+    name: Catch2, SQL, stories, README, stock CLI
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/native-setup
+        with:
+          cache-key: release
+      - run: make release
+      - run: make test
+      - run: make smoke_loadable
+      - name: Fuzz with a random seed
+        if: github.event_name == 'schedule'
+        run: |
+          SN_FUZZ_SEED=random SN_FUZZ_ROUNDS=20 build/release/test/servicenow_unit_tests "[property]"
+          python3 scripts/gen_differential.py --fuzz-seed random --fuzz-cases 2000 --fuzz-out test/sql/mock/nightly_fuzz.test
+          scripts/run_mock_sql_tests.sh build/release "*nightly_fuzz*"
+
+  sanitize:
+    name: ASan and UBSan
+    if: github.event_name != 'schedule'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/native-setup
+        with:
+          cache-key: sanitize
+      - run: make sanitize_build
+      - run: scripts/run_sanitized_tests.sh build/sanitize
+
+  pdi:
+    name: Contract and SQL against the PDI
+    if: github.event_name == 'workflow_dispatch' && inputs.pdi
+    needs: build
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 90
+    concurrency:
+      group: servicenow-pdi
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/native-setup
+        with:
+          cache-key: release
+      - run: make release
+      - name: Contract, SQL and stories
+        env: # step-scoped: the build never sees them
+          SERVICENOW_PDI_URL: ${{ secrets.SERVICENOW_PDI_URL }}
+          SERVICENOW_PDI_USER: ${{ secrets.SERVICENOW_PDI_USER }}
+          SERVICENOW_PDI_PASSWORD: ${{ secrets.SERVICENOW_PDI_PASSWORD }}
+        run: |
+          make pdi_contract
+          scripts/run_pdi_sql_tests.sh
+      - name: Delete leftover test records
+        if: always()
+        env:
+          SERVICENOW_PDI_URL: ${{ secrets.SERVICENOW_PDI_URL }}
+          SERVICENOW_PDI_USER: ${{ secrets.SERVICENOW_PDI_USER }}
+          SERVICENOW_PDI_PASSWORD: ${{ secrets.SERVICENOW_PDI_PASSWORD }}
+        run: uv run --project mock python scripts/pdi_sweep.py
