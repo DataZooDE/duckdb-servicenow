@@ -32,6 +32,7 @@ jobs:
       - run: scripts/test_with_pdi_env.sh
       - run: scripts/check_no_credentials.sh
       - run: scripts/check_duckdb_pin.sh
+      - run: scripts/check_mock_tests_reset.sh
       - name: Generated differential suites are current
         run: python3 scripts/gen_differential.py && git diff --exit-code test/sql
 

@@ -45,6 +45,7 @@ check_scripts:
 	scripts/test_no_credentials.sh
 	scripts/test_with_pdi_env.sh
 	scripts/check_no_credentials.sh
+	scripts/check_mock_tests_reset.sh
 
 # SQL logic tests against a mock instance started on a free loopback port.
 .PHONY: test_mock

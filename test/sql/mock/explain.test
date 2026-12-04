@@ -12,6 +12,9 @@ statement ok
 SET servicenow_allow_insecure_loopback = true;
 
 statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
 CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
 
 statement ok
