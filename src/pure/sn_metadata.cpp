@@ -61,12 +61,12 @@ TableSchema BuildTableSchema(const std::string &table, const std::vector<std::st
 bool MatchGlob(const std::string &p, const std::string &n) {
 	size_t pi = 0, ni = 0, star = std::string::npos, mark = 0;
 	while (ni < n.size()) {
-		if (pi < p.size() && (p[pi] == '?' || p[pi] == n[ni])) {
-			pi++;
-			ni++;
-		} else if (pi < p.size() && p[pi] == '*') {
+		if (pi < p.size() && p[pi] == '*') {
 			star = pi++;
 			mark = ni;
+		} else if (pi < p.size() && (p[pi] == '?' || p[pi] == n[ni])) {
+			pi++;
+			ni++;
 		} else if (star != std::string::npos) {
 			pi = star + 1;
 			ni = ++mark;

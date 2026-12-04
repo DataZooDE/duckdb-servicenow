@@ -1,6 +1,7 @@
 #include "sn_pushdown.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace duckdb {
 namespace servicenow {
@@ -16,9 +17,15 @@ const ColumnSpec *Find(const TableSchema &schema, const std::string &name) {
 	return nullptr;
 }
 
-//! A literal goes into an encoded query verbatim (there is no escaping, A-11).
+//! A literal goes into an encoded query verbatim (there is no escaping, A-11). The instance evaluates
+//! "javascript:..." as a script and reads "NULL" as "is empty": neither may come from a SQL string.
 bool SafeLiteral(const std::string &v, bool in_list) {
 	if (v.empty()) {
+		return false;
+	}
+	std::string low = v;
+	std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return std::tolower(c); });
+	if (low == "null" || low.find("javascript:") != std::string::npos) {
 		return false;
 	}
 	return v.find_first_of(in_list ? "^@,\r\n" : "^@\r\n") == std::string::npos;

@@ -125,3 +125,15 @@ TEST_CASE("conjuncts join with ^", "[pushdown]") {
 	REQUIRE(JoinConjuncts({}).empty());
 	REQUIRE(JoinConjuncts({{Pushed::EXACT, "a=1"}, {Pushed::REFUSED, ""}, {Pushed::SUPERSET, "b=2"}}) == "a=1^b=2");
 }
+
+TEST_CASE("literals the instance would interpret are never sent", "[pushdown][security]") {
+	auto s = Schema();
+	for (auto &v : {"javascript:gs.getUserID()", "JavaScript:gs.sleep(1)", " javascript:x", "NULL", "null"}) {
+		INFO(v);
+		CHECK(Translate(P(PredOp::EQ, "short_description", {v}), s).pushed == Pushed::REFUSED);
+		CHECK(Translate(P(PredOp::IN, "short_description", {"ok", v}), s).pushed == Pushed::REFUSED);
+		CHECK(Translate(P(PredOp::STARTSWITH, "short_description", {v}), s).pushed == Pushed::REFUSED);
+		CHECK(Translate(P(PredOp::EQ, "caller_id", {v}, Member::VALUE), s).pushed == Pushed::REFUSED);
+	}
+	CHECK(Translate(P(PredOp::EQ, "short_description", {"nullable"}), s).pushed == Pushed::SUPERSET);
+}
