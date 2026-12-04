@@ -15,6 +15,9 @@ statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
 
 statement ok
+SET servicenow_page_size = 1000;
+
+statement ok
 CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
 
 statement ok

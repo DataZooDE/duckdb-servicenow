@@ -1,6 +1,7 @@
 #include "sn_scan.hpp"
 #include "sn_http.hpp"
 #include "sn_meta.hpp"
+#include "sn_page_size.hpp"
 #include "sn_paging.hpp"
 #include "sn_pushdown.hpp"
 #include "sn_result.hpp"
@@ -37,12 +38,11 @@ namespace servicenow {
 
 namespace {
 
-constexpr idx_t kDefaultPage = 1000;
 constexpr idx_t kMaxLoggedFailures = 10000;
 //! Instances and proxies refuse URLs beyond about 8 KB. A filter or field list past its share (URL-encoded)
 //! is not sent: DuckDB filters locally, or the instance returns all fields. The result is the same.
 constexpr idx_t kMaxQueryBytes = 5000;
-constexpr idx_t kMaxFieldBytes = 2500;
+constexpr idx_t kMaxFieldBytes = 2500; // about 150 columns
 
 //! Unparseable wire values of this connection's scans (servicenow_conversion_failures()).
 struct ConversionLog : public ClientContextState {
@@ -68,8 +68,8 @@ struct ScanBind : public TableFunctionData {
 	Credentials creds;
 	TableSchema schema;
 	string base_url;
-	idx_t page_size = kDefaultPage;
-	idx_t first_page = 0; // rows of the first page when a LIMIT needs fewer than page_size; 0: page_size
+	idx_t page_size = 0;  // 0: by the number of columns requested
+	idx_t first_page = 0; // rows of the first page when a LIMIT needs no more; 0: a normal page
 	bool pushdown = true;
 	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
 	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
@@ -90,6 +90,8 @@ struct ScanState : public GlobalTableFunctionState {
 
 	mutex lock;
 	PageCursor cursor;
+	idx_t page_size = 0; // smaller after a page the instance did not manage
+	idx_t first_page = 0;
 	bool started = false;
 	ResultDoc page;
 	idx_t pos = 0;
@@ -264,26 +266,44 @@ void FetchPage(ClientContext &, const ScanBind &bind, ScanState &state) {
 		q += "sys_id>" + state.cursor.last_sys_id + "^";
 	}
 	q += "ORDERBYsys_id";
-	// the first request only: later ones mean that the instance hid rows
-	const idx_t limit = state.started || bind.first_page == 0 ? bind.page_size : MinValue(bind.first_page, bind.page_size);
-	state.started = true;
+	// the LIMIT sizes the first page only: a second one means that the instance hid rows
+	idx_t limit = state.started || state.first_page == 0 ? state.page_size : MinValue(state.first_page, state.page_size);
 	auto path = TablePath(bind.schema.name);
 	QueryParams params = {{"sysparm_query", q},
-	                      {"sysparm_limit", std::to_string(limit)},
 	                      {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
 	                                                : state.mode == DisplayMode::DISPLAY ? "true"
 	                                                                                     : "false"},
 	                      {"sysparm_exclude_reference_link", "true"},
 	                      {"sysparm_no_count", "true"}}; // the Link header stays: it tells whether a short page is the end
-	if (UrlEncode(state.fields).size() <= kMaxFieldBytes) {
+	if (state.fields.size() <= kMaxFieldBytes) {
 		params.emplace_back("sysparm_fields", state.fields);
 	}
 	if (state.cursor.offset > 0) {
 		params.emplace_back("sysparm_offset", std::to_string(state.cursor.offset));
 	}
-	auto r = GetRows(*state.client, path, params, state.page,
-	                 "Read less per request: a narrower filter or a smaller servicenow_page_size (now " +
-	                     std::to_string(bind.page_size) + ")");
+	params.emplace_back("sysparm_limit", "");
+	HttpResponse r;
+	while (true) {
+		params.back().second = std::to_string(limit);
+		try {
+			r = GetRows(*state.client, path, params, state.page);
+			break;
+		} catch (PageTooHeavy &e) {
+			auto smaller = SmallerPage(limit);
+			if (smaller == 0 && e.gateway) {
+				state.client->ReportHeavy(false); // cannot be the size: the usual retries
+				continue;
+			}
+			if (smaller == 0) {
+				throw IOException(e.text + ". Even a page of " + std::to_string(limit) +
+				                  " rows was too much: use a narrower filter or fewer columns");
+			}
+			limit = smaller; // from the same record on
+			state.page_size = MinValue(state.page_size, limit);
+		}
+	}
+	state.client->ReportHeavy(true);
+	state.started = true;
 	string last;
 	if (!state.page.rows.empty()) {
 		auto id = yyjson_obj_get(state.page.rows.back(), "sys_id");
@@ -333,6 +353,16 @@ unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFun
 	if (!has_sys_id) {
 		state->fields += string(state->fields.empty() ? "" : ",") + "sys_id";
 	}
+	idx_t displayed = 0;
+	for (auto i : state->cols) {
+		displayed += any_display && i != DConstants::INVALID_INDEX && bind.schema.columns[i].name != "sys_id";
+	}
+	const bool all_fields = state->fields.size() > kMaxFieldBytes;
+	const idx_t fields = all_fields ? bind.schema.columns.size() : StringUtil::Split(state->fields, ',').size();
+	state->page_size = bind.page_size > 0 ? bind.page_size
+	                                      : PageSizeFor(fields, any_display ? (all_fields ? fields : displayed) : 0);
+	state->first_page = bind.first_page;
+	state->client->ReportHeavy(true);
 	state->mode = !any_display ? DisplayMode::RAW : any_raw ? DisplayMode::ALL : DisplayMode::DISPLAY;
 	return std::move(state);
 }
@@ -804,7 +834,7 @@ unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials 
 	bind->base_url = ResolveInstance(context, creds).base;
 	Value page;
 	if (duckdb_compat::TryGetContextSetting(context, "servicenow_page_size", page) && !page.IsNull()) {
-		bind->page_size = MaxValue<idx_t>(1, page.GetValue<int64_t>());
+		bind->page_size = page.GetValue<int64_t>();
 	}
 	Value pushdown;
 	if (duckdb_compat::TryGetContextSetting(context, "servicenow_pushdown", pushdown) && !pushdown.IsNull()) {
@@ -863,7 +893,7 @@ void RegisterScanFunctions(ExtensionLoader &loader) {
 
 void HintFirstPage(FunctionData &bind_data, idx_t rows) {
 	auto bind = dynamic_cast<ScanBind *>(&bind_data);
-	if (bind && rows < bind->page_size) {
+	if (bind) {
 		bind->first_page = rows;
 	}
 }

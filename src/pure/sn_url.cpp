@@ -115,7 +115,14 @@ std::string QueryString(const std::vector<std::pair<std::string, std::string>> &
 		if (!out.empty()) {
 			out.push_back('&');
 		}
-		out += UrlEncode(kv.first) + "=" + UrlEncode(kv.second);
+		out += UrlEncode(kv.first) + "=";
+		if (kv.first != "sysparm_fields") {
+			out += UrlEncode(kv.second);
+			continue;
+		}
+		for (char c : kv.second) { // hundreds of names: a plain comma is legal here and a third as long
+			out += c == ',' ? std::string(1, c) : UrlEncode(std::string(1, c));
+		}
 	}
 	return out;
 }

@@ -57,6 +57,9 @@ SELECT price.amount, price.currency IS NULL, quantity FROM sn.sc_req_item WHERE 
 ----
 1135.1300	true	2
 
+statement ok
+SET servicenow_page_size = 1000;
+
 # keyset pagination over 10k rows: every row once, never sysparm_offset
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_scan", "rows": 10000}');

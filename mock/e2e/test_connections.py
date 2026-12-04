@@ -107,3 +107,13 @@ def test_a_dead_peer_blocks_nobody_when_its_connection_expires(server, run, ca, 
     rc, _, err = run(sql, server.url, env={"SERVICENOW_POOL_IDLE_MS": "1000"})
     assert rc == 0, err
     assert time.monotonic() - t0 < 6
+
+
+def test_a_page_that_times_out_is_halved(server, run):
+    """The connection breaks after more than ten seconds: the same page again would only take as long again."""
+    server.faults({"path": "/api/now/table/incident", "delay_ms": 10500, "close_before": True, "times": 1})
+    rc, out, err = run(Q, server.url)
+    assert rc == 0, err
+    assert out.strip().endswith("60")
+    limits = [int(r["args"]["sysparm_limit"]) for r in server.requests() if r["path"].endswith("/incident")]
+    assert limits[:2] == [10000, 5000]

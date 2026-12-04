@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Scan throughput against the mock with injected latency, through the shipped artifact in a stock CLI.
-# Usage: [ROWS=1000000] [DELAY_MS=200] [PAGE=1000] [SETTINGS="SET servicenow_max_streams = 4;"] scripts/perf_scan.sh [build_dir]
+# Usage: [ROWS=1000000] [DELAY_MS=200] [PAGE=1000|NULL] [SETTINGS="SET servicenow_max_streams = 4;"] scripts/perf_scan.sh [build_dir]
 # The mock renders pages on one core, so the latency must dominate for stream counts to show.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -9,7 +9,7 @@ export EXT="$PWD/${1:-build/release}/extension/servicenow/servicenow.duckdb_exte
 CLI="$(scripts/stock_duckdb.sh "$(git -C duckdb describe --tags --exact-match HEAD)")"
 export CLI
 exec scripts/with_mock.sh python3 - <<'PY'
-import json, os, subprocess, time, urllib.request
+import json, os, resource, subprocess, time, urllib.request
 env = os.environ
 mock, rows = env["SERVICENOW_MOCK_URL"], int(env["ROWS"])
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -33,5 +33,5 @@ n, distinct, checksum = out.split()
 assert int(n) == int(distinct) == rows, f"expected {rows} distinct rows, got {out}"
 took -= setup
 print(f"rows={rows} page={env['PAGE']} delay_ms={env['DELAY_MS']} settings='{env['SETTINGS']}' "
-      f"seconds={took:.1f} rows_per_s={rows / took:.0f} checksum={checksum}")
+      f"seconds={took:.1f} rows_per_s={rows / took:.0f} peak_mb={resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024} checksum={checksum}")
 PY

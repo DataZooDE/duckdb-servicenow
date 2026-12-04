@@ -23,6 +23,12 @@ struct HttpResponse {
 	}
 };
 
+//! The instance did not manage a page of this size: a time-out, or its quota cancelled the request. A smaller one may work.
+struct PageTooHeavy {
+	string text;
+	bool gateway; // a time-out on the way, which the same request may survive
+};
+
 //! One ServiceNow instance, authenticated. Retries 429/502/503/504 (Retry-After honoured),
 //! refreshes an OAuth token once on 401, and throws IOException with the instance's own
 //! error text on any other non-2xx answer.
@@ -49,6 +55,14 @@ public:
 		deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
 	}
 
+	//! A read that takes too long throws PageTooHeavy at once instead of being repeated as it is.
+	void ReportHeavy(bool on) {
+		report_heavy = on;
+	}
+	bool ReportsHeavy() const {
+		return report_heavy;
+	}
+
 	//! Throws when the user cancelled the query.
 	void CheckInterrupt();
 
@@ -67,6 +81,7 @@ private:
 	Credentials creds;
 	InstanceUrl instance;
 	int max_retries;
+	bool report_heavy = false;
 	std::chrono::steady_clock::time_point deadline; // the epoch: none
 	string ca_file;
 	string last_token;
@@ -74,9 +89,8 @@ private:
 
 class ResultDoc;
 //! GET on the Table API: `doc` holds the rows, or an exception says what the instance sent instead.
-//! `advice` ends the text of an error the instance reports inside a 2xx answer.
-HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc,
-                     const string &advice = "");
+//! An error inside a 2xx answer is a PageTooHeavy if the client reports these.
+HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc);
 
 //! Plain HTTP call without credentials (used by the loopback-only mock helper).
 HttpResponse PlainHttp(ClientContext &context, const InstanceUrl &instance, const string &method, const string &target,

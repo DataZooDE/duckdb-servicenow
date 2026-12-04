@@ -210,10 +210,10 @@ string PoolKey(const InstanceUrl &instance, const Credentials &c, const string &
 	return string(reinterpret_cast<const char *>(digest), sizeof(digest));
 }
 
-HttpResponse Convert(const duckdb_httplib_openssl::Result &res) {
+HttpResponse Convert(duckdb_httplib_openssl::Result &res) {
 	HttpResponse r;
 	r.status = res->status;
-	r.body = res->body;
+	r.body = std::move(res->body);
 	for (auto &h : res->headers) {
 		auto name = h.first;
 		for (auto &ch : name) {
@@ -258,6 +258,9 @@ HttpResponse Do(duckdb_httplib_openssl::Client &client, const string &method, co
 	}
 	return Convert(res);
 }
+
+//! A read that fails after this long was not just unlucky: the page takes too long.
+constexpr std::chrono::seconds kSlowFailure {10};
 
 [[noreturn]] void ThrowTransport(const string &method, const string &target, const string &error, bool tls_error,
                                  int attempts) {
@@ -366,6 +369,10 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			continue;
 		}
 		if (!error.empty()) {
+			if (report_heavy && !tls_error && std::chrono::steady_clock::now() - sent > kSlowFailure) {
+				Discard(std::move(lease.client));
+				throw PageTooHeavy {"ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed: " + error, true};
+			}
 			// a read can be repeated; whether a write arrived is unknown
 			if (!repeatable || tls_error || attempt >= max_retries) {
 				Discard(std::move(lease.client));
@@ -376,6 +383,10 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			continue;
 		}
 		auto kind = ParseError(r.status, "").kind;
+		if (report_heavy && r.status == 504) {
+			ConnectionPool::Get().Return(key, std::move(lease));
+			throw PageTooHeavy {FormatError(ParseError(r.status, Redact(r.body)), method, PathOnlyTarget(target)), true};
+		}
 		// 429: refused before anything happened. After the others a write may have been applied.
 		if ((r.status == 429 || (repeatable && (r.status == 502 || r.status == 503 || r.status == 504))) &&
 		    IsRetryable(kind) && attempt < max_retries) {
@@ -488,16 +499,20 @@ HttpResponse SnClient::Get(const string &path, const QueryParams &query) {
 	return Send("GET", path, query, "");
 }
 
-HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc,
-                     const string &advice) {
+HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc) {
 	auto r = client.Get(path, query);
 	string error;
 	switch (doc.Parse(r.body, error)) {
 	case ResultKind::OK:
+		string().swap(r.body); // parsed: not two copies of a page
 		return r;
-	case ResultKind::ERROR_BODY:
-		throw IOException("ServiceNow answered GET " + path + " with an error after it had started: " + client.Redact(error) +
-		                  (advice.empty() ? "" : ". " + advice));
+	case ResultKind::ERROR_BODY: {
+		auto text = "ServiceNow answered GET " + path + " with an error after it had started: " + client.Redact(error);
+		if (client.ReportsHeavy()) {
+			throw PageTooHeavy {text, false};
+		}
+		throw IOException(text);
+	}
 	default:
 		throw IOException("ServiceNow: unexpected response to GET " + path + " (no JSON \"result\" array)");
 	}

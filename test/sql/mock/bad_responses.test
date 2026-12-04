@@ -37,7 +37,7 @@ DESCRIBE sn.incident;
 statement error
 SELECT count(*) FROM sn.incident;
 ----
-ServiceNow answered GET /api/now/table/incident with an error after it had started: Transaction cancelled: maximum execution time exceeded (Transaction cancelled). Read less per request: a narrower filter or a smaller servicenow_page_size (now 20)
+ServiceNow answered GET /api/now/table/incident with an error after it had started: Transaction cancelled: maximum execution time exceeded (Transaction cancelled). Even a page of 20 rows was too much: use a narrower filter or fewer columns
 
 query I
 SELECT count(*) FROM sn.incident;

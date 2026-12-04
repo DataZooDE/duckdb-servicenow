@@ -117,8 +117,9 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "CA bundle for TLS verification (default: SSL_CERT_FILE, else the system store).",
 	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption("servicenow_page_size",
-	                          "Rows per Table API page (sysparm_limit) for scans; instances cap it at 10000.",
-	                          LogicalType::INTEGER, Value::INTEGER(1000), PageSizeIsPositive);
+	                          "Rows per Table API page (sysparm_limit) for scans. NULL: 200 to 10000, the fewer columns a query reads the "
+	                          "more. A page the instance does not manage in time is halved.",
+	                          LogicalType::INTEGER, Value(LogicalType::INTEGER), PageSizeIsPositive);
 	config.AddExtensionOption("servicenow_metadata_ttl",
 	                          "Seconds before an attached table's columns are read from the instance again "
 	                          "(0: for every statement; servicenow_refresh_metadata() does it at once).",

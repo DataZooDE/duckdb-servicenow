@@ -1,0 +1,190 @@
+# name: test/sql/mock/page_size.test
+# description: pages sized by the number of cells, halved when the instance does not manage one, from the same record on
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_p", "rows": 12000}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+DESCRIBE sn.u_synth_p;
+
+statement ok
+CREATE MACRO limits(tbl) AS (
+SELECT string_agg(e->>'$.args.sysparm_limit', ' ' ORDER BY (e->>'$.ts')::DOUBLE)
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl);
+
+# the more columns, the fewer rows per page; an explicit size wins
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM sn.u_synth_p;
+----
+12000
+
+query I
+SELECT limits('u_synth_p');
+----
+10000 10000 10000
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(u_name) + count(u_value) + count(u_flag) FROM sn.u_synth_p;
+----
+36000
+
+query I
+SELECT limits('u_synth_p');
+----
+5000 5000 5000 5000
+
+statement ok
+SET servicenow_page_size = 6000;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM sn.u_synth_p;
+----
+12000
+
+query I
+SELECT limits('u_synth_p');
+----
+6000 6000 6000
+
+statement ok
+RESET servicenow_page_size;
+
+# a transaction quota cancels a page after it started: a 200 with an error in it
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "min_limit": 3000, "times": 100, "body": {"result": [{"sys_id": "0"}], "error": {"message": "Transaction cancelled: maximum execution time exceeded"}, "status": "failure"}}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
+----
+12000	12000
+
+query I
+SELECT limits('u_synth_p');
+----
+10000 5000 2500 2500 2500 2500 2500 2500
+
+# a gateway that gives up on it
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "min_limit": 3000, "times": 100, "status": 504, "message": "Gateway Timeout"}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
+----
+12000	12000
+
+query I
+SELECT limits('u_synth_p');
+----
+10000 5000 2500 2500 2500 2500 2500 2500
+
+# in the middle of a scan: the rows so far are not read again
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "min_limit": 3000, "skip": 1, "times": 1, "status": 504}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
+----
+12000	12000
+
+query I
+SELECT limits('u_synth_p');
+----
+10000 10000 5000 5000
+
+# it never works: give up with advice, after a few tries
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "times": 1000, "body": {"error": {"message": "Transaction cancelled: maximum execution time exceeded"}, "status": "failure"}}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement error
+SELECT count(*) FROM sn.u_synth_p;
+----
+ServiceNow answered GET /api/now/table/u_synth_p with an error after it had started: Transaction cancelled: maximum execution time exceeded. Even a page of 50 rows was too much: use a narrower filter or fewer columns
+
+query I
+SELECT limits('u_synth_p');
+----
+10000 5000 2500 1250 625 312 156 78 50
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+# a passing 504 on a page that is already small: repeated as it is
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "times": 1, "status": 504}]');
+
+query I
+SELECT count(*) FROM (SELECT u_name FROM sn.u_synth_p LIMIT 10);
+----
+10
+
+# an ordinary 503 is retried as it is
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_p", "times": 1, "status": 503, "headers": {"Retry-After": "0"}}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM sn.u_synth_p;
+----
+12000
+
+query I
+SELECT limits('u_synth_p');
+----
+10000 10000 10000 10000
+
+# a wide table: all its fields are named, none is requested that was not asked for
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT * FROM sn.sc_req_item;
+
+query I
+SELECT bool_and(e->>'$.args.sysparm_fields' IS NOT NULL)
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/sc_req_item';
+----
+true

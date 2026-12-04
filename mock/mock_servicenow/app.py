@@ -80,6 +80,8 @@ def create_app() -> Flask:
                     continue
                 if f.get("method") and f["method"].upper() != request.method:
                     continue
+                if int(request.args.get("sysparm_limit", 0)) < f.get("min_limit", 0):  # only pages this large fail
+                    continue
                 if f.get("skip", 0) > 0:  # let the first requests through
                     f["skip"] -= 1
                     continue
