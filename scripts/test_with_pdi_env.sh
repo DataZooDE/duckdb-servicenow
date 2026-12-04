@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Self-test of with_pdi_env.sh with throwaway values.
+set -euo pipefail
+RUN="$(cd "$(dirname "$0")" && pwd)/with_pdi_env.sh"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+export SERVICENOW_ENV_FILE="$TMP/env"
+unset SERVICENOW_PDI_URL SERVICENOW_PDI_USER SERVICENOW_PDI_PASSWORD
+check() { [ "$2" = "$3" ] && echo "ok: $1" || { echo "FAIL: $1"; exit 1; }; }
+rc=0; "$RUN" true 2>"$TMP/err" || rc=$?; check "missing file fails" "$rc" 2
+cat >"$SERVICENOW_ENV_FILE" <<'X'
+# comment
+SERVICENOW_PDI_URL=https://example.service-now.com
+export SERVICENOW_PDI_USER="svc"
+SERVICENOW_PDI_PASSWORD=a$b"c'd\e=f #g
+IGNORED=1
+X
+check "special characters survive" "$("$RUN" printenv SERVICENOW_PDI_PASSWORD)" "a\$b\"c'd\\e=f #g"
+check "quotes are stripped" "$("$RUN" printenv SERVICENOW_PDI_USER)" "svc"
+check "other variables are ignored" "$("$RUN" sh -c 'echo "${IGNORED:-none}"')" "none"
+check "the environment wins" "$(SERVICENOW_PDI_USER=other "$RUN" printenv SERVICENOW_PDI_USER)" "other"

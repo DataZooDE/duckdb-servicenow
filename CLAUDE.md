@@ -27,5 +27,25 @@
 - Control endpoints: `POST /__mock/reset`, `GET|DELETE /__mock/requests`.
 
 ## Secrets
-- Never write instance credentials into files, commands, commits or test output. PDI tests use a
-  dummy Basic secret; the network proxy injects the real credential.
+- Never write instance credentials into files, commands, commits, test output or replies.
+- PDI credentials live only in the gitignored `.env` (template: `.env.example`), read by scripts as
+  `SERVICENOW_PDI_URL`, `SERVICENOW_PDI_USER`, `SERVICENOW_PDI_PASSWORD`. Never print or `cat` it.
+- `scripts/check_no_credentials.sh` must be clean before every commit.
+- PDI tests touch only records they created (`correlation_id = 'duckdb-sn-test:<run-id>'`).
+
+## Definition of done
+- Work outside-in: the end-user SQL story in `test/sql/stories/` is the first red test. Stories read
+  like a user's session (secret, ATTACH, explore, query, write, read back) with realistic data.
+- A phase is done when its stories pass on both DuckDB lines, through the loadable extension in a
+  stock CLI, **and against the PDI**. Without PDI credentials it is "mock-verified, PDI open".
+- Every error a user can trigger in a story is asserted with its full text. README examples run as
+  tests.
+- Any bug found by the PDI, a sanitizer, fuzzing or a review gets a red test first.
+
+## Crew reviews
+- `agent-crew` (review mode) before Phases 6, 7 and 9 (design) and at each phase end (code quality,
+  security); a UX round (SQL surface, error messages, docs) at the end of the test-hardening work
+  and of Phases 8 and 9.
+- Run it in a separate git worktree without `.env`; never put PDI output into a brief.
+- Verify each finding against the code. Record decisions and rejected findings in
+  `docs/decisions.md`. No open critical or high finding at phase end.

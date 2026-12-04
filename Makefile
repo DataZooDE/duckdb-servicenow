@@ -15,7 +15,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 # `make test` must run every offline layer, not just the SQL suite.
 .PHONY: test
-test: unit_test test_release mock_test test_mock
+test: check_scripts unit_test test_release mock_test mock_contract test_mock
 
 # Catch2: pure logic, no DuckDB linkage, no network.
 .PHONY: unit_test
@@ -27,13 +27,27 @@ unit_test: release
 mock_test:
 	cd mock && uv run --locked pytest -q
 
+# The HLD assumptions A-1 ... A-23 as executable tests (mock/contract/README.md).
+.PHONY: mock_contract pdi_contract
+mock_contract:
+	cd mock && uv run --locked pytest contract -q -rs --target=mock
+pdi_contract:
+	cd mock && ../scripts/with_pdi_env.sh uv run --locked pytest contract -q -rs --target=pdi
+
+# Offline checks of the scripts that handle credentials.
+.PHONY: check_scripts
+check_scripts:
+	scripts/test_no_credentials.sh
+	scripts/test_with_pdi_env.sh
+	scripts/check_no_credentials.sh
+
 # SQL logic tests against a mock instance started on a free loopback port.
 .PHONY: test_mock
 test_mock: release
 	@./scripts/run_mock_sql_tests.sh
 
 # The same SQL suites against a real ServiceNow instance (PDI). Needs
-# SERVICENOW_PDI_URL; credentials are injected outside this repo.
+# credentials in .env (scripts/with_pdi_env.sh).
 .PHONY: test_pdi
 test_pdi: release
 	@./scripts/run_pdi_sql_tests.sh

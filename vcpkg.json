@@ -1,0 +1,14 @@
+{
+    "dependencies": [
+        "openssl",
+        {
+            "$comment": "Not on Windows: SERVICENOW_BUILD_UNIT_TESTS is off under MSVC (CRT mismatch).",
+            "name": "catch2",
+            "platform": "!windows"
+        }
+    ],
+    "vcpkg-configuration": {
+        "overlay-ports": ["./extension-ci-tools/vcpkg_ports"],
+        "overlay-triplets": ["./extension-ci-tools/toolchains"]
+    }
+}

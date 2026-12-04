@@ -5,3 +5,8 @@ __pycache__/
 .env*
 test/sql/pdi/live/
 .cache/
+!.env.example
+.crew/
+vcpkg_installed/
+duckdb_unittest_tempdir/
+mock/contract/observed/mock.json
