@@ -5,6 +5,8 @@
 
 require servicenow
 
+require icu
+
 require-env SERVICENOW_STORY_URL
 
 require-env SERVICENOW_STORY_USER
