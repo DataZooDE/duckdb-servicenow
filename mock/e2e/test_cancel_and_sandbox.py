@@ -147,7 +147,8 @@ def test_waiting_for_other_scans_is_not_a_slow_instance(server, run):
     assert out.strip().endswith("100000")
     active = [r["active"] for r in server.requests() if r["path"] == BIG]
     middle = active[len(active) // 2:-20]
-    assert max(active) == 4 and sum(middle) / len(middle) > 3
+    # a limit that was halved once allows 2 at most; how close to 4 it gets depends on how busy the machine is
+    assert max(active) == 4 and sum(middle) / len(middle) > 2
 
 
 def test_an_instance_that_gets_slow_is_asked_for_less(server, run):
