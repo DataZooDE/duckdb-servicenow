@@ -237,8 +237,8 @@ SELECT transform_status, target_sys_id, ire_result->>'$.operation' FROM servicen
   and `target_sys_id` name the record written. Staging rows are only inserted. Rows the map ignored fail `COMMIT` under
   `servicenow_strict_writes`. The user needs the roles `import_set_loader` and `import_transformer`.
 - **IRE:** `INSERT` gives the CI's class and identifying fields (name, serial number, ...), and IRE finds or creates the CI
-  (`INSERT`, `UPDATE` or `NO_CHANGE`); `UPDATE ... WHERE` updates the CIs it matches by their `sys_id`. IRE does not delete:
-  retire with `install_status`. The data source must be a choice of `cmdb_ci.discovery_source`.
+  (`INSERT`, `UPDATE` or `NO_CHANGE`); `UPDATE ... WHERE` updates the CIs it matches by their `sys_id`, each with its own class. IRE
+  does not delete: retire with `install_status`. The data source must be a choice of `cmdb_ci.discovery_source`.
 - Each of these changes is one call, in statement order. When an answer is lost, the change is `unknown`, nothing after it is
   sent, and nothing is repeated: check by the coalesce or identifying fields first.
 - Without a route, a staging table is written with the Table API like any table.
@@ -254,7 +254,8 @@ SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.
 
 - **The first run loads everything; later runs read what changed** since the last one (`sys_updated_on`, minus an overlap of
   one hour by default, `overlap := INTERVAL ...`), and replace those records by `sys_id`. A run is one transaction on the target
-  (DuckLake: one snapshot) and **commits on its own**, so it is refused inside `BEGIN ... COMMIT`. One run per target at a time.
+  (DuckLake: one snapshot) and **commits on its own**, so it is refused inside `BEGIN ... COMMIT`. One run per target at a time;
+  a target is bound to one instance, user, table, query and field list, and a table that is not a mirror is never taken over.
 - **Deleted records** (`deletes := 'auto'`): from `sys_audit_delete` where the user may read it, otherwise by comparing the
   `sys_id`s of the mirror with the instance (`note` says so; reading `sys_audit_delete` makes runs cheaper). A comparison also
   removes records the user can no longer see, and fetches records missing from the mirror. A run that would remove more than

@@ -129,6 +129,7 @@ struct WriteSinkState : public GlobalSinkState {
 	size_t bytes = 0;
 	std::set<string> seen;
 	std::unordered_map<string, string> resolved; // column + display text -> value, per statement
+	bool data_source_checked = false;
 	idx_t count = 0;
 	bool returned = false;
 };
@@ -237,7 +238,66 @@ public:
 			state.changes.push_back(std::move(change));
 			state.count++;
 		}
+		if (target->route == "ire") {
+			CheckDataSource(client, state);
+			if (kind == WriteKind::UPDATE) {
+				ClassesOf(client, state, chunk.size());
+			}
+		}
 		return SinkResultType::NEED_MORE_INPUT;
+	}
+
+	//! The data source must be a choice of cmdb_ci.discovery_source, else IRE refuses every item.
+	void CheckDataSource(ClientContext &context, WriteSinkState &state) const {
+		if (state.data_source_checked) {
+			return;
+		}
+		SnClient client(context, target->creds);
+		ResultDoc rows;
+		GetRows(client, TablePath("sys_choice"),
+		        {{"sysparm_query", "name=cmdb_ci^element=discovery_source^ORDERBYvalue"}, {"sysparm_fields", "value"},
+		         {"sysparm_limit", "500"}},
+		        rows);
+		vector<string> known;
+		for (auto row : rows.rows) {
+			known.push_back(Text(duckdb_yyjson::yyjson_obj_get(row, "value")));
+			if (known.back() == target->data_source) {
+				state.data_source_checked = true;
+				return;
+			}
+		}
+		if (known.size() > 20) {
+			known.resize(20);
+			known.push_back("...");
+		}
+		throw InvalidInputException("%s %s: '%s' is not a data source of this instance (a choice of cmdb_ci.discovery_source); known: %s",
+		                            kind == WriteKind::INSERT ? "INSERT INTO" : "UPDATE", target->schema.name, target->data_source,
+		                            StringUtil::Join(known, ", "));
+	}
+
+	//! IRE identifies within a class: an UPDATE sends each CI's own class, not the table it was selected through.
+	void ClassesOf(ClientContext &context, WriteSinkState &state, idx_t rows) const {
+		const auto from = state.changes.size() >= rows ? state.changes.size() - rows : 0;
+		for (idx_t start = from; start < state.changes.size(); start += 100) {
+			string ids;
+			std::unordered_map<string, Change *> by_id;
+			for (idx_t i = start; i < state.changes.size() && i < start + 100; i++) {
+				ids += (ids.empty() ? "" : ",") + state.changes[i].sys_id;
+				by_id[state.changes[i].sys_id] = &state.changes[i];
+			}
+			SnClient client(context, target->creds);
+			ResultDoc found;
+			GetRows(client, TablePath(target->schema.name),
+			        {{"sysparm_query", "sys_idIN" + ids}, {"sysparm_fields", "sys_id,sys_class_name"}, {"sysparm_limit", "100"}},
+			        found);
+			for (auto row : found.rows) {
+				auto it = by_id.find(Text(duckdb_yyjson::yyjson_obj_get(row, "sys_id")));
+				auto cls = Text(duckdb_yyjson::yyjson_obj_get(row, "sys_class_name"));
+				if (it != by_id.end() && !cls.empty()) {
+					it->second->table = cls;
+				}
+			}
+		}
 	}
 
 	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &context, OperatorSinkFinalizeInput &input) const override {
@@ -507,6 +567,10 @@ void CheckWritable(const WriteTarget &t, const char *statement, bool returning) 
 			                            "{'value': '7'} (through an ATTACH without the route, if IRE should not decide)",
 			                            t.schema.name);
 		}
+		if (kind == "INSERT" && t.schema.name == "cmdb_ci") {
+			throw InvalidInputException("INSERT INTO cmdb_ci: IRE needs the class of the CI: insert into the table of that class, for "
+			                            "example cmdb_ci_computer");
+		}
 		if (t.data_source.empty()) {
 			throw InvalidInputException("%s %s: the WRITE_ROUTES entry for IRE needs a data source: {'route': 'ire', 'data_source': '<a "
 			                            "choice of cmdb_ci.discovery_source>'}",
@@ -523,7 +587,7 @@ void CheckWritable(const WriteTarget &t, const char *statement, bool returning) 
 void CheckColumn(const WriteTarget &t, const ColumnSpec &c, bool inserting, const char *statement) {
 	if (t.route != "table" && c.name == "sys_id" && inserting) {
 		throw InvalidInputException("%s %s: sys_id is chosen by %s; leave it out", statement, t.schema.name,
-		                            t.route == "ire" ? "IRE" : "the transform map");
+		                            t.route == "ire" ? "IRE" : "ServiceNow");
 	}
 	if (t.route == "import_set" && StringUtil::StartsWith(c.name, "sys_")) {
 		throw InvalidInputException("%s %s: %s is read-only in ServiceNow; leave it out", statement, t.schema.name, c.name);

@@ -84,7 +84,7 @@ DELETE FROM snd.incident WHERE short_description = 'mirrored 3';
 statement error
 SELECT * FROM run('audit');
 ----
-<REGEX>:.*servicenow_sync: the deleted records in sys_audit_delete are hidden from the user of secret 'sn'.*deletes := 'auto'.*
+<REGEX>:.*servicenow_sync: deletes := 'audit', but for the user of secret 'sn', sys_audit_delete is hidden \(\d+ deleted records counted, 0 visible\); deletes := 'auto' compares the mirror with the instance instead.*
 
 # a record lost from the mirror comes back; the comparison is two-way
 statement ok
@@ -109,7 +109,7 @@ statement error
 SELECT * FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_deletes',
   fields := ['short_description', 'correlation_id'], deletes := 'reconcile', max_delete := 1);
 ----
-<REGEX>:.*servicenow_sync: this run would remove 2 of 2 records of lake\.main\.incident \(deleted in ServiceNow, or no longer visible to the user of secret 'sn'\); max_delete allows 1\. Check the user's access, or allow it: max_delete := 2.*
+<REGEX>:.*servicenow_sync: this run would remove 2 of 2 records of lake\.main\.incident \(deleted in ServiceNow, outside the query now, or no longer visible to the user of secret 'sn'\); max_delete allows 1\. Check the user's access, or allow it: max_delete := 2.*
 
 query I
 SELECT count(*) FROM lake.main.incident;

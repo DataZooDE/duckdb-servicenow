@@ -639,6 +639,13 @@ def create_app() -> Flask:
         ctl.row_acls = list(request.get_json() or [])
         return jsonify({"ok": True})
 
+    @app.post("/__mock/field/remove")
+    def mock_field_delete() -> Response:
+        """A platform owner deletes a field it added: {table, name}."""
+        spec = request.get_json() or {}
+        store.remove_field(spec["table"], spec["name"])
+        return jsonify({"ok": True})
+
     @app.post("/__mock/field")
     def mock_field() -> Response:
         """A platform owner adds a field to a table: {table, name, internal_type}."""

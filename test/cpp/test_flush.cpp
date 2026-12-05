@@ -745,3 +745,53 @@ TEST_CASE("governed outcomes: errors, ignored rows, an IRE update that hits anot
 		                                            "running it again");
 	}
 }
+
+TEST_CASE("import answers fail closed", "[flush][governed]") {
+	auto run = [](const std::string &answer) {
+		std::vector<Change> changes = {Staged(1, "PO-1"), Staged(2, "PO-2")};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {201, answer}}}));
+		return flush;
+	};
+	const std::string head = R"({"import_set":"ISET1","staging_table":"u_imp_duckdb_incident","result":)";
+	for (auto body : {head + "[{}]}", head + "[null]}", head + R"([{"transform_map":"m","status":"half-done","sys_id":"x"}]})"}) {
+		INFO(body);
+		auto flush = run(body);
+		REQUIRE(flush.Changes()[0].status == Outcome::UNKNOWN);
+		REQUIRE(flush.Changes()[1].status == Outcome::SKIPPED); // nothing more is sent after it
+	}
+	SECTION("one map inserted, another failed: partly applied, so unknown") {
+		auto flush = run(head + R"([{"transform_map":"a","table":"incident","status":"inserted","sys_id":")" + Id(1) +
+		                 R"("},{"transform_map":"b","table":"problem","status":"error","error_message":"boom"}]})");
+		auto &c = flush.Changes()[0];
+		REQUIRE(c.status == Outcome::UNKNOWN);
+		REQUIRE(c.transform_status == "inserted,error");
+		REQUIRE(c.error_message == "the transform maps applied it in part (the transform map b: boom); check by the coalesce field "
+		                           "before running it again");
+	}
+	SECTION("inserted by one map, ignored by another: written, not ignored") {
+		auto flush = run(head + R"([{"transform_map":"a","table":"incident","status":"inserted","sys_id":")" + Id(1) +
+		                 R"("},{"transform_map":"b","table":"problem","status":"ignored"}]})");
+		REQUIRE(flush.Changes()[0].status == Outcome::APPLIED);
+		REQUIRE(flush.ErrorText(true).find("ignored") == std::string::npos);
+	}
+}
+
+TEST_CASE("IRE: a long answer stays JSON; the data source is encoded", "[flush][governed]") {
+	std::vector<Change> changes = {Ci("pc")};
+	changes[0].data_source = "SAP & Co";
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(Parse(request)[0].url == "/api/now/identifyreconcile?sysparm_data_source=SAP%20%26%20Co");
+	const std::string big(6000, 'x');
+	flush.Answered(batch, Answer({{Parse(request)[0].id, {200, R"({"result":{"items":[{"className":"cmdb_ci_computer","operation":"INSERT","sysId":")" +
+	                                                                Id(5) + R"(","errorCount":0,"info":[")" + big + R"("]}]}})"}}}));
+	auto &c = flush.Changes()[0];
+	REQUIRE(c.status == Outcome::APPLIED);
+	REQUIRE(c.ire_result == R"({"truncated":true,"className":"cmdb_ci_computer","operation":"INSERT","sysId":")" + Id(5) + R"("})");
+}

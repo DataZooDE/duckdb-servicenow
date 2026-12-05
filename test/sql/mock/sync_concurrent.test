@@ -1,0 +1,40 @@
+# name: test/sql/mock/sync_concurrent.test
+# description: two first runs of servicenow_sync on one target at once: one loads, the other fails cleanly; never two states or twice the rows
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '__TEST_DIR__/sync_concurrent.duckdb' AS lake;
+
+concurrentloop i 0 3
+
+statement maybe
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.race', fields := ['number'], deletes := 'none');
+----
+<REGEX>:.*(another run on lake\.main\.race is in progress|onflict|PRIMARY KEY|exists and is not a mirror).*
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM lake._servicenow.sync_state), (SELECT count(*) FROM lake.main.race), (SELECT count(DISTINCT sys_id) FROM lake.main.race);
+----
+1	60	60

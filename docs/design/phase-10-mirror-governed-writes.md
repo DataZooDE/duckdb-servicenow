@@ -1,6 +1,7 @@
 # Phase 10: the mirror (`servicenow_sync`) and governed writes (`import_set`, `ire`)
 
-Status: revised after the design review (docs/decisions.md, crew review 14) and the user's decisions of 2026-12-05. HLD §10.3 and §11,
+Status: implemented; revised after the design review (crew review 14), the phase-end review (crew review 15, which lists what was
+built differently) and the user's decisions of 2026-12-05. HLD §10.3 and §11,
 BRD BR-30…34, UC-2, UC-3, acceptance 5.
 
 **Decided by the user:** both parts in one phase; objects on the developer instance may be created (§5); deletes through the audit
@@ -123,8 +124,8 @@ INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, u_short_description, u_
 
 - INSERT → one item `{"className": <table>, "values": {named columns}}`. `className` is the table written; inserting into `cmdb_ci`
   itself is refused (a class is needed).
-- **UPDATE refused** until the contract test shows IRE updates exactly the given `sys_id` and never inserts: "write CIs through IRE with
-  INSERT and their identifying fields; IRE updates the CI it finds". DELETE refused (retire with an UPDATE through the Table API, documented).
+- **UPDATE** by the row's `sys_id`, with each CI's own class (measured, A-18: IRE updates exactly that CI); an answer with another CI or
+  `INSERT` is `unknown`. DELETE refused (retire with an UPDATE through the Table API, documented).
 - `operation` `INSERT | UPDATE | NO_CHANGE` → `applied`, `target_sys_id` = `sysId`; `errors[]` → `rejected`; anything else → `unknown`.
   `ire_result` = the item's answer, redacted and at most 4 KB.
 - The data source is checked at the first write against `cmdb_ci.discovery_source` (listing the choices when it is missing).

@@ -102,6 +102,14 @@ class Store:
                 "max_length": f.max_length, "read_only": False, "mandatory": False, "display": False, "active": True,
             }, user="system")
 
+    def remove_field(self, table: str, name: str) -> None:
+        """A platform owner deletes a field: gone from the dictionary and the records."""
+        with self.lock:
+            self.con.execute(f"ALTER TABLE {q(registry.physical_table(table))} DROP COLUMN {q(name)}")
+            registry.TABLES[table].fields[:] = [f for f in registry.TABLES[table].fields if f.name != name]
+            self._added = [(t, f) for t, f in self._added if not (t == table and f.name == name)]
+            self.con.execute(f"DELETE FROM {q(registry.physical_table('sys_dictionary'))} WHERE name = ? AND element = ?", [table, name])
+
     def register_metadata(self, name: str) -> None:
         t = registry.TABLES[name]
         self.insert("sys_db_object", {

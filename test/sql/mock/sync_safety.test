@@ -1,0 +1,163 @@
+# name: test/sql/mock/sync_safety.test
+# description: servicenow_sync never stalls, mixes or adopts: a capped watermark, the instance and user checked, guards on every removal, foreign tables left alone
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+# --- one record dated in the future must not move the watermark past real updates
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/sys_user", "then_sql": "UPDATE t_task SET sys_updated_on = TIMESTAMP ''2030-01-01 00:00:00'' WHERE number = ''INC0010005''", "times": 1}]');
+
+statement ok
+SELECT count(*) FROM sn.sys_user;
+
+statement ok
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', fields := ['number', 'short_description'], deletes := 'none');
+
+query I
+SELECT watermark < TIMESTAMPTZ '2029-01-01 00:00:00+00' FROM lake._servicenow.sync_state;
+----
+true
+
+statement ok
+UPDATE snw.incident SET short_description = 'updated after the future one' WHERE number = 'INC0010010';
+
+query I
+SELECT updated FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', fields := ['number', 'short_description'], deletes := 'none');
+----
+1
+
+# --- the target is bound to one instance and user
+statement ok
+CREATE SECRET sn_other (TYPE servicenow, INSTANCE replace('${SERVICENOW_MOCK_URL}', '127.0.0.1', 'localhost'), USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn_other (TYPE servicenow, SECRET sn_other);
+
+statement error
+CALL servicenow_sync('sn_other', 'incident', target := 'lake.main.incident', fields := ['number', 'short_description'], deletes := 'none');
+----
+<REGEX>:.*servicenow_sync: lake\.main\.incident mirrors incident of http://127\.0\.0\.1:\d+ as admin, not incident of http://localhost:\d+ as admin; use another target, or full := true to load it anew.*
+
+# the same target, spelled differently, is the same mirror
+query I
+SELECT mode FROM servicenow_sync('sn', 'incident', target := 'LAKE.Main.Incident', fields := ['number', 'short_description'], deletes := 'none');
+----
+incremental
+
+# --- a table that is not a mirror is neither adopted nor dropped
+statement ok
+CREATE TABLE lake.main.mine AS SELECT 42 AS answer;
+
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.mine');
+----
+<REGEX>:.*servicenow_sync: lake\.main\.mine exists and is not a mirror \(no state in lake\._servicenow\.sync_state\); choose another target, or drop it yourself.*
+
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.mine', full := true);
+----
+<REGEX>:.*servicenow_sync: lake\.main\.mine exists and is not a mirror.*
+
+query I
+SELECT answer FROM lake.main.mine;
+----
+42
+
+# --- removals of any kind count against the guard, against the size before the run
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) SELECT 'guarded ' || i, 'sync_safety' FROM range(3) t(i);
+
+statement ok
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.guarded', query := 'correlation_id=sync_safety', deletes := 'none');
+
+statement ok
+UPDATE snw.incident SET correlation_id = 'moved' WHERE correlation_id = 'sync_safety';
+
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.guarded', query := 'correlation_id=sync_safety', deletes := 'none', max_delete := 2);
+----
+<REGEX>:.*servicenow_sync: this run would remove 3 of 3 records of lake\.main\.guarded .*max_delete allows 2.*max_delete := 3.*
+
+query I
+SELECT left_query FROM servicenow_sync('sn', 'incident', target := 'lake.main.guarded', query := 'correlation_id=sync_safety', deletes := 'none', max_delete := 3);
+----
+3
+
+# --- a failed audit request is not taken for an empty audit
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/sys_audit_delete", "status": 500, "message": "Internal error", "times": 50}]');
+
+query II
+SELECT deletes_by, note LIKE '%sys_audit_delete%' FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', fields := ['number', 'short_description']);
+----
+reconcile	true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+# --- a requested field that ServiceNow drops keeps its column
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "task", "name": "u_dock", "internal_type": "string"}');
+
+statement ok
+CALL servicenow_sync('sn', 'problem', target := 'lake.main.problem', fields := ['number', 'u_dock'], deletes := 'none');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field/remove', '{"table": "task", "name": "u_dock"}');
+
+query II
+SELECT mode, note LIKE '%u_dock no longer in ServiceNow%' FROM servicenow_sync('sn', 'problem', target := 'lake.main.problem', fields := ['number', 'u_dock'], deletes := 'none');
+----
+incremental	true
+
+# --- values that do not convert are counted
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/change_request", "corrupt": {"start_date": "not a date"}, "times": 5}]');
+
+query I
+SELECT conversion_failures > 0 FROM servicenow_sync('sn', 'change_request', target := 'lake.main.change', fields := ['number', 'start_date'], deletes := 'none');
+----
+true
+
+# --- arguments
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.x', overlap := -INTERVAL 1 HOUR);
+----
+<REGEX>:.*servicenow_sync: overlap must not be negative.*
+
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.x', deletes := 'some');
+----
+<REGEX>:.*servicenow_sync: deletes is 'auto', 'audit', 'reconcile' or 'none', not 'some'.*
+
+# a macro with the mode as a parameter (DuckDB 1.5 binds it at CREATE with a placeholder)
+statement ok
+CREATE MACRO mirror(mode) AS TABLE SELECT * FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', fields := ['number', 'short_description'], deletes := mode);
+
+query I
+SELECT deletes_by FROM mirror('none');
+----
+none

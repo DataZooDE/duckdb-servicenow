@@ -132,6 +132,31 @@ INSERT INTO snw.cmdb_ci_computer (ram) VALUES (1);
 ----
 <REGEX>:.*Failed to commit: ServiceNow rejected 1 of 1 change; none was applied\. First rejected: insert into cmdb_ci_computer: IRE: MISSING_MATCHING_ATTRIBUTES: .*
 
+# an UPDATE through a parent class sends each CI's own class
+statement ok
+SET VARIABLE server = (SELECT name FROM sn.cmdb_ci_server ORDER BY name LIMIT 1);
+
+statement ok
+UPDATE snw.cmdb_ci_computer SET ram = 12345 WHERE name = getvariable('server');
+
+query II
+SELECT ire_result->>'$.className', transform_status FROM servicenow_last_commit();
+----
+cmdb_ci_server	UPDATE
+
+statement error
+INSERT INTO snw.cmdb_ci (name) VALUES ('x');
+----
+<REGEX>:.*INSERT INTO cmdb_ci: IRE needs the class of the CI: insert into the table of that class, for example cmdb_ci_computer.*
+
+statement ok
+ATTACH '' AS snz (TYPE servicenow, SECRET sn, READ_ONLY false, WRITE_ROUTES {'cmdb_ci*': {'route': 'ire', 'data_source': 'NoSuchSource'}});
+
+statement error
+INSERT INTO snz.cmdb_ci_computer (name) VALUES ('duckdb-sn-test-pc9');
+----
+<REGEX>:.*INSERT INTO cmdb_ci_computer: 'NoSuchSource' is not a data source of this instance \(a choice of cmdb_ci\.discovery_source\); known: .*DuckDB.*
+
 statement ok
 ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true, WRITE_ROUTES {'cmdb_ci*': {'route': 'ire', 'data_source': 'DuckDB'}});
 

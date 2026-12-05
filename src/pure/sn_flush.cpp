@@ -1,6 +1,7 @@
 #include "sn_flush.hpp"
 
 #include "sn_error.hpp"
+#include "sn_url.hpp"
 #include "yyjson.hpp"
 
 #include <algorithm>
@@ -68,7 +69,7 @@ std::string Url(const Change &c) {
 		return "/api/now/import/" + c.table;
 	}
 	if (c.route == Route::IRE) {
-		return "/api/now/identifyreconcile?sysparm_data_source=" + c.data_source;
+		return "/api/now/identifyreconcile?sysparm_data_source=" + UrlEncode(c.data_source);
 	}
 	std::string url = "/api/now/table/" + c.table;
 	if (c.op != ChangeOp::INSERT) {
@@ -488,39 +489,52 @@ void Flush::Answered(const std::vector<size_t> &batch, const std::string &respon
 
 void Flush::DecodeImport(size_t i, int status, const std::string &body) {
 	auto &c = changes[i];
+	const std::string advice = "; check by the coalesce field before running it again";
 	auto doc = yyjson_read(body.data(), body.size(), 0);
 	auto results = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "result") : nullptr;
-	if (!yyjson_is_arr(results) || yyjson_arr_size(results) == 0) {
-		yyjson_doc_free(doc);
-		Settle(i, Outcome::UNKNOWN, status, "the answer did not show what the transform map did; check by the coalesce field before "
-		                                    "running it again");
-		return;
-	}
-	std::string statuses, errors;
+	std::string statuses, errors, target_table, target_sys_id;
+	bool readable = yyjson_is_arr(results) && yyjson_arr_size(results) > 0, written = false, failed = false, all_ignored = true;
 	size_t idx, max;
 	yyjson_val *r;
-	yyjson_arr_foreach(results, idx, max, r) {
-		auto st = Str(yyjson_obj_get(r, "status"));
-		statuses += (statuses.empty() ? "" : ",") + st;
-		if (st == "error") {
-			auto msg = Str(yyjson_obj_get(r, "error_message"));
-			if (msg.empty()) {
-				msg = Str(yyjson_obj_get(r, "status_message"));
+	if (readable) {
+		yyjson_arr_foreach(results, idx, max, r) {
+			const auto st = yyjson_is_obj(r) ? Str(yyjson_obj_get(r, "status")) : std::string();
+			if (st != "inserted" && st != "updated" && st != "ignored" && st != "skipped" && st != "error") {
+				readable = false; // an answer we do not understand is never taken for success
+				break;
 			}
-			errors += (errors.empty() ? "" : "; ") + std::string("the transform map ") + Str(yyjson_obj_get(r, "transform_map")) + ": " + msg;
-		} else if (c.target_sys_id.empty() && (st == "inserted" || st == "updated")) {
-			c.target_table = Str(yyjson_obj_get(r, "table"));
-			c.target_sys_id = Str(yyjson_obj_get(r, "sys_id"));
+			statuses += (statuses.empty() ? "" : ",") + st;
+			if (st == "error") {
+				failed = true;
+				auto msg = Str(yyjson_obj_get(r, "error_message"));
+				if (msg.empty()) {
+					msg = Str(yyjson_obj_get(r, "status_message"));
+				}
+				errors += (errors.empty() ? "" : "; ") + std::string("the transform map ") + Str(yyjson_obj_get(r, "transform_map")) + ": " + msg;
+			} else if (st == "inserted" || st == "updated") {
+				written = true;
+				if (target_sys_id.empty()) {
+					target_table = Str(yyjson_obj_get(r, "table"));
+					target_sys_id = Str(yyjson_obj_get(r, "sys_id"));
+				}
+			}
+			all_ignored = all_ignored && (st == "ignored" || st == "skipped");
 		}
 	}
 	yyjson_doc_free(doc);
 	c.transform_status = statuses;
-	if (!errors.empty()) {
+	c.target_table = target_table;
+	c.target_sys_id = target_sys_id;
+	if (!readable) {
+		Settle(i, Outcome::UNKNOWN, status, "the answer did not show what the transform map did" + advice);
+	} else if (failed && written) {
+		Settle(i, Outcome::UNKNOWN, status, "the transform maps applied it in part (" + errors + ")" + advice);
+	} else if (failed) {
 		Settle(i, Outcome::REJECTED, status, errors);
-		return;
+	} else {
+		Settle(i, Outcome::APPLIED, status, all_ignored ? "the transform map wrote nothing for this row" : "");
+		c.verification = Verification::UNVERIFIABLE;
 	}
-	Settle(i, Outcome::APPLIED, status, "");
-	c.verification = Verification::UNVERIFIABLE;
 }
 
 void Flush::DecodeIre(size_t i, int status, const std::string &body) {
@@ -534,14 +548,15 @@ void Flush::DecodeIre(size_t i, int status, const std::string &body) {
 		                                    "again");
 		return;
 	}
+	const auto operation = Str(yyjson_obj_get(item, "operation")), sys_id = Str(yyjson_obj_get(item, "sysId"));
 	size_t len = 0;
 	auto text = yyjson_val_write(item, 0, &len);
 	c.ire_result = Redacted(std::string(text ? text : "", len));
 	free(text);
-	if (c.ire_result.size() > 4000) {
-		c.ire_result = c.ire_result.substr(0, 4000);
+	if (c.ire_result.size() > 4000) { // a stub that is still JSON
+		c.ire_result = "{\"truncated\":true,\"className\":\"" + JsonEscaped(Str(yyjson_obj_get(item, "className"))) +
+		               "\",\"operation\":\"" + JsonEscaped(operation) + "\",\"sysId\":\"" + JsonEscaped(sys_id) + "\"}";
 	}
-	const auto operation = Str(yyjson_obj_get(item, "operation")), sys_id = Str(yyjson_obj_get(item, "sysId"));
 	std::string errors;
 	auto list = yyjson_obj_get(item, "errors");
 	size_t idx, max;
@@ -708,10 +723,9 @@ std::string Flush::ErrorText(bool strict) const {
 		return std::to_string(skipped) + " of " + Counted(total) + (skipped == 1 ? " was" : " were") + " skipped (not sent); " + rest +
 		       "." + first("skipped", *first_skipped) + see;
 	}
-	size_t ignored = 0;
+	size_t ignored = 0; // rows for which every transform map wrote nothing
 	for (auto &c : changes) {
-		ignored += c.status == Outcome::APPLIED && (c.transform_status.find("ignored") != std::string::npos ||
-		                                            c.transform_status.find("skipped") != std::string::npos);
+		ignored += c.status == Outcome::APPLIED && c.route == Route::IMPORT_SET && c.target_sys_id.empty();
 	}
 	if (strict && ignored) {
 		return "The transform map ignored or skipped " + std::to_string(ignored) + " of " + std::to_string(total) +

@@ -179,3 +179,14 @@ def test_dot_walked_fields(client):
     client.post("/__mock/row_acls", json=[{"table": "sys_db_object", "hide": "name=cmdb_ci_computer"}])
     row = client.get("/api/now/table/sys_db_object", params=params).json()["result"][0]
     assert row["super_class"] and row["super_class.name"] == "" and row["super_class.super_class.name"] == ""
+
+
+def test_a_field_can_be_removed_again(client, base_url):
+    import httpx
+    httpx.post(f"{base_url}/__mock/field", json={"table": "task", "name": "u_gone", "internal_type": "string"}).raise_for_status()
+    assert "u_gone" in client.get("/api/now/table/problem", params={"sysparm_limit": 1}).json()["result"][0]
+    r = httpx.post(f"{base_url}/__mock/field/remove", json={"table": "task", "name": "u_gone"})
+    assert r.status_code == 200, r.text[:300]
+    assert "u_gone" not in client.get("/api/now/table/problem", params={"sysparm_limit": 1}).json()["result"][0]
+    d = client.get("/api/now/table/sys_dictionary", params={"sysparm_query": "name=task^element=u_gone"}).json()["result"]
+    assert d == []

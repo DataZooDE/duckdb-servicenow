@@ -268,7 +268,8 @@ max(5 %, 100 records); import-set writes go to the staging table, opt-in through
 **Measured:** `sys_audit_delete` counts 707 deleted incidents (`X-Total-Count`) and shows the test user none: rows hidden by ACLs are
 counted, so the count against the visible rows tells "hidden" from "none".
 
-**Crew review 14, design** (design and security on Codex, correctness and usability on Claude). Request changes; all taken:
+**Crew review 14, design** (design and security on Codex, correctness and usability on Claude). Request changes; taken, with the
+differences listed after crew review 15:
 
 | Finding | Decision |
 |---|---|
@@ -282,6 +283,33 @@ counted, so the count against the visible rows tells "hidden" from "none".
 | IRE UPDATE may insert or hit another CI | Refused until a contract test proves otherwise |
 | Internal connection: commit inside the caller's ROLLBACK, lost settings, no Ctrl-C, concurrent first runs | Refused in a transaction, settings copied, interrupt forwarded, state row claimed; a spike on both lines first |
 | Watermark from the target can be NULL, jump ahead or go back | Persisted cursors, capped by the server's time |
+
+**Crew review 15, phase end** (correctness and maintainability on Claude, security and usability on Codex). Request changes. It found
+that several items of review 14 were not built as recorded; all findings were fixed test-first:
+
+| Finding | Done |
+|---|---|
+| The watermark was the newest record of the whole target, uncapped: one future-dated record stopped the mirror | Newest record read in this run, capped by the instance's clock (HTTP `Date`), never lower |
+| Ctrl-C right after the claim left the target locked for 6 hours | The run's transaction starts inside the cleanup's reach |
+| Two first runs could both claim a target | `target` is the primary key of `sync_state` (where the target supports keys); the state is read inside the claim |
+| Instance and user were not checked: a target could mix two instances | Stored and compared; a mismatch names both |
+| A run adopted an existing table, and `full := true` dropped any table | Refused unless the target has a state |
+| Records leaving the query were removed before the guard, and could race the delta | All removals are found first, confirmed, and guarded together against the size before the run |
+| A failed audit request looked like an empty audit; a 403 failed every run | Only an answer 200 with a count counts; anything else compares |
+| A requested field gone from ServiceNow failed every run | Its column stays, NULL from then on |
+| Import answers: unknown statuses counted as applied; inserted + error said "none applied" | Unknown shapes are `unknown` and stop the flush; partly applied is `unknown` with advice |
+| IRE: an UPDATE sent the class of the table selected through | Each CI's own class is looked up; `cmdb_ci` itself is refused; the data source is checked at the first write and URL-encoded |
+| `ire_result` cut at 4 KB was not JSON; `conversion_failures` always 0; negative overlap accepted; target names case-sensitive | Fixed |
+| DuckDB's test runner skips a file silently when an unexpected error contains "HTTP" (our errors contain the instance URL) | `unittest_no_skips.sh` already fails on a skip; tests that rely on errors set `ignore_error_messages` |
+
+**Built differently from the design, and why:**
+- Audit deletes are not filtered by the class tree: all `sys_audit_delete` rows of the window are matched by `sys_id` with the mirror,
+  which is exact for child classes and bounded by the window (a class tree of `task` would not fit a URL).
+- One `servicenow_last_commit()` row per change, not per transform result: a row that several transform maps applied in part is
+  `unknown`, with the advice to check by the coalesce field.
+- IRE `UPDATE` is allowed: measured on the instance (A-18), a given `sys_id` updates exactly that CI; an answer with another CI or
+  `INSERT` is `unknown`.
+- `reconcile_every` is fixed at 7 days, not a parameter. DuckLake as a target is not tested here (the extension is not installed).
 
 ## Open
 
