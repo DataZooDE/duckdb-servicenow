@@ -154,7 +154,7 @@ appended once returned 18 records, 9 of them wrong); `ORDERBY` anywhere orders a
   or control characters. Methods other than GET need `READ_ONLY false`, DELETE also `ALLOW_DELETE true`, as tables will (BR-6, BR-45).
   It is sent when the query runs, not at COMMIT. Writes are sent once except after a 429, as everywhere. An error status is a row, not an
   exception; `Set-Cookie` is not returned; the answer passes the same redaction as error texts.
-- **`servicenow_last_commit()`**: the HLD section 10.1 columns, empty until Phase 9 writes.
+- **`servicenow_last_commit()`**: the HLD section 10.1 columns (with `table_name`, see crew review 10), empty until Phase 9 writes.
 
 **Crew review 9, the code** (correctness and usability on Claude and Codex, security on Codex; testing failed on a quota error). Measured on the
 instance before fixing: an empty term, `EQ` anywhere and a leading `NQ` change nothing; a bare `NQ` is ignored and what follows is ANDed;
@@ -176,6 +176,24 @@ instance before fixing: an empty term, `EQ` anywhere and a leading `NQ` change n
 
 Answered open question: DuckDB 2.0.1 and 1.5.6 run a CTE that is used twice once, so a write in it is sent once; each mention outside a CTE
 is a call of its own (README).
+
+**Crew review 10, usability** (usability on Claude, design on Codex), on what a user sees. **HLD change, decided by the user:**
+`servicenow_request` returns `http_status` (as `servicenow_ping`; `status` means applied or rejected in `servicenow_last_commit`), and
+`servicenow_last_commit` has `table_name` (`table` is a reserved word; other functions say `table_name`). Done, test first:
+
+| Finding | Done |
+|---|---|
+| The `?` hint copied encoded values; following it encoded them twice, and an apostrophe broke the SQL | Values decoded, `+` as space, quotes doubled; a name twice is an error |
+| A full URL needed two attempts | One error with the whole call; the host is not dropped silently |
+| "Sent once" hid the repeat after a 429; the status line said "reads only"; `READ_ONLY false` was not in Connect | Corrected in README and descriptions |
+| Choices returned `''` where the tables return NULL | NULL |
+| `servicenow_last_commit()` looked like a working log | Its description says it is reserved and always empty for now |
+| "ATTACH it with READ_ONLY false" for a catalog that is attached | A complete second `ATTACH` with the secret's name |
+| Internal words in errors (`is SQL`, `no Link header`, `key of a page`) | Rewritten with a next step |
+| A reference field gave an empty choice list | Says that its values are records of the referenced table |
+| Lower-case header names and JSON strings for other bodies were undocumented | README |
+
+Not done: naming the encoded query `query` in `servicenow_query` as in `servicenow_aggregate`; it is positional there.
 
 ## Open
 

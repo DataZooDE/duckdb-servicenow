@@ -105,10 +105,16 @@ SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'inciden
 ----
 true
 
-query II
-EXPLAIN SELECT number FROM servicenow_query('sn', 'incident', 'active=true^NQcategory=network') WHERE priority.value = '3';
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT number FROM servicenow_query('sn', 'incident', 'active=true^NQcategory=network') WHERE priority.value = '3';
+
+query I
+SELECT split_part(log('incident'), ' | ', 1);
 ----
-physical_plan	<REGEX>:.*active=true\^priority=3\^NQcategory=network\^priority=3.*
+active=true^priority=3^NQcategory=network^priority=3^ORDERBYsys_id
 
 # several streams: their key ranges go into each group as well
 statement ok
@@ -186,10 +192,16 @@ SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'inciden
 ----
 true
 
-query II
-EXPLAIN SELECT number FROM servicenow_query('sn', 'incident', 'active=true^ORDERBYDESCsys_updated_on^NQORDERBYnumber^category=network');
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT number FROM servicenow_query('sn', 'incident', 'active=true^ORDERBYDESCsys_updated_on^NQORDERBYnumber^category=network');
+
+query I
+SELECT split_part(log('incident'), ' | ', 1);
 ----
-physical_plan	<REGEX>:.*active=true\^NQcategory=network[^\^].*
+active=true^NQcategory=network^ORDERBYsys_id
 
 statement error
 SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ	');
@@ -206,7 +218,7 @@ SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ^priority=1');
 statement error
 SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ' || repeat('number=INC0010001^ORnumber=INC0010002^NQ', 120) || 'active=false');
 ----
-<REGEX>:.*servicenow_query: the encoded query is too long for one request \([0-9]+ bytes encoded with the key of a page in each of its 122 groups; at most 5000\).*
+<REGEX>:.*servicenow_query: the encoded query is too long for one request \([0-9]+ bytes encoded, once the extension's paging condition is added to each of its 122 \^NQ groups; at most 5000\).*
 
 statement error
 SELECT * FROM servicenow_query('sn', 'incident', NULL);

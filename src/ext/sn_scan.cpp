@@ -982,7 +982,8 @@ unique_ptr<FunctionData> QueryBind(ClientContext &context, TableFunctionBindInpu
 	const auto bytes = UrlEncode(And(AndEachGroup(raw, key), "ORDERBYsys_id")).size();
 	if (bytes > kMaxQueryBytes) {
 		throw BinderException(string(kQuery) + ": the encoded query is too long for one request (" + std::to_string(bytes) +
-		                      " bytes encoded with the key of a page in each of its " + std::to_string(groups.size()) + " groups; at most " +
+		                      " bytes encoded, once the extension's paging condition is added to each of its " + std::to_string(groups.size()) +
+		                      " ^NQ groups; at most " +
 		                      std::to_string(kMaxQueryBytes) + "). Split it into several calls joined with UNION");
 	}
 	FieldResolver(context, kQuery, catalog, schema).CheckQuery(raw, "encoded_query");

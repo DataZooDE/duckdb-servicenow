@@ -17,6 +17,7 @@
 #include "yyjson.hpp"
 
 #include <algorithm>
+#include <set>
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -39,6 +40,7 @@ struct Choice {
 
 struct ChoicesBind : public TableFunctionData {
 	Credentials creds;
+	string catalog;
 	std::vector<string> chain; // root first, the table last
 	string table, field;
 };
@@ -65,8 +67,8 @@ unique_ptr<FunctionData> ChoicesBindFn(ClientContext &context, TableFunctionBind
 	auto last = path.substr(path.rfind('.') == string::npos ? 0 : path.rfind('.') + 1);
 	if (path.find('.') != string::npos && (last == "value" || last == "display" || last == "link")) {
 		auto base = path.substr(0, path.size() - last.size() - 1);
-		throw BinderException(string(kChoices) + ": " + path + " is SQL. Name the field, '" + base + "', and select value and label from "
-		                      "the result");
+		throw BinderException(string(kChoices) + ": " + path + " is a member of the SQL column; name the field, '" + base +
+		                      "', and select value and label from the result");
 	}
 	FieldResolver fields(context, kChoices, catalog, schema);
 	auto field = fields.Resolve(path, "field");
@@ -76,7 +78,12 @@ unique_ptr<FunctionData> ChoicesBindFn(ClientContext &context, TableFunctionBind
 		throw BinderException(string(kChoices) + ": " + path + " is not a field of " + schema.name + " itself: ask for " + kChoices + "('" +
 		                      catalog + "', '" + via.reference + "', '" + path.substr(dot + 1) + "')");
 	}
+	if (field.kind == SnKind::REFERENCE) {
+		throw BinderException(string(kChoices) + ": " + field.name + " is a reference to " + field.reference + ": its values are the records "
+		                      "of " + catalog + "." + field.reference + ", not a choice list");
+	}
 	bind->field = field.name;
+	bind->catalog = catalog;
 	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BOOLEAN,
 	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	duckdb_compat::AssignBindNames(names, {"value", "label", "sequence", "inactive", "dependent_value", "language", "defined_on"});
@@ -117,14 +124,15 @@ unique_ptr<GlobalTableFunctionState> ChoicesInit(ClientContext &context, TableFu
 		    pages.back()->rows.size() < kMaxChoices) { // a proxy dropped the Link header: never a list cut off
 			throw IOException(string(kChoices) + ": the instance has " + std::to_string(total) + " entries for " + bind.table + "." +
 			                  bind.field + " in sys_choice but did not say where the ones after " +
-			                  std::to_string(offset + pages.back()->rows.size()) + " are (no Link header)");
+			                  std::to_string(offset + pages.back()->rows.size()) + " are (no Link header): a proxy between DuckDB and "
+			                  "the instance may remove it; ask its operator to pass it on");
 		}
 		offset = next > offset ? next : -1;
 	}
 	if (rows.size() >= kMaxChoices) {
 		throw IOException(string(kChoices) + ": " + bind.table + "." + bind.field + " has " + std::to_string(kMaxChoices) +
-		                  " or more entries in sys_choice: that is not a choice list. Read them with servicenow_query('...', "
-		                  "'sys_choice', 'name=" + bind.table + "^element=" + bind.field + "')");
+		                  " or more entries in sys_choice: that is not a choice list. Read them with servicenow_query('" + bind.catalog +
+		                  "', 'sys_choice', 'nameIN" + names + "^element=" + bind.field + "')");
 	}
 	vector<Choice> all;
 	for (auto row : rows) {
@@ -170,12 +178,15 @@ void ChoicesScan(ClientContext &, TableFunctionInput &input, DataChunk &output) 
 	idx_t n = 0;
 	for (; state.pos < state.rows.size() && n < STANDARD_VECTOR_SIZE; state.pos++, n++) {
 		auto &c = state.rows[state.pos];
-		output.SetValue(0, n, Value(c.value));
-		output.SetValue(1, n, Value(c.label));
+		auto text = [](const string &v) { // empty is NULL, as in the tables
+			return v.empty() ? Value(LogicalType::VARCHAR) : Value(v);
+		};
+		output.SetValue(0, n, text(c.value));
+		output.SetValue(1, n, text(c.label));
 		output.SetValue(2, n, c.sequence);
 		output.SetValue(3, n, Value::BOOLEAN(c.inactive));
-		output.SetValue(4, n, Value(c.dependent_value));
-		output.SetValue(5, n, Value(c.language));
+		output.SetValue(4, n, text(c.dependent_value));
+		output.SetValue(5, n, text(c.language));
 		output.SetValue(6, n, Value(c.defined_on));
 	}
 	duckdb_compat::SetChildCardinality(output, n);
@@ -200,16 +211,50 @@ struct RequestState : public GlobalTableFunctionState {
 	throw BinderException(string(kRequest) + ": " + text);
 }
 
+//! A query string as a MAP literal, with the values as they are meant: decoded and quoted for SQL.
+string ParamsLiteral(const string &query) {
+	auto decode = [](const string &text) {
+		string out;
+		for (size_t i = 0; i < text.size(); i++) {
+			if (text[i] == '+') {
+				out += ' ';
+			} else if (text[i] == '%' && i + 2 < text.size() && StringUtil::CharacterIsHex(text[i + 1]) &&
+			           StringUtil::CharacterIsHex(text[i + 2])) {
+				out += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+				i += 2;
+			} else {
+				out += text[i];
+			}
+		}
+		return StringUtil::Replace(out, "'", "''");
+	};
+	string map;
+	std::set<string> seen;
+	for (auto &pair : StringUtil::Split(query, '&')) {
+		auto eq = pair.find('=');
+		auto key = decode(pair.substr(0, eq));
+		if (!seen.insert(key).second) {
+			RequestError(key + " is in the query string twice; a MAP holds each name once. Join the values as the API expects them");
+		}
+		map += (map.empty() ? "" : ", ") + ("'" + key + "': '" + (eq == string::npos ? "" : decode(pair.substr(eq + 1))) + "'");
+	}
+	return "MAP {" + map + "}";
+}
+
 //! Only the instance's REST API, and nothing that could leave it once the instance or a proxy decodes the path.
-void CheckPath(const string &path) {
+void CheckPath(const string &catalog, const string &method, const string &path) {
+	auto scheme = path.find("://");
+	if (scheme != string::npos) { // the host is not dropped silently: it may name another instance
+		auto start = path.find('/', scheme + 3);
+		auto rest = start == string::npos ? string("/") : path.substr(start);
+		auto query = rest.find('?');
+		RequestError("give the path on the instance of '" + catalog + "', not a URL: " + kRequest + "('" + catalog + "', '" + method +
+		             "', '" + rest.substr(0, query) + "'" +
+		             (query == string::npos ? string() : ", params := " + ParamsLiteral(rest.substr(query + 1))) + ")");
+	}
 	auto query = path.find('?');
 	if (query != string::npos) {
-		string map;
-		for (auto &pair : StringUtil::Split(path.substr(query + 1), '&')) {
-			auto eq = pair.find('=');
-			map += (map.empty() ? "" : ", ") + ("'" + pair.substr(0, eq) + "': '" + (eq == string::npos ? "" : pair.substr(eq + 1)) + "'");
-		}
-		RequestError("put the query string into params := MAP {" + map + "}; the values are encoded for you");
+		RequestError("put the query string into params := " + ParamsLiteral(path.substr(query + 1)) + "; the values are encoded for you");
 	}
 	if (!StringUtil::StartsWith(path, "/api/")) {
 		RequestError("the path must start with /api/: it is sent to the instance of the ATTACH, as in /api/now/table/incident");
@@ -249,7 +294,7 @@ unique_ptr<FunctionData> RequestBindFn(ClientContext &context, TableFunctionBind
 	if (m != "GET" && m != "POST" && m != "PUT" && m != "PATCH" && m != "DELETE") {
 		RequestError("the method must be GET, POST, PUT, PATCH or DELETE, not " + m);
 	}
-	CheckPath(bind->path);
+	CheckPath(catalog, m, bind->path);
 	auto body = duckdb_compat::FindNamedParameter(input.named_parameters, "body");
 	if (body && !body->IsNull()) {
 		if (m == "GET" || m == "DELETE") {
@@ -269,14 +314,16 @@ unique_ptr<FunctionData> RequestBindFn(ClientContext &context, TableFunctionBind
 	}
 	// as for tables (BR-6, BR-45): the request is sent when the query runs, not when it commits
 	if (m != "GET" && !access.writable) {
-		RequestError("'" + catalog + "' is attached read-only. A " + m + " changes the instance: ATTACH it with READ_ONLY false. It is "
-		             "sent at once and not undone by ROLLBACK");
+		RequestError("'" + catalog + "' is attached read-only. A " + m + " changes the instance; attach it once more for writing: ATTACH '' AS " +
+		             catalog + "_write (TYPE servicenow, SECRET " + bind->creds.secret_name + ", READ_ONLY false). The request is sent when the "
+		             "query runs, and ROLLBACK does not undo it");
 	}
 	if (m == "DELETE" && !access.allow_delete) {
-		RequestError("'" + catalog + "' does not allow deletes: ATTACH it with ALLOW_DELETE true");
+		RequestError("'" + catalog + "' does not allow deletes; attach it once more: ATTACH '' AS " + catalog + "_delete (TYPE servicenow, SECRET " +
+		             bind->creds.secret_name + ", READ_ONLY false, ALLOW_DELETE true)");
 	}
 	types = {LogicalType::INTEGER, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR), LogicalType::JSON()};
-	duckdb_compat::AssignBindNames(names, {"status", "headers", "body"});
+	duckdb_compat::AssignBindNames(names, {"http_status", "headers", "body"});
 	return std::move(bind);
 }
 
@@ -374,7 +421,7 @@ unique_ptr<FunctionData> LastCommitBind(ClientContext &, TableFunctionBindInput 
 	types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER,
 	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::JSON()};
-	duckdb_compat::AssignBindNames(names, {"seq", "instance", "table", "op", "route", "sys_id", "status", "http_status", "error_message",
+	duckdb_compat::AssignBindNames(names, {"seq", "instance", "table_name", "op", "route", "sys_id", "status", "http_status", "error_message",
 	                                       "error_detail", "transform_status", "ire_result"});
 	return make_uniq<TableFunctionData>();
 }
@@ -400,8 +447,9 @@ void RegisterFunctions(ExtensionLoader &loader) {
 	CreateTableFunctionInfo choices_info(Named(choices, {"catalog", "table", "field"}));
 	Describe(choices_info, {"catalog", "table", "field"},
 	         "servicenow_choices(catalog, table, field): the choice list of a field (sys_choice), as a form of the table shows it: the "
-	         "list of the table itself, or of the nearest table it extends that has one. Retired entries are marked inactive.",
-	         "SELECT value, label FROM servicenow_choices('sn', 'incident', 'state') WHERE NOT inactive");
+	         "list of the table itself, or of the nearest table it extends that has one. Retired entries are marked inactive. All "
+	         "languages and dependent values come: filter language (and dependent_value) before joining.",
+	         "SELECT value, label FROM servicenow_choices('sn', 'incident', 'state') WHERE NOT inactive AND language = 'en'");
 	loader.RegisterFunction(std::move(choices_info));
 
 	TableFunction request(kRequest, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, RequestScan, RequestBindFn,
@@ -412,16 +460,17 @@ void RegisterFunctions(ExtensionLoader &loader) {
 	CreateTableFunctionInfo request_info(Named(request, {"catalog", "method", "path"}));
 	Describe(request_info, {"catalog", "method", "path"},
 	         "servicenow_request(catalog, method, path, body := '...', params := MAP {...}): one call of the instance's REST API with the "
-	         "login of the ATTACH; status, headers and body (JSON). Other methods than GET need READ_ONLY false, DELETE also "
-	         "ALLOW_DELETE true; they are sent once, when the query runs, and ROLLBACK does not undo them.",
+	         "login of the ATTACH; http_status, headers (lower-case names) and body (JSON). Other methods than GET need READ_ONLY false, "
+	         "DELETE also ALLOW_DELETE true. They are sent when the query runs, not at COMMIT, and repeated only after a 429, which the "
+	         "instance refused before doing anything; ROLLBACK does not undo them.",
 	         "SELECT body->'$.result' FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user', params := MAP {'sysparm_limit': '5'})");
 	loader.RegisterFunction(std::move(request_info));
 
 	TableFunction last_commit("servicenow_last_commit", {}, LastCommitScan, LastCommitBind);
 	CreateTableFunctionInfo last_info(last_commit);
 	Describe(last_info, {},
-	         "servicenow_last_commit(): one row per change of the last COMMIT on this connection that wrote to ServiceNow: applied, "
-	         "rejected or unknown, with the instance's answer. Empty until a COMMIT has written.",
+	         "servicenow_last_commit(): reserved for the outcome of SQL writes (INSERT, UPDATE, DELETE; in development): always empty in "
+	         "this release. Calls of servicenow_request are not listed.",
 	         "SELECT op, sys_id, status, error_message FROM servicenow_last_commit() WHERE status <> 'applied'");
 	loader.RegisterFunction(std::move(last_info));
 }

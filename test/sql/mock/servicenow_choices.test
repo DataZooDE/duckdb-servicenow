@@ -45,12 +45,12 @@ SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 query IIIIIII
 SELECT * FROM servicenow_choices('sn', 'incident', 'state');
 ----
-1	New	1	false	(empty)	en	incident
-2	In Progress	2	false	(empty)	en	incident
-3	On Hold	3	false	(empty)	en	incident
-6	Resolved	4	false	(empty)	en	incident
-7	Closed	5	false	(empty)	en	incident
-8	Canceled	6	false	(empty)	en	incident
+1	New	1	false	NULL	en	incident
+2	In Progress	2	false	NULL	en	incident
+3	On Hold	3	false	NULL	en	incident
+6	Resolved	4	false	NULL	en	incident
+7	Closed	5	false	NULL	en	incident
+8	Canceled	6	false	NULL	en	incident
 
 query I
 SELECT requests('/api/now/table/sys_choice');
@@ -76,7 +76,7 @@ SELECT count(*), min(defined_on) FROM servicenow_choices('sn', 'task', 'state');
 query IIIII
 SELECT value, label, sequence, inactive, dependent_value FROM servicenow_choices('sn', 'incident', 'category') WHERE inactive OR value = 'network';
 ----
-network	Network	30	false	(empty)
+network	Network	30	false	NULL
 dns	DNS	NULL	true	network
 
 # the labels match what the records show
@@ -84,6 +84,12 @@ query I
 SELECT bool_and(c.label = i.priority.display) FROM sn.incident i JOIN servicenow_choices('sn', 'incident', 'priority') c ON c.value = i.priority.value;
 ----
 true
+
+# a reference has no list: its values are records
+statement error
+SELECT * FROM servicenow_choices('sn', 'incident', 'caller_id');
+----
+<REGEX>:.*servicenow_choices: caller_id is a reference to sys_user: its values are the records of sn.sys_user, not a choice list.*
 
 # a field without a list
 query I
@@ -106,7 +112,7 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"n
 statement error
 SELECT * FROM servicenow_choices('sn', 'incident', 'state');
 ----
-<REGEX>:.*servicenow_choices: the instance has 12 entries for incident.state in sys_choice but did not say where the ones after 4 are \(no Link header\).*
+<REGEX>:.*servicenow_choices: the instance has 12 entries for incident.state in sys_choice but did not say where the ones after 4 are \(no Link header\): a proxy between DuckDB and the instance may remove it; ask its operator to pass it on.*
 
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 10000, "no_link": 0}');
@@ -116,7 +122,7 @@ statement ok
 ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
 
 query I
-SELECT status FROM servicenow_request('snw', 'POST', '/api/now/table/sys_choice',
+SELECT http_status FROM servicenow_request('snw', 'POST', '/api/now/table/sys_choice',
   body := '{"name": "incident", "element": "state", "value": "1", "label": "Neu", "language": "de", "sequence": "1"}');
 ----
 201
@@ -136,7 +142,7 @@ true
 statement error
 SELECT * FROM servicenow_choices('sn', 'incident', 'priority.display');
 ----
-<REGEX>:.*servicenow_choices: priority.display is SQL. Name the field, 'priority', and select value and label from the result.*
+<REGEX>:.*servicenow_choices: priority.display is a member of the SQL column; name the field, 'priority', and select value and label from the result.*
 
 statement error
 SELECT * FROM servicenow_choices('sn', 'incident', 'priorty');

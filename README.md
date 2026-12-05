@@ -3,8 +3,8 @@
 A DuckDB extension that attaches a ServiceNow instance as a SQL catalog: every table your user may read
 becomes a SQL table, and filters run on the instance where possible.
 
-**Status:** reads only. Tested on DuckDB 2.0.1 and 1.5.6 against a mock ServiceNow, and on 2.0.1 against a
-real instance (a developer instance). `INSERT`, `UPDATE` and `DELETE` are in development.
+**Status:** SQL reads only; `servicenow_request` can also write through the REST API. Tested on DuckDB 2.0.1 and 1.5.6 against a
+mock ServiceNow, and on 2.0.1 against a real instance (a developer instance). `INSERT`, `UPDATE` and `DELETE` are in development.
 
 ## Load it
 
@@ -35,6 +35,8 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 | `PROVIDER oauth_client_credentials` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, optional `OAUTH_SCOPE` |
 
 - **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`).
+- **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. Today that only lets
+  [`servicenow_request`](#encoded-queries-choice-lists-and-the-rest-api) send `POST`, `PUT`, `PATCH` and `DELETE`.
 - **`CREATE SECRET` does not check the login.** `servicenow_ping` does, with the same request `ATTACH` makes.
 - **In a script,** take the password from the environment (DuckDB CLI): `PASSWORD getenv('SN_PASSWORD')`.
 - **Behind a proxy,** set `HTTPS_PROXY` (and `NO_PROXY`) before you start DuckDB. For a private CA:
@@ -182,18 +184,21 @@ GROUP BY c.sequence, c.label ORDER BY c.sequence;
 ```
 
 **`servicenow_request(catalog, method, path, body := ..., params := MAP {...})`** makes one call of the instance's REST API with the
-login of the `ATTACH`, for what the catalog has no table for. It returns `status`, `headers` and `body` (JSON). An error of the
+login of the `ATTACH`, for what the catalog has no table for. It returns `http_status`, `headers` and `body` (JSON). An error of the
 instance is a row with its status, not an exception.
 
 ```sql
-SELECT status, body->'$.result'
+SELECT http_status, body->'$.result'
 FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
                         params := MAP {'sysparm_query': 'active=true', 'sysparm_fields': 'name,manager', 'sysparm_limit': '5'});
 ```
 
 - The path starts with `/api/`; the query string goes into `params`, which are encoded for you.
-- `POST`, `PUT` and `PATCH` need an `ATTACH ... (READ_ONLY false)`, `DELETE` also `ALLOW_DELETE true`. They are sent once, when the
-  query runs, not at `COMMIT`; `ROLLBACK` does not undo them. `EXPLAIN` sends nothing.
+- Header names are lower-case (`map_extract_value(headers, 'content-type')`). A body that is not JSON, such as the HTML page of a proxy,
+  comes as a JSON string: `body->>'$'`.
+- `POST`, `PUT` and `PATCH` need an `ATTACH ... (READ_ONLY false)`, `DELETE` also `ALLOW_DELETE true`. They are sent when the query
+  runs, not at `COMMIT`, and repeated only after a 429, which the instance refused before doing anything; `ROLLBACK` does not undo
+  them. `EXPLAIN` sends nothing.
 - A request that failed on the way, or that the instance answered with 401, is not repeated if it could change something: check
   before you send it again. Each mention of the call in a query is a call of its own.
 

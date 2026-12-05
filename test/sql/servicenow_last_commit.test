@@ -9,7 +9,7 @@ SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM servicenow_last_com
 ----
 seq	BIGINT
 instance	VARCHAR
-table	VARCHAR
+table_name	VARCHAR
 op	VARCHAR
 route	VARCHAR
 sys_id	VARCHAR
