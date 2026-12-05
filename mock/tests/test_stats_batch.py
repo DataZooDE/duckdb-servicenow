@@ -87,3 +87,23 @@ def test_batch_runs_each_request_independently(client):
 
 def test_batch_requires_auth(anon):
     assert anon.post("/api/now/v1/batch", json={"batch_request_id": "x", "rest_requests": []}).status_code == 401
+
+
+def test_a_batch_whose_answer_is_lost_still_ran(client, base_url):
+    """A fault on the batch call itself must survive its sub-requests (they share the request globals)."""
+    import httpx
+    httpx.post(f"{base_url}/__mock/faults", json=[{"path": "/api/now/v1/batch", "drop": True, "apply": True,
+                                                   "times": 1}]).raise_for_status()
+    hdrs = [{"name": "Content-Type", "value": "application/json"}]
+    req = {"batch_request_id": "b2", "rest_requests": [
+        {"id": "1", "method": "POST", "url": "/api/now/table/incident", "headers": hdrs,
+         "body": _b64({"short_description": "answer lost"})}]}
+    try:
+        body = client.post("/api/now/v1/batch", json=req).text
+    except httpx.HTTPError:
+        body = None
+    assert body is None or "serviced_requests" not in body  # the answer never arrives whole
+    rows = client.get(f"{T}/incident", params={"sysparm_query": "short_description=answer lost"}).json()["result"]
+    assert len(rows) == 1
+    log = httpx.get(f"{base_url}/__mock/requests").json()
+    assert [e["status"] for e in log if e["path"] == "/api/now/v1/batch"] == [200]

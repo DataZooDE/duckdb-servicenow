@@ -225,6 +225,9 @@ def create_app() -> Flask:
                 continue
             cq = compile_query(table, r.get("condition"))
             if store.count(table, f"sys_id = ? AND ({cq.where})", [sys_id, *cq.params]):
+                if "set" in r:  # a rule that computes a value, as incident's priority lookup
+                    store.update(table, sys_id, dict(r["set"]), user=g.user)
+                    continue
                 raise Abort(envelope(403, "Operation Failed", r.get("message", "Rejected by business rule")))
 
     def check_query_rights(table: str, query: str | None) -> None:
@@ -415,6 +418,7 @@ def create_app() -> Flask:
         req = request.get_json(silent=True) or {}
         client = app.test_client()
         served = []
+        outer = dict(vars(g))  # the sub-requests share the request globals: keep this request's log entry and faults
         for sub in req.get("rest_requests", []):
             headers = {h["name"]: h["value"] for h in sub.get("headers", [])}
             headers["Authorization"] = request.headers.get("Authorization", "")
@@ -428,6 +432,8 @@ def create_app() -> Flask:
                 "body": base64.b64encode(r.get_data()).decode() if r.get_data() else "",
                 "execution_time": int((time.monotonic() - t0) * 1000),
             })
+        vars(g).clear()
+        vars(g).update(outer)
         return jsonify({"batch_request_id": req.get("batch_request_id"), "serviced_requests": served,
                         "unserviced_requests": []})
 

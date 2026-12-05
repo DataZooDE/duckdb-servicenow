@@ -277,6 +277,7 @@ def _install() -> None:
     ]))
     define(Table("incident", "Incident", super_class="task", number_prefix="INC", choice_lists={"state": STATE_TASK}, fields=[
         Field("caller_id", "reference", "Caller", reference="sys_user", max_length=32),
+        Field("problem_id", "reference", "Problem", reference="problem", max_length=32),
         Field("category", "string", "Category", choices=CATEGORY, retired=(("dns", "DNS", "network"),)),
         Field("close_code", "string", "Resolution code", max_length=40),
         Field("resolved_at", "glide_date_time", "Resolved"),

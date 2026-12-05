@@ -65,6 +65,22 @@ def test_business_rule_abort_rejects_matching_write(client, base_url):
     assert client.get(f"{T}/incident/{inc['sys_id']}").json()["result"]["short_description"] == inc["short_description"]
 
 
+def test_business_rule_may_overwrite_a_written_value(client, base_url):
+    """As incident's priority lookup: the write succeeds, and the record holds another value than the one sent."""
+    httpx.post(f"{base_url}/__mock/rules", json=[{
+        "table": "incident", "operations": ["insert", "update"], "condition": "correlation_id=calc",
+        "set": {"priority": "4"}}]).raise_for_status()
+    r = client.post(f"{T}/incident", json={"short_description": "x", "correlation_id": "calc", "priority": "1"},
+                    params={"sysparm_fields": "sys_id,priority"})
+    assert r.status_code == 201
+    assert r.json()["result"]["priority"] == "4"
+    sys_id = r.json()["result"]["sys_id"]
+    r = client.patch(f"{T}/incident/{sys_id}", json={"priority": "2"}, params={"sysparm_fields": "sys_id,priority"})
+    assert r.status_code == 200 and r.json()["result"]["priority"] == "4"
+    other = client.post(f"{T}/incident", json={"short_description": "y", "priority": "1"}).json()["result"]
+    assert other["priority"] == "1"
+
+
 def test_acl_denies_operation(client, base_url):
     httpx.post(f"{base_url}/__mock/acls", json=[{"table": "incident", "operations": ["delete"]}]).raise_for_status()
     inc = client.get(f"{T}/incident", params={"sysparm_limit": 1}).json()["result"][0]
