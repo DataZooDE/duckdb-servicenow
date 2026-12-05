@@ -258,6 +258,31 @@ fixed test-first:
 Not changed: COMMIT errors keep their exception type; DuckDB shows every commit failure as `TransactionContext Error: Failed to commit:`
 whatever the type. `ALLOW_DELETE` cannot police scripted REST APIs called through `servicenow_request`; the README says what it covers.
 
+## Phase 10, mirror and governed writes (2026-12-05)
+
+**Decided by the user:** both parts in one phase; objects on the developer instance may be created (listed in the design note);
+deletes through the audit with a fallback; records the service user can no longer see are removed from the mirror, behind a guard of
+max(5 %, 100 records); import-set writes go to the staging table, opt-in through `WRITE_ROUTES` (HLD §10.3 amended); default overlap
+1 hour; `CALL servicenow_sync(...)`, refused inside a transaction.
+
+**Measured:** `sys_audit_delete` counts 707 deleted incidents (`X-Total-Count`) and shows the test user none: rows hidden by ACLs are
+counted, so the count against the visible rows tells "hidden" from "none".
+
+**Crew review 14, design** (design and security on Codex, correctness and usability on Claude). Request changes; all taken:
+
+| Finding | Decision |
+|---|---|
+| Phase 9's flush would call every import-set and IRE write `unknown`, then `rejected` after a read-back by a made-up `sys_id`: a re-run duplicates | Typed routes with their own decoders, no client `sys_id`, no read-back, one change per batch |
+| A filtered mirror keeps records that leave the query | A `sys_id` scan of the window without the query removes them |
+| `INSERT ... SELECT *` after `ADD COLUMN` writes into wrong columns | `INSERT BY NAME`, schema compared by name, new columns backfilled |
+| Audit deletes by `tablename = <table>` miss child classes | The class tree |
+| The readability heuristic proves nothing | `deletes := 'auto'` with the count probe; `reconcile_every` as the guarantee |
+| The comparison only deleted; restored or visible-again records never came back; an incomplete scan could delete | Two-way, complete scans only, guard with an override |
+| One import row can have several transform results; `ignored` reported as applied | One log row per result, `target_table`/`target_sys_id`, ignored counted and failing under strict |
+| IRE UPDATE may insert or hit another CI | Refused until a contract test proves otherwise |
+| Internal connection: commit inside the caller's ROLLBACK, lost settings, no Ctrl-C, concurrent first runs | Refused in a transaction, settings copied, interrupt forwarded, state row claimed; a spike on both lines first |
+| Watermark from the target can be NULL, jump ahead or go back | Persisted cursors, capped by the server's time |
+
 ## Open
 
 
