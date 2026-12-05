@@ -168,6 +168,18 @@ CATEGORY = (("inquiry", "Inquiry / Help"), ("software", "Software"), ("hardware"
             ("network", "Network"), ("database", "Database"))
 CHANGE_TYPE = (("normal", "Normal"), ("standard", "Standard"), ("emergency", "Emergency"))
 RISK = (("2", "High"), ("3", "Moderate"), ("4", "Low"))
+DISCOVERY_SOURCE = (("ServiceNow", "ServiceNow"), ("ImportSet", "ImportSet"), ("ManualStagingTable", "ManualStagingTable"),
+                    ("DuckDB", "DuckDB"))
+
+#: staging table -> its transform maps (as configured on an instance): target, coalesce fields, field maps, fields mapped by display
+TRANSFORM_MAPS: dict[str, list[dict]] = {
+    "u_imp_duckdb_incident": [{
+        "name": "DuckDB incident", "target": "incident", "coalesce": ["correlation_id"],
+        "fields": {"u_correlation_id": "correlation_id", "u_short_description": "short_description", "u_caller": "caller_id",
+                   "u_urgency": "urgency"},
+        "display": {"caller_id"},
+    }],
+}
 
 
 def _install() -> None:
@@ -232,9 +244,25 @@ def _install() -> None:
         Field("active", "boolean", "Active"),
     ]))
 
+    # import sets: rows a transform map turns into records of other tables
+    define(Table("sys_import_set_row", "Import Set Row", extendable=True, fields=_sys(True) + [
+        Field("sys_import_set", "string", "Set", read_only=True),
+        Field("sys_import_state", "string", "State", read_only=True),
+        Field("sys_target_table", "string", "Target table", read_only=True),
+        Field("sys_target_sys_id", "string", "Target record", read_only=True),
+        Field("sys_row_error", "string", "Row error", read_only=True, max_length=4000),
+    ]))
+    define(Table("u_imp_duckdb_incident", "DuckDB incident import", super_class="sys_import_set_row", fields=[
+        Field("u_correlation_id", "string", "Correlation ID", max_length=100),
+        Field("u_short_description", "string", "Short description", max_length=160),
+        Field("u_caller", "string", "Caller", max_length=100),
+        Field("u_urgency", "string", "Urgency", max_length=40),
+    ]))
+
     # CMDB
     define(Table("cmdb_ci", "Configuration Item", extendable=True, fields=_sys(True) + [
         Field("name", "string", "Name", max_length=255, display=True),
+        Field("discovery_source", "string", "Discovery source", choices=DISCOVERY_SOURCE, max_length=40),
         Field("serial_number", "string", "Serial number", max_length=255),
         Field("asset_tag", "string", "Asset tag", max_length=40),
         Field("install_status", "integer", "Status", choices=INSTALL_STATUS),

@@ -411,6 +411,119 @@ def create_app() -> Flask:
         except QueryError as e:
             return envelope(400, "Invalid query", str(e))
 
+    # ------------------------------------------------------------ import set api
+    import_sets = {"n": 10000}
+
+    def _transform(target: str, tmap: dict, row: dict[str, Any]) -> dict[str, Any]:
+        """One transform map over one staging row: inserted / updated / error, as an instance reports it."""
+        values: dict[str, Any] = {}
+        for src, dst in tmap["fields"].items():
+            raw = row.get(src)
+            if raw in (None, ""):
+                continue
+            f = registry.field_map(target).get(dst)
+            if dst in tmap["display"]:
+                try:
+                    values[dst] = writes._resolve_display(store, f, str(raw))
+                except QueryError:
+                    continue  # a field map leaves a reference it cannot resolve empty
+            else:
+                values[dst], _ = writes.prepare(store, target, {dst: raw}, inserting=True, input_display=True)
+                values[dst] = values[dst].get(dst)
+        out: dict[str, Any] = {"transform_map": tmap["name"], "table": target, "display_name": "number"}
+        try:
+            with store.txn():
+                keys = [values.get(c) for c in tmap["coalesce"]]
+                found = None
+                if all(k not in (None, "") for k in keys):
+                    where = " AND ".join(f'"{c}" = ?' for c in tmap["coalesce"])
+                    hits = store.select(target, where, keys, limit=1)
+                    found = hits[0]["sys_id"] if hits else None
+                if found:
+                    store.update(target, found, values, user=g.user)
+                    check_rules(target, "update", found)
+                    sys_id, out["status"] = found, "updated"
+                else:
+                    number = store.next_number(target)
+                    if number:
+                        values["number"] = number
+                    sys_id = store.insert(target, values, user=g.user)
+                    check_rules(target, "insert", sys_id)
+                    out["status"] = "inserted"
+        except Abort as e:
+            err = json.loads(e.response.get_data(as_text=True)).get("error", {})
+            out.update({"status": "error", "status_message": "Row transform ignored by onBefore script",
+                        "error_message": (err.get("message") or "") + ": " + (err.get("detail") or "")})
+            return out
+        rec = store.get(target, sys_id)
+        out.update({"sys_id": sys_id, "display_value": rec.get("number") or "",
+                    "record_link": f"{request.host_url.rstrip('/')}/api/now/table/{target}/{sys_id}"})
+        return out
+
+    @app.post("/api/now/import/<table>")
+    @app.post("/api/now/v1/import/<table>")
+    def import_api(table: str) -> Response:
+        check_table(table)
+        if "sys_import_set_row" not in registry.ancestors(table) or table == "sys_import_set_row":
+            return envelope(400, f"Invalid staging table {table}", "The table does not extend sys_import_set_row")
+        check_acl(table, "create")
+        row = body()
+        import_sets["n"] += 1
+        iset = f"ISET{import_sets['n']:07d}"
+        own = {k: str(v) for k, v in row.items() if k in registry.field_map(table) and not k.startswith("sys_")}
+        with store.txn():
+            staged = store.insert(table, own | {"sys_import_set": iset, "sys_import_state": "pending"}, user=g.user)
+        results = [_transform(m["target"], m, row) for m in registry.TRANSFORM_MAPS.get(table, [])]
+        ok = [r for r in results if r["status"] != "error"]
+        with store.txn():
+            store.update(table, staged, {"sys_import_state": "processed" if len(ok) == len(results) else "error",
+                                         "sys_target_table": ok[0]["table"] if ok else None,
+                                         "sys_target_sys_id": ok[0]["sys_id"] if ok else None,
+                                         "sys_row_error": "; ".join(r.get("error_message", "") for r in results if r["status"] == "error") or None},
+                         user=g.user)
+        resp = jsonify({"import_set": iset, "staging_table": table, "result": results})
+        resp.status_code = 201
+        return resp
+
+    # ------------------------------------------------------------ identification and reconciliation (IRE)
+    @app.post("/api/now/identifyreconcile")
+    def ire_api() -> Response:
+        source = request.args.get("sysparm_data_source", "")
+        if source not in {v for v, _ in registry.DISCOVERY_SOURCE}:
+            return envelope(400, f"Invalid data source {source}", "sysparm_data_source must be a choice of cmdb_ci.discovery_source")
+        items = []
+        for item in (body().get("items") or []):
+            cls = item.get("className", "")
+            vals = {k: v for k, v in (item.get("values") or {}).items()}
+            out: dict[str, Any] = {"className": cls, "operation": "NO_CHANGE", "sysId": "Unknown", "identifierEntrySysId": "Unknown",
+                                   "identificationAttempts": [], "errors": []}
+            if registry.get(cls) is None or "cmdb_ci" not in registry.ancestors(cls):
+                out["errors"].append({"error": "INVALID_INPUT_DATA", "message": f"Invalid className {cls}"})
+                items.append(out)
+                continue
+            keys = [k for k in ("serial_number", "name") if vals.get(k)]
+            if not keys:
+                out["errors"].append({"error": "MISSING_MATCHING_ATTRIBUTES",
+                                      "message": f"In payload no values for any identifier entry of {cls}"})
+                items.append(out)
+                continue
+            converted, _ = writes.prepare(store, cls, vals, inserting=True, input_display=False)
+            hits = store.select("cmdb_ci", f'"{keys[0]}" = ?', [vals[keys[0]]], limit=1)
+            with store.txn():
+                if hits:
+                    current = store.get(hits[0]["sys_class_name"], hits[0]["sys_id"])
+                    changed = {k: v for k, v in converted.items() if str(current.get(k)) != str(v)}
+                    if changed:
+                        store.update(current["sys_class_name"], current["sys_id"], changed, user=g.user)
+                        out["operation"] = "UPDATE"
+                    out["sysId"] = current["sys_id"]
+                else:
+                    out["sysId"] = store.insert(cls, converted | {"discovery_source": source}, user=g.user)
+                    out["operation"] = "INSERT"
+            out["identifierEntrySysId"] = "mock-identifier-" + keys[0]
+            items.append(out)
+        return jsonify({"result": {"items": items, "relations": [], "additionalCommittedItems": []}})
+
     # ------------------------------------------------------------ batch api
     @app.post("/api/now/v1/batch")
     @app.post("/api/now/batch")
