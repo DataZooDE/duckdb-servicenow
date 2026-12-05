@@ -71,6 +71,7 @@
     "active",
     "impact"
   ],
+  "A-26.alm_asset.insert": 403,
   "A-3.unserviced_key_present": true,
   "A-7.has_currency_prefix": false,
   "A-9.=.case_insensitive": true,
