@@ -422,8 +422,11 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	}
 	RunResult out;
 	out.run_id = NewRunId();
-	const auto creds = CredentialsOf(context, b.catalog);
-	const string instance = creds.instance, user = creds.username.empty() ? creds.client_id : creds.username;
+	auto creds = CredentialsOf(context, b.catalog);
+	if (creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE) { // the login as it is now, not as it was at ATTACH
+		creds = ResolveCredentials(context, creds.secret_name);
+	}
+	const string instance = creds.instance, user = Principal(creds);
 	const string key = StringUtil::Lower(b.target_text);
 	Internal sql(context);
 	const string db = Quote(b.target_db), schema = Quote(b.target_schema);

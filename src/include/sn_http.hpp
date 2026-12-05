@@ -118,6 +118,8 @@ private:
 public:
 	//! servicenow_login: the authorization code for tokens; once, never resent.
 	Token ExchangeCode(const string &code, const string &code_verifier, const string &redirect_uri);
+	//! The user_name a token belongs to (javascript:gs.getUserID(), which the instance evaluates); empty when not readable.
+	string UserOf(const string &access_token);
 
 private:
 

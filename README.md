@@ -52,7 +52,7 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 
 ```sql
 CREATE PERSISTENT SECRET me (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE 'acme', CLIENT_ID '...');
-CALL servicenow_login('me');               -- secret | instance | persisted | stored_in | url
+CALL servicenow_login('me');               -- secret | instance | user | persisted | stored_in | url
 ```
 
 The refresh token is stored in the secret, so later sessions need no login until it expires or is revoked; then every
@@ -279,6 +279,7 @@ SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.
   one hour by default, `overlap := INTERVAL ...`), and replace those records by `sys_id`. A run is one transaction on the target
   (in DuckLake: one snapshot with all its changes, after a small one that claims the target) and **commits on its own**, so it is refused inside `BEGIN ... COMMIT`. One run per target at a time;
   a target is bound to one instance, user, table, query and field list, and a table that is not a mirror is never taken over.
+  The user is the one the secret logs in as: `USERNAME`, the client id, `JWT_SUBJECT`, or who signed in with `servicenow_login`.
 - **Deleted records** (`deletes := 'auto'`): from `sys_audit_delete` where the user may read it, otherwise by comparing the
   `sys_id`s of the mirror with the instance (`note` says so; reading `sys_audit_delete` makes runs cheaper). A comparison also
   removes records the user can no longer see, and fetches records missing from the mirror. A run that would remove more than

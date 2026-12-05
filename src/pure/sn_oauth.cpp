@@ -8,6 +8,7 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <cctype>
@@ -273,6 +274,30 @@ std::string SecretRegistry::Redact(std::string text) const {
 size_t SecretRegistry::Size() const {
 	std::lock_guard<std::mutex> guard(mutex);
 	return counts.size();
+}
+
+std::string CheckClientCertificate(const std::string &cert_pem, const std::string &key_pem) {
+	std::unique_ptr<BIO, decltype(&BIO_free)> cbio(BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size())), BIO_free);
+	std::unique_ptr<X509, decltype(&X509_free)> cert(cbio ? PEM_read_bio_X509(cbio.get(), nullptr, NoPassphrase, nullptr) : nullptr,
+	                                                 X509_free);
+	if (!cert) {
+		throw std::invalid_argument("CLIENT_CERT_PATH is not a PEM certificate (-----BEGIN CERTIFICATE-----)");
+	}
+	if (key_pem.find("ENCRYPTED") != std::string::npos) {
+		throw std::invalid_argument("CLIENT_KEY_PATH is encrypted; decrypt it with: openssl pkey -in <file> -out <file>");
+	}
+	std::unique_ptr<BIO, decltype(&BIO_free)> kbio(BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size())), BIO_free);
+	KeyPtr key(kbio ? PEM_read_bio_PrivateKey(kbio.get(), nullptr, NoPassphrase, nullptr) : nullptr, EVP_PKEY_free);
+	if (!key) {
+		throw std::invalid_argument("CLIENT_KEY_PATH is not a PEM private key");
+	}
+	if (X509_check_private_key(cert.get(), key.get()) != 1) {
+		throw std::invalid_argument("CLIENT_KEY_PATH does not belong to CLIENT_CERT_PATH");
+	}
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int length = 0;
+	X509_digest(cert.get(), EVP_sha256(), digest, &length);
+	return Hex(digest, length);
 }
 
 Redirect ParseRedirect(const std::string &uri) {

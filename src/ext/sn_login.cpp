@@ -89,8 +89,9 @@ unique_ptr<FunctionData> LoginBindFn(ClientContext &, TableFunctionBindInput &in
 			bind->has_redirect = true;
 		}
 	}
-	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR};
-	names = {"secret", "instance", "persisted", "stored_in", "url"};
+	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR,
+	         LogicalType::VARCHAR};
+	names = {"secret", "instance", "user", "persisted", "stored_in", "url"};
 	return std::move(bind);
 }
 
@@ -330,7 +331,7 @@ void LoginScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 				std::lock_guard<std::mutex> guard(pending_mutex);
 				pending[bind.secret] = {instance.base, creds.client_id, flow_state, verifier, redirect_uri};
 			}
-			vector<Value> row = {Value(bind.secret), Value(instance.base), Value::BOOLEAN(false), Value(), Value(url)};
+			vector<Value> row = {Value(bind.secret), Value(instance.base), Value(), Value::BOOLEAN(false), Value(), Value(url)};
 			for (idx_t i = 0; i < row.size(); i++) {
 				output.SetValue(i, 0, row[i]);
 			}
@@ -346,10 +347,12 @@ void LoginScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 
 	auto token = client.ExchangeCode(code, verifier, redirect_uri);
 	const auto login_id = RandomHex(16);
-	auto stored_in = PersistLogin(context, bind.secret, token.refresh_token, login_id);
+	const auto user = client.UserOf(token.access_token); // a mirror belongs to this user
+	auto stored_in = PersistLogin(context, bind.secret, token.refresh_token, login_id, false, &user);
 	creds.login_id = login_id;
 	SeedLogin(creds, token.access_token, token.refresh_token, token.expires_in);
-	vector<Value> row = {Value(bind.secret), Value(instance.base), Value::BOOLEAN(true), Value(stored_in), Value()};
+	vector<Value> row = {Value(bind.secret), Value(instance.base), user.empty() ? Value() : Value(user), Value::BOOLEAN(true),
+	                     Value(stored_in), Value()};
 	for (idx_t i = 0; i < row.size(); i++) {
 		output.SetValue(i, 0, row[i]);
 	}

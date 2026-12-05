@@ -332,6 +332,29 @@ not interruptible) is replaced by a small one in the extension, and the library 
 one persistent secret: the second re-reads the secret on `invalid_grant`, and the README says one refreshing process at a time.
 `reconcile_every := 0` is allowed (compares every run); the review proposed refusing it.
 
+**Built (2026-12-06), and what the tests found on the way:**
+
+- `oauth_jwt_bearer`, `oauth_authorization_code` with `servicenow_login`, mTLS on every provider (`CLIENT_CERT_PATH`,
+  `CLIENT_KEY_PATH`), `reconcile_every`, DuckLake as a mirror target. Tokens live in a process-wide state per login identity;
+  `Exchange` repeats only what the caller marks safe.
+- **`localhost` is two addresses.** With `REDIRECT_URI http://localhost:...` the listener first bound only `::1` while another
+  program held `127.0.0.1:<port>`: a browser resolving `localhost` to IPv4 would have handed that program the authorization
+  code. Now `localhost` needs `127.0.0.1` and takes `::1` as well; anybody else on either is "the port is in use".
+- **Writing a rotated refresh token back is version-dependent.** DuckDB 2.0 runs only the client-context hooks a statement
+  started with (a hook registered during the refreshing statement fired one statement late, or never); after a statement,
+  a write under its finished transaction never becomes visible on 2.0, and one under the system transaction conflicts on
+  1.5. The hook is registered at ATTACH and `servicenow_login`; the write-back runs in a transaction of its own on an
+  internal connection. Found by the end-to-end test in which a second process got `invalid_grant`.
+- **Two processes at once on one persistent secret:** DuckDB loads persistent secrets once per process, so the "re-read the
+  stored secret on `invalid_grant`" of the design only helps within a process. The README says to run one refreshing process
+  per persistent secret; whether this matters depends on whether ServiceNow rotates refresh tokens at all (measurement open).
+- **TLS 1.3 refuses a missing client certificate after the handshake**, which reaches the client as a broken read, not a TLS
+  error; the advice for a failed HTTPS read now also names `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH`.
+- **A mirror's owner** is `Principal(creds)`: the user name, the client id, the JWT subject, or the user of the login, which
+  `servicenow_login` asks the instance for (`sys_id=javascript:gs.getUserID()`) and keeps in the secret.
+- Not built yet: the batch resend after an outer 401 waits for the measurement on the instance (§0); until then a 401 on a
+  batch stays "nothing ran, not resent", as in Phase 9.
+
 **DuckLake as a mirror target** (tested in the stock CLI, `scripts/stock_ducklake.sh`): HLD amendment, a run is **two** snapshots, the
 claim of the target and then everything the run changed; a failed run leaves the mirror unchanged. The officially built `ducklake`
 binary segfaults inside DuckDB's test runner (in `BindDuckLakeScan`, called from the binder the loadable `servicenow` extension carries

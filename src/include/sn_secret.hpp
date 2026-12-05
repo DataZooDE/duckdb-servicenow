@@ -25,6 +25,11 @@ struct Credentials {
 	string redirect_uri;
 	string refresh_token; // as stored; the live one is in the token state (sn_http.cpp)
 	string login_id;      // random, not secret: names the login across refresh-token rotations
+	string login_user;    // the user_name the instance reported at the login (empty: not readable)
+	// mTLS, with any provider: presented on every connection to the instance
+	string client_cert_path;
+	string client_key_path;
+	string client_cert_sha256; // checked at CREATE SECRET
 };
 
 //! A key or certificate file read through DuckDB's file system (so enable_external_access and allowed paths apply).
@@ -34,7 +39,11 @@ string ReadCredentialFile(ClientContext &context, const string &option, const st
 //! Writes a login into its secret through the secret manager, with the secret's own storage (memory or disk). Returns the
 //! storage ("memory", "local_file"). Throws when the secret is gone or cannot be written.
 string PersistLogin(ClientContext &context, const string &secret_name, const string &refresh_token, const string &login_id,
-                    bool statement_ended = false);
+                    bool statement_ended = false, const string *login_user = nullptr);
+
+//! Who a mirror belongs to: the user name (basic), the client id (client credentials), the JWT subject, or the user of the
+//! login (authorization code; its login id when the instance did not say).
+string Principal(const Credentials &creds);
 
 void RegisterSecrets(ExtensionLoader &loader);
 void RegisterSettings(ExtensionLoader &loader);

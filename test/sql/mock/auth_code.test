@@ -40,10 +40,10 @@ SELECT count(*) FROM sa.incident;
 statement ok
 SET servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
 
-query III
-SELECT secret, persisted, stored_in FROM servicenow_login('sa');
+query IIII
+SELECT secret, "user", persisted, stored_in FROM servicenow_login('sa');
 ----
-sa	true	memory
+sa	admin	true	memory
 
 # the catalog attached before the login uses it at once
 query I
@@ -112,6 +112,38 @@ query I
 SELECT count(*) > 0 FROM sa.sys_user;
 ----
 true
+
+# --- a mirror belongs to the user who logged in: another user's login does not continue it
+statement ok
+ATTACH ':memory:' AS lake;
+
+statement ok
+CALL servicenow_sync('sa', 'incident', target := 'lake.main.incident', fields := ['number'], deletes := 'none');
+
+statement ok
+CREATE SECRET sbasic (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sbasic (TYPE servicenow, SECRET sbasic);
+
+statement ok
+SET VARIABLE other = (SELECT user_name FROM sbasic.sys_user WHERE user_name <> 'admin' ORDER BY user_name LIMIT 1);
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"login_as": "' || getvariable('other') || '"}');
+
+query II
+SELECT "user" = getvariable('other'), persisted FROM servicenow_login('sa');
+----
+true	true
+
+statement error
+CALL servicenow_sync('sa', 'incident', target := 'lake.main.incident', fields := ['number'], deletes := 'none');
+----
+<REGEX>:.*servicenow_sync: lake\.main\.incident mirrors incident of http://127\.0\.0\.1:\d+ as admin, not incident of http://127\.0\.0\.1:\d+ as [a-z]+\.[a-z]+; use another target, or full := true to load it anew.*
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"login_as": "admin"}');
 
 # --- without a browser: the URL, then the address the browser ended on
 statement ok

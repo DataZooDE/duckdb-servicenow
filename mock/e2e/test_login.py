@@ -40,6 +40,7 @@ def test_a_persistent_login_serves_the_next_process(server, run, tmp_path):
                        server.url, pre, env)
     assert rc == 0, err
     assert out.split()[-2:] == ["true|local_file", "true"]
+    assert "could not store" not in err, err
     codes = token_requests(server, "authorization_code")
     # a second process: no login, the stored (and since rotated) refresh token
     rc, out, err = run("ATTACH '' AS sa (TYPE servicenow, SECRET sa); SELECT count(*) > 0 FROM sa.problem;", server.url, pre, env)

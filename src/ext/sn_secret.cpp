@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -49,17 +50,40 @@ static void Require(CreateSecretInput &input, const char *key, const char *label
 	}
 }
 
-static unique_ptr<BaseSecret> CreateBasic(ClientContext &, CreateSecretInput &input) {
+//! CLIENT_CERT_PATH and CLIENT_KEY_PATH: both or neither, read through DuckDB's file system, the key belonging to the
+//! certificate. Stores the paths and the certificate's fingerprint, never the files.
+static void AddClientCertificate(ClientContext &context, CreateSecretInput &input, KeyValueSecret &result) {
+	const auto cert = Opt(input, "client_cert_path"), key = Opt(input, "client_key_path");
+	if (cert.empty() && key.empty()) {
+		return;
+	}
+	if (cert.empty() || key.empty()) {
+		throw InvalidInputException("servicenow: CLIENT_CERT_PATH and CLIENT_KEY_PATH go together (the client certificate and its key)");
+	}
+	string fingerprint;
+	try {
+		fingerprint = CheckClientCertificate(ReadCredentialFile(context, "CLIENT_CERT_PATH", cert),
+		                                     ReadCredentialFile(context, "CLIENT_KEY_PATH", key));
+	} catch (std::invalid_argument &e) {
+		throw InvalidInputException(string("servicenow: ") + e.what());
+	}
+	result.secret_map["client_cert_path"] = Value(cert);
+	result.secret_map["client_key_path"] = Value(key);
+	result.secret_map["client_cert_sha256"] = Value(fingerprint);
+}
+
+static unique_ptr<BaseSecret> CreateBasic(ClientContext &context, CreateSecretInput &input) {
 	Require(input, "username", "USERNAME");
 	Require(input, "password", "PASSWORD");
 	auto result = NewSecret(input);
 	result->secret_map["username"] = Value(Opt(input, "username"));
 	result->secret_map["password"] = Value(Opt(input, "password"));
 	result->redact_keys.insert("password");
+	AddClientCertificate(context, input, *result);
 	return std::move(result);
 }
 
-static unique_ptr<BaseSecret> CreateClientCredentials(ClientContext &, CreateSecretInput &input) {
+static unique_ptr<BaseSecret> CreateClientCredentials(ClientContext &context, CreateSecretInput &input) {
 	Require(input, "client_id", "CLIENT_ID");
 	Require(input, "client_secret", "CLIENT_SECRET");
 	auto result = NewSecret(input);
@@ -70,6 +94,7 @@ static unique_ptr<BaseSecret> CreateClientCredentials(ClientContext &, CreateSec
 		result->secret_map["oauth_scope"] = Value(scope);
 	}
 	result->redact_keys.insert("client_secret");
+	AddClientCertificate(context, input, *result);
 	return std::move(result);
 }
 
@@ -115,10 +140,11 @@ static unique_ptr<BaseSecret> CreateJwtBearer(ClientContext &context, CreateSecr
 		}
 	}
 	result->redact_keys.insert("client_secret");
+	AddClientCertificate(context, input, *result);
 	return std::move(result);
 }
 
-static unique_ptr<BaseSecret> CreateAuthorizationCode(ClientContext &, CreateSecretInput &input) {
+static unique_ptr<BaseSecret> CreateAuthorizationCode(ClientContext &context, CreateSecretInput &input) {
 	Require(input, "client_id", "CLIENT_ID");
 	auto redirect = Opt(input, "redirect_uri");
 	if (redirect.empty()) {
@@ -140,16 +166,32 @@ static unique_ptr<BaseSecret> CreateAuthorizationCode(ClientContext &, CreateSec
 	result->redact_keys.insert("client_secret");
 	result->redact_keys.insert("refresh_token");
 	result->redact_keys.insert("login_id");
+	AddClientCertificate(context, input, *result);
 	return std::move(result);
 }
 
 string PersistLogin(ClientContext &context, const string &secret_name, const string &refresh_token, const string &login_id,
-                    bool statement_ended) {
+                    bool statement_ended, const string *login_user) {
+	if (statement_ended) {
+		// After a statement (rotations are written back then) its transaction is over: a write under it never becomes visible
+		// (DuckDB 2.0), and one under the system transaction conflicts (1.5). A transaction of its own on an internal
+		// connection works on both.
+		Connection con(*context.db);
+		con.BeginTransaction();
+		try {
+			auto stored = PersistLogin(*con.context, secret_name, refresh_token, login_id, false, login_user);
+			con.Commit();
+			return stored;
+		} catch (...) {
+			try {
+				con.Rollback();
+			} catch (...) {
+			}
+			throw;
+		}
+	}
 	auto &manager = SecretManager::Get(context);
-	// in a statement (servicenow_login): its transaction. After a statement ended (rotations are written back then): the
-	// database's system transaction, as a write under the finished one would never become visible.
-	auto transaction = statement_ended ? CatalogTransaction::GetSystemTransaction(*context.db)
-	                                   : CatalogTransaction::GetSystemCatalogTransaction(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 	auto entry = manager.GetSecretByName(transaction, secret_name);
 	if (!entry || !entry->secret || entry->secret->GetType() != SECRET_TYPE) {
 		throw InvalidInputException("servicenow: no secret named '" + secret_name + "' of TYPE servicenow");
@@ -158,6 +200,9 @@ string PersistLogin(ClientContext &context, const string &secret_name, const str
 	auto updated = make_uniq<KeyValueSecret>(kv);
 	updated->secret_map["refresh_token"] = Value(refresh_token);
 	updated->secret_map["login_id"] = Value(login_id);
+	if (login_user) {
+		updated->secret_map["login_user"] = Value(*login_user);
+	}
 	updated->redact_keys.insert("refresh_token");
 	updated->redact_keys.insert("login_id");
 	// the same storage and persistence: a temporary secret never lands on disk, a persistent one stays there
@@ -178,6 +223,8 @@ void RegisterSecrets(ExtensionLoader &loader) {
 	basic.named_parameters["instance"] = LogicalType::VARCHAR;
 	basic.named_parameters["username"] = LogicalType::VARCHAR;
 	basic.named_parameters["password"] = LogicalType::VARCHAR;
+	basic.named_parameters["client_cert_path"] = LogicalType::VARCHAR;
+	basic.named_parameters["client_key_path"] = LogicalType::VARCHAR;
 	loader.RegisterFunction(basic);
 
 	CreateSecretFunction cc = {SECRET_TYPE, "oauth_client_credentials", CreateClientCredentials, {}};
@@ -186,16 +233,19 @@ void RegisterSecrets(ExtensionLoader &loader) {
 	cc.named_parameters["client_secret"] = LogicalType::VARCHAR;
 	// never `scope`: DuckDB reserves SCOPE for the secret's path scope
 	cc.named_parameters["oauth_scope"] = LogicalType::VARCHAR;
+	cc.named_parameters["client_cert_path"] = LogicalType::VARCHAR;
+	cc.named_parameters["client_key_path"] = LogicalType::VARCHAR;
 	loader.RegisterFunction(cc);
 
 	CreateSecretFunction jwt = {SECRET_TYPE, "oauth_jwt_bearer", CreateJwtBearer, {}};
-	for (auto key : {"instance", "client_id", "client_secret", "oauth_scope", "jwt_subject", "jwt_key_id", "private_key_path"}) {
+	for (auto key : {"instance", "client_id", "client_secret", "oauth_scope", "jwt_subject", "jwt_key_id", "private_key_path",
+	                 "client_cert_path", "client_key_path"}) {
 		jwt.named_parameters[key] = LogicalType::VARCHAR;
 	}
 	loader.RegisterFunction(jwt);
 
 	CreateSecretFunction code = {SECRET_TYPE, "oauth_authorization_code", CreateAuthorizationCode, {}};
-	for (auto key : {"instance", "client_id", "client_secret", "oauth_scope", "redirect_uri"}) {
+	for (auto key : {"instance", "client_id", "client_secret", "oauth_scope", "redirect_uri", "client_cert_path", "client_key_path"}) {
 		code.named_parameters[key] = LogicalType::VARCHAR;
 	}
 	loader.RegisterFunction(code);
@@ -306,12 +356,29 @@ Credentials ResolveCredentials(ClientContext &context, const string &secret_name
 	c.redirect_uri = Field(kv, "redirect_uri");
 	c.refresh_token = Field(kv, "refresh_token");
 	c.login_id = Field(kv, "login_id");
+	c.login_user = Field(kv, "login_user");
+	c.client_cert_path = Field(kv, "client_cert_path");
+	c.client_key_path = Field(kv, "client_key_path");
+	c.client_cert_sha256 = Field(kv, "client_cert_sha256");
 	c.username = Field(kv, "username");
 	c.password = Field(kv, "password");
 	c.client_id = Field(kv, "client_id");
 	c.client_secret = Field(kv, "client_secret");
 	c.oauth_scope = Field(kv, "oauth_scope");
 	return c;
+}
+
+string Principal(const Credentials &creds) {
+	switch (creds.kind) {
+	case AuthKind::OAUTH_CLIENT_CREDENTIALS:
+		return creds.client_id;
+	case AuthKind::OAUTH_JWT_BEARER:
+		return creds.jwt_subject;
+	case AuthKind::OAUTH_AUTHORIZATION_CODE:
+		return creds.login_user.empty() ? "the login " + creds.login_id : creds.login_user;
+	default:
+		return creds.username;
+	}
 }
 
 bool AllowInsecureLoopback(ClientContext &context) {

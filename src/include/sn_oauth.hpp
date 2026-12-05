@@ -64,6 +64,10 @@ private:
 	std::deque<size_t> counts;     // forms per secret, to drop whole secrets
 };
 
+//! Checks a client certificate and its key for mTLS (PEM, the key belongs to the certificate); returns the certificate's
+//! SHA-256 fingerprint (hex). Throws std::invalid_argument naming CLIENT_CERT_PATH or CLIENT_KEY_PATH.
+std::string CheckClientCertificate(const std::string &cert_pem, const std::string &key_pem);
+
 //! A redirect URI the extension can listen on: http, localhost or 127.0.0.1, an explicit port, a path without a query.
 struct Redirect {
 	std::string host;

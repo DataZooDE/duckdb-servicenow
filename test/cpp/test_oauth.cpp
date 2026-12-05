@@ -4,6 +4,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <openssl/x509.h>
 
 #include <memory>
 #include <stdexcept>
@@ -197,4 +198,37 @@ TEST_CASE("redirect parameters: the query of the address a browser ended on, dec
 	REQUIRE(p["error_description"] == "The user said no");
 	REQUIRE(RedirectParams("http://localhost:65000/").empty());
 	REQUIRE(RedirectParams("http://localhost:65000/?code=1#frag")["code"] == "1");
+}
+
+namespace {
+std::string SelfSigned(const std::string &private_pem) {
+	std::unique_ptr<BIO, decltype(&BIO_free)> in(BIO_new_mem_buf(private_pem.data(), static_cast<int>(private_pem.size())), BIO_free);
+	std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(PEM_read_bio_PrivateKey(in.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+	std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), X509_free);
+	X509_set_version(cert.get(), 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
+	X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0);
+	X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600);
+	X509_set_pubkey(cert.get(), key.get());
+	X509_NAME_add_entry_by_txt(X509_get_subject_name(cert.get()), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("duckdb"), -1, -1, 0);
+	X509_set_issuer_name(cert.get(), X509_get_subject_name(cert.get()));
+	X509_sign(cert.get(), key.get(), EVP_sha256());
+	std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new(BIO_s_mem()), BIO_free);
+	PEM_write_bio_X509(out.get(), cert.get());
+	char *data = nullptr;
+	auto n = BIO_get_mem_data(out.get(), &data);
+	return std::string(data, static_cast<size_t>(n));
+}
+} // namespace
+
+TEST_CASE("client certificates: a PEM certificate and the key that belongs to it; its fingerprint", "[oauth]") {
+	auto key = MakeKey();
+	auto other = MakeKey();
+	auto cert = SelfSigned(key.private_pem);
+	auto fp = CheckClientCertificate(cert, key.private_pem);
+	REQUIRE(fp.size() == 64);
+	REQUIRE(fp == CheckClientCertificate(cert, key.private_pem));
+	REQUIRE_THROWS_WITH(CheckClientCertificate(cert, other.private_pem), ContainsSubstring("CLIENT_KEY_PATH does not belong to CLIENT_CERT_PATH"));
+	REQUIRE_THROWS_WITH(CheckClientCertificate("junk", key.private_pem), ContainsSubstring("CLIENT_CERT_PATH is not a PEM certificate"));
+	REQUIRE_THROWS_WITH(CheckClientCertificate(cert, "junk"), ContainsSubstring("CLIENT_KEY_PATH is not a PEM private key"));
 }

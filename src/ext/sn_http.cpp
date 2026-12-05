@@ -98,6 +98,11 @@ struct PersistRotations : public ClientContextState {
 
 //! The login identity a token belongs to (docs/design/phase-11-logins.md §2.1): two users of one OAuth app never share one.
 string TokenKey(ClientContext &context, const Credentials &c) {
+	if (!c.client_cert_sha256.empty()) { // with mTLS the certificate is part of who logs in
+		auto plain = c;
+		plain.client_cert_sha256.clear();
+		return LoginIdentity({"mtls", c.client_cert_sha256, TokenKey(context, plain)});
+	}
 	switch (c.kind) {
 	case AuthKind::OAUTH_JWT_BEARER:
 		return LoginIdentity({"jwt_bearer", c.instance, c.client_id, Sha256Hex(c.client_secret), c.jwt_subject, c.jwt_key_id,
@@ -114,8 +119,12 @@ string EnvOr(const char *name) {
 	return v ? string(v) : string();
 }
 
-unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instance, const string &ca_file) {
-	auto client = make_uniq<duckdb_httplib_openssl::Client>(instance.base.c_str());
+unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instance, const string &ca_file,
+                                                      const string &client_cert = string(), const string &client_key = string()) {
+	// mTLS: the certificate on every connection (checked at CREATE SECRET, and read through DuckDB's file system before)
+	auto client = client_cert.empty() || !instance.secure
+	                  ? make_uniq<duckdb_httplib_openssl::Client>(instance.base.c_str())
+	                  : make_uniq<duckdb_httplib_openssl::Client>(instance.base, client_cert, client_key);
 	client->set_follow_location(false);
 	client->set_keep_alive(true);
 	if (instance.secure) {
@@ -275,6 +284,7 @@ constexpr std::chrono::minutes ConnectionPool::kLifetime;
 string PoolKey(const InstanceUrl &instance, const Credentials &c, const string &ca_file) {
 	string text;
 	for (auto &part : {instance.base, c.username, c.password, c.client_id, c.client_secret, c.oauth_scope, ca_file,
+	                   c.client_cert_path, c.client_key_path, c.client_cert_sha256,
 	                   EnvOr("SSL_CERT_FILE"), EnvOr("SSL_CERT_DIR"), EnvOr("HTTPS_PROXY"), EnvOr("https_proxy"),
 	                   EnvOr("NO_PROXY"), EnvOr("no_proxy")}) {
 		text += std::to_string(part.size()) + ":" + part;
@@ -429,15 +439,20 @@ private:
 };
 
 [[noreturn]] void ThrowTransport(const string &method, const string &target, const string &error, bool tls_error,
-                                 int attempts) {
+                                 int attempts, bool https_read = false) {
 	string text = "ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed" +
 	              (attempts > 1 ? " after " + std::to_string(attempts) + " attempts" : string()) + ": " + error + ". ";
 	if (tls_error) {
 		throw IOException(text + "If the instance or a proxy uses a private CA, name its certificate file in "
-		                         "servicenow_ca_cert_file");
+		                         "servicenow_ca_cert_file. If the instance requires a client certificate (mTLS), give the secret "
+		                         "CLIENT_CERT_PATH and CLIENT_KEY_PATH, and check that the instance trusts that certificate");
 	}
+	// TLS 1.3 refuses a missing client certificate only after the handshake, which looks like a connection that broke
 	throw IOException(text + "Check that the instance is up and reachable from this machine; behind a proxy, set HTTPS_PROXY before starting DuckDB" +
-	                  (method == "GET" ? "; servicenow_max_retries sets how often a read is retried" : ""));
+	                  (method == "GET" ? "; servicenow_max_retries sets how often a read is retried" : "") +
+	                  (https_read ? ". If the instance requires a client certificate (mTLS), give the secret CLIENT_CERT_PATH and "
+	                                "CLIENT_KEY_PATH"
+	                              : ""));
 }
 
 void RequireExternalAccess(ClientContext &context) {
@@ -537,7 +552,11 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 	bool reused = lease.client != nullptr;
 	auto open = [&]() {
 		Discard(std::move(lease.client));
-		lease.client = MakeClient(instance, ca_file);
+		if (!creds.client_cert_path.empty()) { // DuckDB's file access rules apply to the certificate and its key
+			ReadCredentialFile(context, "CLIENT_CERT_PATH", creds.client_cert_path);
+			ReadCredentialFile(context, "CLIENT_KEY_PATH", creds.client_key_path);
+		}
+		lease.client = MakeClient(instance, ca_file, creds.client_cert_path, creds.client_key_path);
 		lease.opened = std::chrono::steady_clock::now();
 		reused = false;
 	};
@@ -603,7 +622,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			// a read can be repeated; whether a write arrived is unknown
 			if (!repeatable || failure.tls || attempt >= max_retries) {
 				Discard(std::move(lease.client));
-				ThrowTransport(method, target, failure.error, failure.tls, attempt + 1);
+				ThrowTransport(method, target, failure.error, failure.tls, attempt + 1, instance.secure && !failure.connect);
 			}
 			Sleep(RetryDelayMs("", attempt));
 			open();
@@ -805,6 +824,33 @@ SnClient::Token SnClient::ExchangeCode(const string &code, const string &code_ve
 	LiveSecrets().Add(a.access_token);
 	LiveSecrets().Add(a.refresh_token);
 	return {a.access_token, a.refresh_token, a.expires_in};
+}
+
+string SnClient::UserOf(const string &access_token) {
+	try {
+		auto r = Exchange("GET",
+		                  "/api/now/table/sys_user?" + QueryString({{"sysparm_query", "sys_id=javascript:gs.getUserID()"},
+		                                                            {"sysparm_fields", "user_name"},
+		                                                            {"sysparm_limit", "1"}}),
+		                  "", "", "Bearer " + access_token);
+		if (r.status < 200 || r.status >= 300) {
+			return string();
+		}
+		auto doc = yyjson_read(r.body.data(), r.body.size(), 0);
+		string user;
+		if (doc) {
+			auto rows = yyjson_obj_get(yyjson_doc_get_root(doc), "result");
+			auto first = rows && yyjson_is_arr(rows) ? yyjson_arr_get_first(rows) : nullptr;
+			auto name = first ? yyjson_obj_get(first, "user_name") : nullptr;
+			if (name && yyjson_is_str(name)) {
+				user = yyjson_get_str(name);
+			}
+			yyjson_doc_free(doc);
+		}
+		return user;
+	} catch (IOException &) {
+		return string();
+	}
 }
 
 void WatchRotations(ClientContext &context) {

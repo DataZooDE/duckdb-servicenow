@@ -320,6 +320,11 @@ def create_app() -> Flask:
                 query = "^".join(t for t in query.split("^") if not t.startswith("sys_id<"))
             if g.ignore_order and query:
                 query = "^".join(t for t in query.split("^") if not t.startswith("ORDERBY"))
+            if query and "javascript:gs.getUser" in query:  # the two an instance evaluates for the logged-in user
+                with store.lock:
+                    me = store.con.execute("SELECT sys_id FROM t_sys_user WHERE user_name = ?", [g.user]).fetchone()
+                query = query.replace("javascript:gs.getUserID()", me[0] if me else "none")
+                query = query.replace("javascript:gs.getUserName()", g.user or "")
             cq = compile_query(table, query, strict())
         except QueryError as e:
             return envelope(400, "Invalid query", str(e))
