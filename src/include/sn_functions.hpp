@@ -25,6 +25,18 @@ F Named(F f, const vector<string> &names) {
 	return f;
 }
 
+struct Credentials;
+//! One entry of a choice list (sys_choice).
+struct Choice {
+	string value, label, dependent_value, language, defined_on;
+	Value sequence;
+	bool inactive = false;
+};
+//! The choice list of `field` as a form of `table` shows it: the list of the nearest table of `chain` (root first, the table
+//! last) that has one, all languages, retired entries included, unsorted. Throws with advice if it cannot be read completely.
+vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, const string &catalog, const string &table,
+                              const std::vector<string> &chain, const string &field);
+
 void RegisterPing(ExtensionLoader &loader);
 void RegisterAggregate(ExtensionLoader &loader);
 void RegisterOptimizer(ExtensionLoader &loader);

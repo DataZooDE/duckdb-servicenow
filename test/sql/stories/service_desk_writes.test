@@ -1,0 +1,139 @@
+# name: test/sql/stories/service_desk_writes.test
+# description: STORY: a service desk lead opens a problem for a printer outage, files and links the incidents, takes them over with a work note, and cleans up; every change is sent at COMMIT
+# group: [servicenow_stories]
+# Works on any instance: it only touches records it creates, tagged with correlation_id, and deletes them at the end.
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+# writing needs an ATTACH that says so
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+SET VARIABLE tag = 'duckdb-sn-test:story-writes';
+
+# leftovers of an earlier run that stopped half-way would make the counts below wrong
+query I
+SELECT count(*) FROM sn.incident WHERE correlation_id = getvariable('tag');
+----
+0
+
+# a person whose name is unique, to give by name as a form would
+statement ok
+SET VARIABLE lead = (SELECT name FROM sn.sys_user WHERE active AND name <> '' GROUP BY name HAVING count(*) = 1 ORDER BY name LIMIT 1);
+
+# the problem gets its sys_id here, so the incidents can point to it in the same transaction
+statement ok
+SET VARIABLE prb = replace(uuid()::VARCHAR, '-', '');
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO snw.problem (sys_id, short_description, correlation_id)
+VALUES (getvariable('prb'), 'Printers in hall 3 drop off the network', getvariable('tag'));
+
+statement ok
+INSERT INTO snw.incident (short_description, caller_id, urgency, problem_id, correlation_id) VALUES
+  ('Printer P3-01 is offline', {'display': getvariable('lead')}, {'display': '2 - Medium'}, {'value': getvariable('prb')}, getvariable('tag')),
+  ('Printer P3-02 is offline', {'display': getvariable('lead')}, {'display': '2 - Medium'}, {'value': getvariable('prb')}, getvariable('tag'));
+
+# nothing is on the instance yet, and the transaction itself does not see its changes
+query I
+SELECT count(*) FROM snw.incident WHERE correlation_id = getvariable('tag');
+----
+0
+
+statement ok
+COMMIT;
+
+query III
+SELECT list(op ORDER BY seq), list(status ORDER BY seq), count(*) FILTER (WHERE verification = 'matched') FROM servicenow_last_commit();
+----
+[insert, insert, insert]	[applied, applied, applied]	3
+
+query III
+SELECT count(*), bool_and(problem_id.value = getvariable('prb')), bool_and(caller_id.display = getvariable('lead'))
+FROM sn.incident WHERE correlation_id = getvariable('tag');
+----
+2	true	true
+
+query I
+SELECT bool_and(urgency.value = '2') FROM sn.incident WHERE correlation_id = getvariable('tag');
+----
+true
+
+# taking them over: assigned to the lead, with a note in the work notes journal; only these two fields are sent
+query I
+UPDATE snw.incident SET assigned_to = {'display': getvariable('lead')}, work_notes = 'Taken over; the vendor is on the way'
+WHERE correlation_id = getvariable('tag');
+----
+2
+
+query II
+SELECT list(DISTINCT status), list(DISTINCT verification) FROM servicenow_last_commit();
+----
+[applied]	[unverifiable]
+
+query I
+SELECT count(*) FROM sn.incident WHERE correlation_id = getvariable('tag') AND assigned_to.display = getvariable('lead');
+----
+2
+
+# a name that matches no one is caught before anything is sent
+statement error
+UPDATE snw.incident SET assigned_to = {'display': 'Nobody Of That Name'} WHERE correlation_id = getvariable('tag');
+----
+<REGEX>:.*UPDATE incident\.assigned_to: no sys_user has name 'Nobody Of That Name'.*write \{'value': '<sys_id>'\} to name the record.*
+
+# cleaning up: deleting needs ALLOW_DELETE, and a WHERE clause
+statement error
+DELETE FROM snw.incident WHERE correlation_id = getvariable('tag');
+----
+<REGEX>:.*'snw' does not allow deletes\. To delete records, attach the instance once more: ATTACH '' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
+
+statement ok
+ATTACH '' AS snw_delete (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+BEGIN;
+
+query I
+DELETE FROM snw_delete.incident WHERE correlation_id = getvariable('tag');
+----
+2
+
+query I
+DELETE FROM snw_delete.problem WHERE correlation_id = getvariable('tag');
+----
+1
+
+statement ok
+COMMIT;
+
+query II
+SELECT list(DISTINCT op), list(DISTINCT status) FROM servicenow_last_commit();
+----
+[delete]	[applied]
+
+query II
+SELECT (SELECT count(*) FROM sn.incident WHERE correlation_id = getvariable('tag')), (SELECT count(*) FROM sn.problem WHERE correlation_id = getvariable('tag'));
+----
+0	0

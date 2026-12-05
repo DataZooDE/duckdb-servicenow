@@ -446,15 +446,16 @@ std::vector<size_t> Flush::Unsettled() const {
 
 void Flush::ReadBack(size_t i, bool exists) {
 	auto &c = changes[i];
+	const auto cause = c.error_message.empty() ? std::string("the answer was lost") : c.error_message;
 	if (c.op == ChangeOp::INSERT) {
 		c.status = exists ? Outcome::APPLIED : Outcome::REJECTED;
 		c.verification = exists ? Verification::UNVERIFIABLE : Verification::NONE;
-		c.error_message = exists ? "the connection was lost; reading the record back showed that it was created"
-		                         : "the connection was lost; reading the record back showed that it was not created";
+		c.error_message = cause + (exists ? "; reading the record back showed that it was created"
+		                                  : "; reading the record back showed that it was not created");
 	} else {
 		c.status = exists ? Outcome::REJECTED : Outcome::APPLIED;
-		c.error_message = exists ? "the connection was lost; reading the record back showed that it still exists"
-		                         : "the connection was lost; reading the record back showed that it is gone";
+		c.error_message = cause + (exists ? "; reading the record back showed that it still exists"
+		                                  : "; reading the record back showed that it is gone");
 	}
 }
 
@@ -512,15 +513,18 @@ std::string Flush::ErrorText(bool strict) const {
 		       (rejected ? " and " + Was(rejected) + " rejected" : std::string()) + "." + see;
 	}
 	if (rejected) {
-		return "ServiceNow rejected " + std::to_string(rejected) + " of " + Counted(total) + "; " + Applied(applied) +
-		       " (ServiceNow has no rollback)" + (skipped ? " and " + Was(skipped) + " skipped (not sent)" : std::string()) + "." +
-		       first("rejected", *first_rejected) + see;
+		const std::string rest = applied ? Applied(applied) + " (ServiceNow has no rollback)" : std::string("none was applied");
+		return "ServiceNow rejected " + std::to_string(rejected) + " of " + Counted(total) + "; " + rest +
+		       (skipped ? " and " + Was(skipped) + " skipped (not sent)" : std::string()) + "." + first("rejected", *first_rejected) + see;
 	}
 	if (skipped) {
 		return std::to_string(skipped) + " of " + Counted(total) + (skipped == 1 ? " was" : " were") + " skipped (not sent); " +
 		       Applied(applied) + " (ServiceNow has no rollback)." + first("skipped", *first_skipped) + see;
 	}
 	if (strict && different) {
+		if (total == 1) {
+			return "ServiceNow stored the change differently than sent; it stays applied, do not run it again." + see;
+		}
 		return "ServiceNow stored " + std::to_string(different) + " of " + Counted(total) + " differently than sent; all " +
 		       std::to_string(total) + " stay applied, do not run them again." + see;
 	}

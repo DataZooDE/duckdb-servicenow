@@ -23,7 +23,7 @@ needs SECRET
 statement error
 ATTACH '' AS bad (TYPE servicenow, SECRET 'sn', INCLDUE ['incident']);
 ----
-unknown ATTACH option 'incldue' for TYPE servicenow (known: SECRET, INCLUDE, READ_ONLY)
+unknown ATTACH option 'incldue' for TYPE servicenow (known: SECRET, READ_ONLY, ALLOW_DELETE, INCLUDE, WRITE_ROUTES)
 
 statement error
 ATTACH 'other.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');

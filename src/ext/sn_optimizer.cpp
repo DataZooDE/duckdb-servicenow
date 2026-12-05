@@ -1,3 +1,4 @@
+#include "sn_write.hpp"
 #include "sn_aggregate.hpp"
 #include "sn_expression.hpp"
 #include "sn_functions.hpp"
@@ -218,6 +219,7 @@ void AggregatesToStats(ClientContext &context, unique_ptr<LogicalOperator> &node
 
 void RegisterOptimizer(ExtensionLoader &loader) {
 	OptimizerExtension extension;
+	extension.pre_optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) { CheckWritePlan(*plan); };
 	extension.optimize_function = [](OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 		Value on;
 		if (duckdb_compat::TryGetContextSetting(input.context, "servicenow_aggregate_pushdown", on) && !on.IsNull() && BooleanValue::Get(on)) {

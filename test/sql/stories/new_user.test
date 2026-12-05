@@ -98,21 +98,21 @@ WHERE number NOT LIKE 'INC%' OR p NOT LIKE '1%';
 ----
 true
 
-# tries to change something: this version reads only, and READ_ONLY false would not help
+# tries to change something: the ATTACH was read-only (the default), and the error says how to attach for writing
 statement error
 UPDATE sn.incident SET short_description = 'x' WHERE number = 'INC0010001';
 ----
-this version of the servicenow extension can only read; INSERT, UPDATE and DELETE on 'sn' are not implemented yet (READ_ONLY false does not change that)
+'sn' is attached read-only. To change records, attach the instance once more for writing: ATTACH '' AS sn_write (TYPE servicenow, SECRET sn, READ_ONLY false)
 
 statement error
 INSERT INTO sn.incident (short_description) VALUES ('x');
 ----
-INSERT, UPDATE and DELETE on 'sn' are not implemented yet
+'sn' is attached read-only
 
 statement error
 DELETE FROM sn.incident WHERE number = 'INC0010001';
 ----
-INSERT, UPDATE and DELETE on 'sn' are not implemented yet
+'sn' is attached read-only
 
 statement error
 CREATE TABLE sn.my_table (a INTEGER);

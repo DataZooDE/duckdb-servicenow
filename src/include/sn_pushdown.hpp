@@ -61,5 +61,8 @@ Translation Translate(const Pred &pred, const TableSchema &schema, const Display
 //! Joins translated conjuncts with '^'; refused ones are skipped.
 std::string JoinConjuncts(const std::vector<Translation> &parts);
 
+//! Whether `v` can stand as a value in an encoded query: no ^, @, line breaks, not NULL, no javascript: (A-11).
+bool SafeQueryLiteral(const std::string &v);
+
 } // namespace servicenow
 } // namespace duckdb

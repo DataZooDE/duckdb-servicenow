@@ -197,6 +197,10 @@ bool IsGroup(const Pred &p) {
 
 } // namespace
 
+bool SafeQueryLiteral(const std::string &v) {
+	return SafeLiteral(v, false);
+}
+
 Translation Translate(const Pred &p, const TableSchema &schema, const DisplayFieldOf &display_of) {
 	if (p.op == PredOp::AND) {
 		std::vector<Translation> parts;

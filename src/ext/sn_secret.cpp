@@ -1,4 +1,5 @@
 #include "sn_secret.hpp"
+#include "sn_write.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/main/config.hpp"
@@ -150,6 +151,7 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "Let the instance compute count(*), sum, min and max of integers, and min and max of date-times, instead of reading the "
 	                          "records. Much faster, but it also counts records that row-level rules hide from you.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	RegisterWriteSettings(config);
 	config.AddExtensionOption("servicenow_pushdown",
 	                          "Send WHERE conditions to the instance where that cannot lose rows; DuckDB re-checks them where "
 	                          "needed. false: read all rows and filter in DuckDB.",

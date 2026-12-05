@@ -515,7 +515,9 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		}
 		if (!failure.error.empty()) {
 			try {
-				CheckInterrupt(); // we may have ended it ourselves
+				if (repeatable) {
+					CheckInterrupt(); // we may have ended it ourselves; a write is never ended by us, and its loss is what matters
+				}
 			} catch (...) {
 				Discard(std::move(lease.client));
 				throw;

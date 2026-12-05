@@ -1,0 +1,82 @@
+# name: test/sql/mock/spike_s2_single_writer.test
+# description: spike S-2: DuckDB lets one transaction write to one database; ServiceNow catalogs are no exception, and reading others is fine
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+ATTACH '' AS other (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+CREATE TABLE memory.main.tickets AS SELECT 'Imported from the old tool ' || i AS text FROM range(3) t(i);
+
+statement ok
+CREATE TABLE memory.main.outcome (seq BIGINT, sys_id VARCHAR, status VARCHAR);
+
+# reading a local table while writing to ServiceNow
+query I
+INSERT INTO snw.incident (short_description, correlation_id) SELECT text, 'spike_s2' FROM memory.main.tickets;
+----
+3
+
+# and writing the outcome locally in the next transaction
+statement ok
+INSERT INTO memory.main.outcome SELECT seq, sys_id, status FROM servicenow_last_commit();
+
+query II
+SELECT count(*), bool_and(status = 'applied') FROM memory.main.outcome;
+----
+3	true
+
+# both in one transaction: DuckDB refuses the second database, whatever its type
+statement ok
+BEGIN;
+
+statement ok
+UPDATE snw.incident SET short_description = 'one' WHERE correlation_id = 'spike_s2';
+
+statement error
+INSERT INTO memory.main.outcome VALUES (0, 'x', 'applied');
+----
+<REGEX>:.*Attempting to write to database "?memory"? in a transaction that has already modified database "?snw"?.*
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE snw.incident SET short_description = 'one' WHERE correlation_id = 'spike_s2';
+
+statement error
+UPDATE other.incident SET short_description = 'two' WHERE correlation_id = 'spike_s2';
+----
+<REGEX>:.*Attempting to write to database "?other"? in a transaction that has already modified database "?snw"?.*
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM sn.incident WHERE short_description IN ('one', 'two');
+----
+0

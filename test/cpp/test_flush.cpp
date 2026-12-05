@@ -347,9 +347,9 @@ TEST_CASE("a lost batch call stops the flush; settled by reading back INSERT and
 	flush.ReadBack(0, true);
 	flush.ReadBack(1, true);
 	REQUIRE(c[0].status == Outcome::APPLIED);
-	REQUIRE(c[0].error_message == "the connection was lost; reading the record back showed that it was created");
+	REQUIRE(c[0].error_message == "connection lost during flush; reading the record back showed that it was created");
 	REQUIRE(c[1].status == Outcome::REJECTED);
-	REQUIRE(c[1].error_message == "the connection was lost; reading the record back showed that it still exists");
+	REQUIRE(c[1].error_message == "connection lost during flush; reading the record back showed that it still exists");
 	REQUIRE(flush.ErrorText(false) == "The outcome of 1 change is unknown (connection lost during flush): check the record before "
 	                                  "retrying. Of the others, 1 was applied and stays applied, 1 was rejected and 2 were skipped "
 	                                  "(not sent). See servicenow_last_commit().");
@@ -418,6 +418,44 @@ TEST_CASE("verification of what the instance stored", "[flush]") {
 	REQUIRE(flush.ErrorText(false).empty());
 	REQUIRE(flush.ErrorText(true) == "ServiceNow stored 2 of 4 changes differently than sent; all 4 stay applied, do not run them "
 	                                 "again. See servicenow_last_commit().");
+}
+
+TEST_CASE("texts for one change and for none applied", "[flush]") {
+	SECTION("all rejected") {
+		std::vector<Change> changes = {Update(1), Update(2)};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		auto subs = Parse(request);
+		flush.Answered(batch, Answer({{subs[0].id, {403, R"({"error":{"message":"Operation Failed"}})"}},
+		                              {subs[1].id, {403, R"({"error":{"message":"Operation Failed"}})"}}}));
+		REQUIRE(flush.ErrorText(false) == "ServiceNow rejected 2 of 2 changes; none was applied. First rejected: update of incident " +
+		                                      Id(1) + ": Operation Failed. See servicenow_last_commit().");
+	}
+	SECTION("a 500, then read back: not created") {
+		std::vector<Change> changes = {Insert(1)};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Lost(batch, "ServiceNow answered 500: Internal error");
+		flush.ReadBack(0, false);
+		REQUIRE(flush.Changes()[0].status == Outcome::REJECTED);
+		REQUIRE(flush.ErrorText(false) == "ServiceNow rejected 1 of 1 change; none was applied. First rejected: insert into incident " +
+		                                      Id(1) + ": ServiceNow answered 500: Internal error; reading the record back showed that "
+		                                      "it was not created. See servicenow_last_commit().");
+	}
+	SECTION("strict, one change") {
+		std::vector<Change> changes = {Update(1, {{"priority", "1", Check::EXACT}})};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {200, Echo(Id(1), R"(,"priority":"4")")}}}));
+		REQUIRE(flush.ErrorText(true) == "ServiceNow stored the change differently than sent; it stays applied, do not run it again. "
+		                                 "See servicenow_last_commit().");
+	}
 }
 
 TEST_CASE("an answer that is not JSON is a lost batch", "[flush]") {

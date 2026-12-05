@@ -8,6 +8,7 @@
 #include "sn_paging.hpp"
 #include "sn_result.hpp"
 #include "sn_url.hpp"
+#include "sn_write.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -31,12 +32,6 @@ namespace {
 const char *const kChoices = "servicenow_choices";
 //! More is not a choice list; a query that returns this many is cut off.
 const idx_t kMaxChoices = 10000;
-
-struct Choice {
-	string value, label, dependent_value, language, defined_on;
-	Value sequence;
-	bool inactive = false;
-};
 
 struct ChoicesBind : public TableFunctionData {
 	Credentials creds;
@@ -90,9 +85,16 @@ unique_ptr<FunctionData> ChoicesBindFn(ClientContext &context, TableFunctionBind
 	return std::move(bind);
 }
 
-unique_ptr<GlobalTableFunctionState> ChoicesInit(ClientContext &context, TableFunctionInitInput &input) {
-	auto &bind = input.bind_data->Cast<ChoicesBind>();
-	auto state = make_uniq<ChoicesState>();
+} // namespace
+
+vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, const string &catalog, const string &table,
+                              const std::vector<string> &chain, const string &field) {
+	struct {
+		const Credentials &creds;
+		const string &catalog, &table, &field;
+		const std::vector<string> &chain;
+	} bind {creds, catalog, table, field, chain};
+	vector<Choice> result;
 	string names;
 	for (auto &t : bind.chain) {
 		names += (names.empty() ? "" : ",") + t;
@@ -151,13 +153,22 @@ unique_ptr<GlobalTableFunctionState> ChoicesInit(ClientContext &context, TableFu
 		all.push_back(std::move(c));
 	}
 	// the nearest table that has a list: as the instance shows it on a form of this table
-	for (auto t = bind.chain.rbegin(); t != bind.chain.rend() && state->rows.empty(); ++t) {
+	for (auto t = bind.chain.rbegin(); t != bind.chain.rend() && result.empty(); ++t) {
 		for (auto &c : all) {
 			if (c.defined_on == *t) {
-				state->rows.push_back(c);
+				result.push_back(c);
 			}
 		}
 	}
+	return result;
+}
+
+namespace {
+
+unique_ptr<GlobalTableFunctionState> ChoicesInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<ChoicesBind>();
+	auto state = make_uniq<ChoicesState>();
+	state->rows = NearestChoices(context, bind.creds, bind.catalog, bind.table, bind.chain, bind.field);
 	std::stable_sort(state->rows.begin(), state->rows.end(), [](const Choice &a, const Choice &b) {
 		if (a.language != b.language) {
 			return a.language < b.language;
@@ -415,19 +426,56 @@ InsertionOrderPreservingMap<string> RequestToString(TableFunctionToStringInput &
 
 // --- servicenow_last_commit() ---------------------------------------------------------------------
 
-//! The outcome log of HLD section 10.1. The write path (Phase 9) fills it; until then there is nothing to report.
-unique_ptr<FunctionData> LastCommitBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+//! The outcome log of HLD section 10.1: one row per change the last writing COMMIT of this connection sent or held back.
+struct LastCommitBindData : public TableFunctionData {
+	string instance;
+	std::vector<Change> changes; // a copy: a COMMIT later in the same query does not change what this query reads
+};
+struct LastCommitState : public GlobalTableFunctionState {
+	idx_t next = 0;
+};
+
+unique_ptr<FunctionData> LastCommitBind(ClientContext &context, TableFunctionBindInput &, vector<LogicalType> &types,
                                         duckdb_compat::BindNames &names) {
-	types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER,
-	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::JSON()};
-	duckdb_compat::AssignBindNames(names, {"seq", "instance", "table_name", "op", "route", "sys_id", "status", "http_status", "error_message",
-	                                       "error_detail", "transform_status", "ire_result"});
-	return make_uniq<TableFunctionData>();
+	types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
+	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::JSON()};
+	duckdb_compat::AssignBindNames(names, {"seq", "instance", "table_name", "op", "route", "sys_id", "status", "verification",
+	                                       "http_status", "error_message", "error_detail", "transform_status", "ire_result"});
+	auto data = make_uniq<LastCommitBindData>();
+	auto log = CommitLog::Get(context);
+	lock_guard<mutex> guard(log->lock);
+	data->instance = log->instance;
+	data->changes = log->changes;
+	return std::move(data);
 }
 
-void LastCommitScan(ClientContext &, TableFunctionInput &, DataChunk &output) {
-	duckdb_compat::SetChildCardinality(output, 0);
+unique_ptr<GlobalTableFunctionState> LastCommitInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<LastCommitState>();
+}
+
+void LastCommitScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto &data = input.bind_data->Cast<LastCommitBindData>();
+	auto &state = input.global_state->Cast<LastCommitState>();
+	idx_t n = 0;
+	auto text = [](const string &s) { return s.empty() ? Value() : Value(s); };
+	for (; state.next < data.changes.size() && n < STANDARD_VECTOR_SIZE; state.next++, n++) {
+		auto &c = data.changes[state.next];
+		output.SetValue(0, n, Value::BIGINT(static_cast<int64_t>(state.next + 1)));
+		output.SetValue(1, n, Value(data.instance));
+		output.SetValue(2, n, Value(c.table));
+		output.SetValue(3, n, Value(OpName(c.op)));
+		output.SetValue(4, n, Value("table"));
+		output.SetValue(5, n, Value(c.sys_id));
+		output.SetValue(6, n, text(OutcomeName(c.status)));
+		output.SetValue(7, n, text(VerificationName(c.verification)));
+		output.SetValue(8, n, c.http_status ? Value::INTEGER(c.http_status) : Value(LogicalType::INTEGER));
+		output.SetValue(9, n, text(c.error_message));
+		output.SetValue(10, n, text(c.error_detail));
+		output.SetValue(11, n, Value());
+		output.SetValue(12, n, Value(LogicalType::JSON()));
+	}
+	duckdb_compat::SetChildCardinality(output, n);
 }
 
 void Describe(CreateTableFunctionInfo &info, vector<string> parameters, string description, string example) {
@@ -466,11 +514,12 @@ void RegisterFunctions(ExtensionLoader &loader) {
 	         "SELECT body->'$.result' FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user', params := MAP {'sysparm_limit': '5'})");
 	loader.RegisterFunction(std::move(request_info));
 
-	TableFunction last_commit("servicenow_last_commit", {}, LastCommitScan, LastCommitBind);
+	TableFunction last_commit("servicenow_last_commit", {}, LastCommitScan, LastCommitBind, LastCommitInit);
 	CreateTableFunctionInfo last_info(last_commit);
 	Describe(last_info, {},
-	         "servicenow_last_commit(): reserved for the outcome of SQL writes (INSERT, UPDATE, DELETE; in development): always empty in "
-	         "this release. Calls of servicenow_request are not listed.",
+	         "servicenow_last_commit(): one row per change that the last COMMIT with INSERT, UPDATE or DELETE on a ServiceNow catalog "
+	         "sent, on this connection: status applied, rejected, unknown or skipped (not sent); verification matched, different or "
+	         "unverifiable (what ServiceNow stored). Kept until the next such COMMIT. Calls of servicenow_request are not listed.",
 	         "SELECT op, sys_id, status, error_message FROM servicenow_last_commit() WHERE status <> 'applied'");
 	loader.RegisterFunction(std::move(last_info));
 }

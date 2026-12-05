@@ -1,0 +1,132 @@
+# name: test/sql/mock/write_basic.test
+# description: autocommit INSERT and UPDATE: one Batch API call at the end of the statement, only the columns named, outcome in servicenow_last_commit()
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO log(method, prefix) AS TABLE SELECT e->>'$.method' AS method, e->>'$.path' AS path, e->>'$.body' AS body,
+  e->>'$.headers."X-Mock-Batch"' AS batch, e->'$.args' AS args
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.method' = method AND starts_with(e->>'$.path', prefix);
+
+# a read-only ATTACH says how to write
+statement error
+UPDATE sn.incident SET urgency = {'value': '1'} WHERE number = 'INC0010001';
+----
+<REGEX>:.*'sn' is attached read-only\. To change records, attach the instance once more for writing: ATTACH '' AS sn_write \(TYPE servicenow, SECRET sn, READ_ONLY false\).*
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+SET VARIABLE one = (SELECT sys_id FROM sn.incident WHERE number = 'INC0010001');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+UPDATE snw.incident SET urgency = {'value': '1'}, work_notes = 'taken over by the night shift' WHERE number = 'INC0010001';
+----
+1
+
+# one Batch API call, and in it one PATCH of that record with the two columns named
+query I
+SELECT count(*) FROM log('POST', '/api/now/v1/batch');
+----
+1
+
+query III
+SELECT path = '/api/now/table/incident/' || getvariable('one'), list_sort(json_keys(body::JSON)), batch IS NOT NULL FROM log('PATCH', '/api/now/table/incident');
+----
+true	[urgency, work_notes]	true
+
+query II
+SELECT urgency.value, urgency.display FROM sn.incident WHERE number = 'INC0010001';
+----
+1	1 - High
+
+query I
+SELECT value FROM sn.sys_journal_field WHERE element_id = getvariable('one') AND element = 'work_notes';
+----
+taken over by the night shift
+
+query IIIIIIII
+SELECT seq, instance = '${SERVICENOW_MOCK_URL}', table_name, op, route, sys_id = getvariable('one'), status, verification FROM servicenow_last_commit();
+----
+1	true	incident	update	table	true	applied	unverifiable
+
+query IIII
+SELECT http_status, error_message, transform_status, ire_result FROM servicenow_last_commit();
+----
+200	NULL	NULL	NULL
+
+# reading the log does not clear it
+query I
+SELECT count(*) FROM servicenow_last_commit();
+----
+1
+
+# INSERT: a sys_id made here, and only the columns named: the instance's defaults apply to the others
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SET VARIABLE abel = (SELECT sys_id FROM sn.sys_user WHERE name = 'Anna Schmidt');
+
+statement ok
+INSERT INTO snw.incident (short_description, caller_id, correlation_id) VALUES ('Printer on floor 3 jams', {'value': getvariable('abel')}, 'write_basic');
+
+query II
+SELECT list_sort(json_keys(body::JSON)), args->>'$.sysparm_input_display_value' FROM log('POST', '/api/now/table/incident');
+----
+[caller_id, correlation_id, short_description, sys_id]	false
+
+query IIIII
+SELECT op, status, verification, http_status, regexp_full_match(sys_id, '[0-9a-f]{32}') FROM servicenow_last_commit();
+----
+insert	applied	matched	201	true
+
+query III
+SELECT i.short_description, i.caller_id.display, i.number LIKE 'INC%' FROM sn.incident i JOIN servicenow_last_commit() c ON i.sys_id = c.sys_id;
+----
+Printer on floor 3 jams	Anna Schmidt	true
+
+# a statement that changes nothing still replaces the log
+query I
+UPDATE snw.incident SET urgency = {'value': '3'} WHERE number = 'NO SUCH NUMBER';
+----
+0
+
+query I
+SELECT count(*) FROM servicenow_last_commit();
+----
+0
+
+# and a read leaves it as it is
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) VALUES ('second', 'write_basic');
+
+statement ok
+SELECT count(*) FROM sn.incident;
+
+query I
+SELECT count(*) FROM servicenow_last_commit();
+----
+1

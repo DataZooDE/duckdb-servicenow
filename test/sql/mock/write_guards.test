@@ -1,0 +1,167 @@
+# name: test/sql/mock/write_guards.test
+# description: what writes refuse before anything is sent: deletes without ALLOW_DELETE or WHERE, caps, read-only columns, RETURNING, MERGE, routes
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+CREATE MACRO writes() AS TABLE SELECT e->>'$.method' AS method
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.method' IN ('POST', 'PATCH', 'DELETE') AND e->>'$.path' LIKE '/api/now/%';
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+# --- deletes
+statement error
+DELETE FROM snw.incident WHERE number = 'INC0010001';
+----
+<REGEX>:.*'snw' does not allow deletes\. To delete records, attach the instance once more: ATTACH '' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
+
+statement error
+ATTACH '' AS snx (TYPE servicenow, SECRET sn, ALLOW_DELETE true);
+----
+<REGEX>:.*ALLOW_DELETE true needs a writable ATTACH: ATTACH '' AS snx \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
+
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement error
+DELETE FROM snd.incident;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see; write WHERE true if you mean that.*
+
+statement ok
+SET servicenow_max_delete_rows = 3;
+
+statement error
+DELETE FROM snd.incident WHERE number IN ('INC0010001', 'INC0010002', 'INC0010003', 'INC0010004');
+----
+<REGEX>:.*This transaction would delete 4 records in ServiceNow; servicenow_max_delete_rows allows 3\. Narrow the WHERE clause, or SET servicenow_max_delete_rows = 4.*
+
+# the cap counts the whole transaction
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM snd.incident WHERE number IN ('INC0010001', 'INC0010002');
+
+statement error
+DELETE FROM snd.incident WHERE number IN ('INC0010003', 'INC0010004');
+----
+<REGEX>:.*This transaction would delete 4 records in ServiceNow.*
+
+statement ok
+ROLLBACK;
+
+statement ok
+RESET servicenow_max_delete_rows;
+
+statement ok
+SET servicenow_max_write_rows = 5;
+
+statement error
+UPDATE snw.incident SET short_description = 'everything' WHERE active;
+----
+<REGEX>:.*This transaction would send \d+ changes to ServiceNow; servicenow_max_write_rows allows 5\. Narrow the statement, or SET servicenow_max_write_rows = \d+.*
+
+statement ok
+RESET servicenow_max_write_rows;
+
+query I
+SELECT count(*) FROM writes();
+----
+0
+
+# --- columns
+statement error
+UPDATE snw.incident SET sys_updated_on = now() WHERE number = 'INC0010001';
+----
+<REGEX>:.*UPDATE incident: sys_updated_on is read-only in ServiceNow; leave it out.*
+
+statement error
+UPDATE snw.incident SET sys_id = '0123456789abcdef0123456789abcdef' WHERE number = 'INC0010001';
+----
+<REGEX>:.*UPDATE incident: sys_id cannot be changed.*
+
+statement error
+INSERT INTO snw.incident SELECT * FROM sn.incident WHERE number = 'INC0010001';
+----
+<REGEX>:.*INSERT INTO incident: \w+ is read-only in ServiceNow; leave it out \(name the columns you set: INSERT INTO \.\.\. \(a, b\) SELECT \.\.\., or INSERT INTO \.\.\. BY NAME SELECT \.\.\.\).*
+
+statement error
+INSERT INTO snw.incident (sys_id, short_description) VALUES ('INC-not-a-sys-id', 'x');
+----
+<REGEX>:.*INSERT INTO incident: sys_id 'INC-not-a-sys-id' is not 32 lowercase hexadecimal digits; leave sys_id out and one is made.*
+
+statement error
+UPDATE snw.incident SET business_duration = INTERVAL 1 MONTH WHERE number = 'INC0010001';
+----
+<REGEX>:.*UPDATE incident\.business_duration: an interval with months has no fixed length: give it in days, for example INTERVAL 30 DAY.*
+
+statement error
+UPDATE snw.incident SET short_description = 'x' WHERE number = 'INC0010001' RETURNING sys_id;
+----
+<REGEX>:.*UPDATE \.\.\. RETURNING is not supported on ServiceNow: the changes are sent at COMMIT, so their outcome is not known yet\..*
+
+statement error
+INSERT INTO snw.incident (short_description) VALUES ('x') RETURNING sys_id;
+----
+<REGEX>:.*INSERT \.\.\. RETURNING is not supported on ServiceNow.*
+
+statement error
+MERGE INTO snw.incident AS t USING (SELECT 'INC0010001' AS number) AS s ON t.number = s.number
+WHEN MATCHED THEN UPDATE SET short_description = 'merged';
+----
+<REGEX>:.*MERGE INTO and INSERT \.\.\. ON CONFLICT are not supported on ServiceNow: use UPDATE for the records that exist and INSERT for the others.*
+
+statement error
+INSERT INTO snw.incident (short_description) VALUES ('x') ON CONFLICT DO NOTHING;
+----
+<REGEX>:.*(ON CONFLICT|not supported|no PRIMARY KEY).*
+
+query I
+SELECT count(*) FROM writes();
+----
+0
+
+# --- routes
+statement error
+ATTACH '' AS snr (TYPE servicenow, SECRET sn, READ_ONLY false, WRITE_ROUTES {'cmdb_ci*': {'route': 'irr'}});
+----
+<REGEX>:.*WRITE_ROUTES: 'cmdb_ci\*' has the route 'irr'; the routes are 'table', 'import_set' and 'ire'.*
+
+statement ok
+ATTACH '' AS snr (TYPE servicenow, SECRET sn, READ_ONLY false, WRITE_ROUTES {'inc*': {'route': 'import_set', 'staging_table': 'u_imp_incident'}});
+
+statement error
+UPDATE snr.incident SET short_description = 'x' WHERE number = 'INC0010001';
+----
+<REGEX>:.*UPDATE on incident: WRITE_ROUTES sends it by the route 'import_set', which is not implemented in this release; only the Table API route \('table'\) is.*
+
+statement ok
+UPDATE snr.problem SET short_description = 'problem via the table route' WHERE number = (SELECT min(number) FROM sn.problem);
+
+query I
+SELECT count(*) FROM sn.problem WHERE short_description = 'problem via the table route';
+----
+1

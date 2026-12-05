@@ -10,6 +10,7 @@
 #include "sn_scan.hpp"
 #include "sn_secret.hpp"
 #include "sn_url.hpp"
+#include "sn_write.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -28,6 +29,9 @@
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
@@ -78,6 +82,56 @@ struct AttachConfig {
 
 class SnSchema;
 
+//! WRITE_ROUTES {'<table or glob>': {'route': 'table' | 'import_set' | 'ire', ...}}: each pattern and its route.
+vector<std::pair<string, string>> Routes(const Value &routes) {
+	vector<std::pair<string, string>> out;
+	if (routes.IsNull()) {
+		return out;
+	}
+	auto route_of = [](const Value &v) -> string {
+		if (v.type().id() == LogicalTypeId::STRUCT) {
+			auto &names = StructType::GetChildTypes(v.type());
+			for (idx_t i = 0; i < names.size(); i++) {
+				if (StringUtil::Lower(duckdb_compat::Str(names[i].first)) == "route") {
+					return StringUtil::Lower(StructValue::GetChildren(v)[i].ToString());
+				}
+			}
+			return "";
+		}
+		return StringUtil::Lower(v.ToString());
+	};
+	if (routes.type().id() == LogicalTypeId::STRUCT) {
+		auto &names = StructType::GetChildTypes(routes.type());
+		for (idx_t i = 0; i < names.size(); i++) {
+			out.emplace_back(StringUtil::Lower(duckdb_compat::Str(names[i].first)), route_of(StructValue::GetChildren(routes)[i]));
+		}
+	} else if (routes.type().id() == LogicalTypeId::MAP) {
+		for (auto &entry : ListValue::GetChildren(routes)) {
+			auto &kv = StructValue::GetChildren(entry);
+			out.emplace_back(StringUtil::Lower(kv[0].ToString()), route_of(kv[1]));
+		}
+	} else {
+		throw BinderException("WRITE_ROUTES is a struct of table patterns: WRITE_ROUTES {'cmdb_ci*': {'route': 'ire'}}");
+	}
+	for (auto &r : out) {
+		if (r.second != "table" && r.second != "import_set" && r.second != "ire") {
+			throw BinderException("WRITE_ROUTES: '" + r.first + "' has the route '" + r.second +
+			                      "'; the routes are 'table', 'import_set' and 'ire'");
+		}
+	}
+	return out;
+}
+
+//! The route of the first pattern that matches the table; 'table' if none does.
+string RouteOf(const Value &routes, const string &table) {
+	for (auto &r : Routes(routes)) {
+		if (MatchGlob(r.first, table)) {
+			return r.second;
+		}
+	}
+	return "table";
+}
+
 
 // --- Table: one ServiceNow table, typed from its dictionary ------------------------------------
 class SnTable : public TableCatalogEntry {
@@ -107,6 +161,10 @@ public:
 	}
 	TableStorageInfo GetStorageInfo(ClientContext &) override {
 		return TableStorageInfo();
+	}
+	//! No indexes, no constraints: an UPDATE changes only its SET columns. DuckDB's default would turn an UPDATE of a list
+	//! column into a delete and an insert of every column.
+	void BindUpdateConstraints(Binder &, LogicalGet &, LogicalProjection &, LogicalUpdate &, ClientContext &) override {
 	}
 	//! The row id is the record's sys_id (spike S-1): UPDATE and DELETE receive it, and the scan reads it with the rows.
 	virtual_column_map_t GetVirtualColumns() const override {
@@ -519,17 +577,22 @@ public:
 	                                    PhysicalOperator &) override {
 		NotHere("CREATE TABLE AS");
 	}
-	PhysicalOperator &PlanInsert(ClientContext &, PhysicalPlanGenerator &, LogicalInsert &,
-	                             optional_ptr<PhysicalOperator>) override {
-		RefuseWrite();
+	PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
+	                             optional_ptr<PhysicalOperator> plan) override {
+		return PlanSnInsert(context, planner, op, plan, op.table, Target(op.table));
 	}
-	PhysicalOperator &PlanDelete(ClientContext &, PhysicalPlanGenerator &, LogicalDelete &,
-	                             PhysicalOperator &) override {
-		RefuseWrite();
+	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
+	                             PhysicalOperator &plan) override {
+		return PlanSnDelete(context, planner, op, plan, op.table, Target(op.table));
 	}
-	PhysicalOperator &PlanUpdate(ClientContext &, PhysicalPlanGenerator &, LogicalUpdate &,
-	                             PhysicalOperator &) override {
-		RefuseWrite();
+	PhysicalOperator &PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
+	                             PhysicalOperator &plan) override {
+		return PlanSnUpdate(context, planner, op, plan, op.table, Target(op.table));
+	}
+	//! By default DuckDB would plan MERGE INTO (and, on 2.0, INSERT ... ON CONFLICT) with the three hooks above.
+	PhysicalOperator &PlanMergeInto(ClientContext &, PhysicalPlanGenerator &, LogicalMergeInto &, PhysicalOperator &) override {
+		throw NotImplementedException("MERGE INTO and INSERT ... ON CONFLICT are not supported on ServiceNow: use UPDATE for the "
+		                              "records that exist and INSERT for the others");
 	}
 	DatabaseSize GetDatabaseSize(ClientContext &) override {
 		return DatabaseSize();
@@ -544,11 +607,16 @@ public:
 		NotSupported("DROP SCHEMA");
 	}
 
-	//! Until writes exist, do not send anyone to READ_ONLY false.
-	[[noreturn]] void RefuseWrite() {
-		throw NotImplementedException("this version of the servicenow extension can only read; INSERT, UPDATE and DELETE on '" +
-		                              duckdb_compat::Str(GetName()) +
-		                              "' are not implemented yet (READ_ONLY false does not change that)");
+	//! What a write to `table` needs: the login, the table's schema, and what the ATTACH allows.
+	shared_ptr<WriteTarget> Target(TableCatalogEntry &table) {
+		auto target = make_shared_ptr<WriteTarget>();
+		target->catalog = duckdb_compat::Str(GetName());
+		target->creds = config.creds;
+		target->schema = static_cast<SnTable &>(table).sn;
+		target->writable = config.writable;
+		target->allow_delete = config.allow_delete;
+		target->route = RouteOf(config.write_routes, target->schema.name);
+		return target;
 	}
 
 	SnSchema &Main() {
@@ -561,41 +629,6 @@ public:
 private:
 	AttachConfig config;
 	unique_ptr<SnSchema> main_schema;
-};
-
-// --- Transactions: nothing staged yet (Phase 9 adds the write buffer) --------------------------
-class SnTransaction : public Transaction {
-public:
-	SnTransaction(TransactionManager &manager, ClientContext &context) : Transaction(manager, context) {
-	}
-};
-
-class SnTransactionManager : public TransactionManager {
-public:
-	explicit SnTransactionManager(AttachedDatabase &db) : TransactionManager(db) {
-	}
-	Transaction &StartTransaction(ClientContext &context) override {
-		auto transaction = make_uniq<SnTransaction>(*this, context);
-		auto &result = *transaction;
-		lock_guard<mutex> guard(lock);
-		transactions[result] = std::move(transaction);
-		return result;
-	}
-	ErrorData CommitTransaction(ClientContext &, Transaction &transaction) override {
-		lock_guard<mutex> guard(lock);
-		transactions.erase(transaction);
-		return ErrorData();
-	}
-	void RollbackTransaction(Transaction &transaction) override {
-		lock_guard<mutex> guard(lock);
-		transactions.erase(transaction);
-	}
-	void Checkpoint(ClientContext &, bool) override {
-	}
-
-private:
-	mutex lock;
-	reference_map_t<Transaction, unique_ptr<Transaction>> transactions;
 };
 
 // --- ATTACH ------------------------------------------------------------------------------------
@@ -632,12 +665,13 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 			}
 		} else if (key == "write_routes") {
 			config.write_routes = option.second;
+			Routes(config.write_routes); // an unknown route is an error now, not at the first write
 		} else if (key == "read_only" || key == "readonly" || key == "read_write" || key == "readwrite" ||
 		           key == "access_mode") {
 			explicit_access = true;
 		} else if (!IsDuckOption(key)) {
 			throw BinderException("unknown ATTACH option '" + key +
-			                      "' for TYPE servicenow (known: SECRET, INCLUDE, READ_ONLY)");
+			                      "' for TYPE servicenow (known: SECRET, READ_ONLY, ALLOW_DELETE, INCLUDE, WRITE_ROUTES)");
 		}
 	}
 	if (secret.empty()) {
@@ -661,6 +695,10 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 	}
 	// BR-6: read-only unless the ATTACH says otherwise.
 	config.writable = explicit_access && !db.IsReadOnly();
+	if (config.allow_delete && !config.writable) {
+		throw BinderException("ALLOW_DELETE true needs a writable ATTACH: ATTACH '' AS " + name + " (TYPE servicenow, SECRET " + secret +
+		                      ", READ_ONLY false, ALLOW_DELETE true)");
+	}
 	// One round trip: the instance answers and the credentials work.
 	SnClient client(context, config.creds);
 	client.Get(TablePath("sys_db_object"), {{"sysparm_limit", "1"},
@@ -672,7 +710,7 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 
 unique_ptr<TransactionManager> SnCreateTransactionManager(optional_ptr<StorageExtensionInfo>, AttachedDatabase &db,
                                                          Catalog &) {
-	return make_uniq<SnTransactionManager>(db);
+	return MakeSnTransactionManager(db);
 }
 
 class SnStorageExtension : public StorageExtension {

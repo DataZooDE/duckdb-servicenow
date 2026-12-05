@@ -1,0 +1,132 @@
+# name: test/sql/mock/write_display.test
+# description: references and choices given by what a form shows ({'display': ...}) are resolved by the extension, before anything is sent
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+CREATE MACRO log(method, prefix) AS TABLE SELECT e->>'$.body' AS body, e->'$.args' AS args
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.method' = method AND starts_with(e->>'$.path', prefix);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SET VARIABLE anna = (SELECT sys_id FROM sn.sys_user WHERE name = 'Anna Schmidt');
+
+# a reference by the name of the user, a choice by its label: sent as the sys_id and the value, never as display values
+statement ok
+INSERT INTO snw.incident (short_description, caller_id, urgency, opened_at, correlation_id)
+VALUES ('Scanner in hall 3 is offline', {'display': 'Anna Schmidt'}, {'display': '1 - High'}, TIMESTAMPTZ '2026-12-05 08:30:00+00', 'write_display');
+
+query III
+SELECT body::JSON->>'$.caller_id' = getvariable('anna'), body::JSON->>'$.urgency', args->>'$.sysparm_input_display_value' FROM log('POST', '/api/now/table/incident');
+----
+true	1	false
+
+query IIII
+SELECT caller_id.value = getvariable('anna'), urgency.value, opened_at = TIMESTAMPTZ '2026-12-05 08:30:00+00', (SELECT verification FROM servicenow_last_commit())
+FROM sn.incident WHERE correlation_id = 'write_display';
+----
+true	1	true	matched
+
+# case does not matter, as on a form
+statement ok
+UPDATE snw.incident SET caller_id = {'display': 'anna schmidt'}, urgency = {'display': '3 - low'} WHERE correlation_id = 'write_display';
+
+query II
+SELECT caller_id.display, urgency.value FROM sn.incident WHERE correlation_id = 'write_display';
+----
+Anna Schmidt	3
+
+# one lookup per name and statement
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+UPDATE snw.incident SET caller_id = {'display': 'Anna Schmidt'} WHERE number IN ('INC0010001', 'INC0010002', 'INC0010003');
+
+query I
+SELECT count(*) FROM log('GET', '/api/now/table/sys_user');
+----
+1
+
+# names that do not fit
+statement error
+UPDATE snw.incident SET caller_id = {'display': 'Anna Schmitt'} WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.caller_id: no sys_user has name 'Anna Schmitt' \(caller_id looks up sys_user\.name, ignoring case\); write \{'value': '<sys_id>'\} to name the record.*
+
+statement ok
+INSERT INTO snw.sys_user (name, user_name) VALUES ('Anna Schmidt', 'anna.schmidt2');
+
+statement error
+UPDATE snw.incident SET caller_id = {'display': 'Anna Schmidt'} WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.caller_id: 2 sys_user records have name 'Anna Schmidt'; write \{'value': '<sys_id>'\} to name one.*
+
+# an encoded query cannot be smuggled in by a name
+statement error
+UPDATE snw.incident SET caller_id = {'display': 'x^ORname=Anna Schmidt'} WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.caller_id: the name 'x\^ORname=Anna Schmidt' cannot be looked up \(it holds \^, @ or a line break, or is NULL or javascript:\); write \{'value': '<sys_id>'\}.*
+
+statement error
+UPDATE snw.incident SET urgency = {'display': 'Urgent'} WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.urgency: no choice of incident\.urgency has the label 'Urgent' \(labels: 1 - High, 2 - Medium, 3 - Low\).*
+
+# a list by its sys_ids: only that column is sent, though DuckDB would rewrite an UPDATE of a list into a delete and an insert
+statement ok
+UPDATE snw.incident SET watch_list = {'value': [getvariable('anna')], 'display': NULL, 'link': NULL} WHERE correlation_id = 'write_display';
+
+query II
+SELECT watch_list.value = [getvariable('anna')], (SELECT status FROM servicenow_last_commit()) FROM sn.incident WHERE correlation_id = 'write_display';
+----
+true	applied
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+# a list by display names is refused
+statement error
+UPDATE snw.incident SET watch_list = {'value': NULL, 'display': ['Anna Schmidt'], 'link': NULL} WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.watch_list: a list is written by its sys_ids: give \{'value': \['<sys_id>', \.\.\.\]\}.*
+
+# a plain string for a reference: the advice where the cast reaches the plan
+statement error
+UPDATE snw.incident SET caller_id = opened_by.value WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.caller_id: caller_id is a reference: write \{'value': '<sys_id>'\} or \{'display': '<name>'\}.*
+
+statement error
+INSERT INTO snw.incident (short_description, caller_id) SELECT 'x', sys_id FROM sn.sys_user WHERE name = 'Ben Müller';
+----
+<REGEX>:.*INSERT INTO incident\.caller_id: caller_id is a reference: write \{'value': '<sys_id>'\} or \{'display': '<name>'\}.*
+
+# none of these sent anything
+query I
+SELECT count(*) FROM log('POST', '/api/now/v1/batch');
+----
+0

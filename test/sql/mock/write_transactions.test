@@ -1,0 +1,155 @@
+# name: test/sql/mock/write_transactions.test
+# description: nothing is sent before COMMIT; statement order is kept; ROLLBACK and failed statements send nothing; own changes are not visible before COMMIT
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+CREATE MACRO writes() AS TABLE SELECT e->>'$.method' AS method, e->>'$.path' AS path, e->>'$.body' AS body, (e->>'$.ts')::DOUBLE AS ts
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.method' IN ('POST', 'PATCH', 'DELETE') AND e->>'$.path' LIKE '/api/now/%';
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+# --- BEGIN ... COMMIT: sent at COMMIT, in the order of the statements
+statement ok
+BEGIN;
+
+statement ok
+UPDATE snw.incident SET short_description = 'step 1' WHERE number = 'INC0010001';
+
+statement ok
+INSERT INTO snw.incident (sys_id, short_description, correlation_id) VALUES ('0123456789abcdef0123456789abcdef', 'created in a transaction', 'tx');
+
+statement ok
+UPDATE snw.incident SET short_description = 'step 2' WHERE number = 'INC0010001';
+
+query I
+SELECT count(*) FROM writes();
+----
+0
+
+# own changes are not visible before COMMIT, not even through the writable catalog
+query II
+SELECT (SELECT short_description FROM snw.incident WHERE number = 'INC0010001') <> 'step 1', (SELECT count(*) FROM snw.incident WHERE correlation_id = 'tx');
+----
+true	0
+
+statement ok
+COMMIT;
+
+# the second change of INC0010001 waits for its own batch: the later change always wins
+query II
+SELECT method, regexp_replace(path, '[0-9a-f]{32}', '<id>') FROM writes() ORDER BY ts;
+----
+POST	/api/now/v1/batch
+PATCH	/api/now/table/incident/<id>
+POST	/api/now/table/incident
+POST	/api/now/v1/batch
+PATCH	/api/now/table/incident/<id>
+
+query II
+SELECT short_description, (SELECT short_description FROM sn.incident WHERE sys_id = '0123456789abcdef0123456789abcdef') FROM sn.incident WHERE number = 'INC0010001';
+----
+step 2	created in a transaction
+
+query III
+SELECT list(op ORDER BY seq), list(status ORDER BY seq), count(DISTINCT sys_id) FROM servicenow_last_commit();
+----
+[update, insert, update]	[applied, applied, applied]	2
+
+# --- ROLLBACK sends nothing, and leaves the log of the last COMMIT as it was
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE snw.incident SET short_description = 'never sent' WHERE number = 'INC0010001';
+
+statement ok
+INSERT INTO snw.incident (short_description) VALUES ('never sent');
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM writes();
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM sn.incident WHERE short_description = 'never sent'), (SELECT count(*) FROM servicenow_last_commit());
+----
+0	3
+
+# --- a statement that fails sends nothing: in a transaction, COMMIT then rolls everything back
+statement ok
+BEGIN;
+
+statement ok
+UPDATE snw.incident SET short_description = 'before the error' WHERE number = 'INC0010002';
+
+statement error
+UPDATE snw.incident SET business_duration = CASE WHEN number = 'INC0010004' THEN INTERVAL 1 MONTH ELSE INTERVAL 1 DAY END
+WHERE number IN ('INC0010003', 'INC0010004', 'INC0010005');
+----
+<REGEX>:.*UPDATE incident\.business_duration: an interval with months has no fixed length: give it in days, for example INTERVAL 30 DAY.*
+
+# DuckDB 2.0 turns this COMMIT into a ROLLBACK without a word; 1.5 may say so
+statement maybe
+COMMIT;
+----
+<REGEX>:.*(aborted|rolled back).*
+
+query I
+SELECT count(*) FROM writes();
+----
+0
+
+# in autocommit mode too: rows before the failing one are not sent
+statement error
+UPDATE snw.incident SET business_duration = CASE WHEN number = 'INC0010004' THEN INTERVAL 1 MONTH ELSE INTERVAL 1 DAY END
+WHERE number IN ('INC0010003', 'INC0010004', 'INC0010005');
+----
+<REGEX>:.*an interval with months has no fixed length.*
+
+query I
+SELECT count(*) FROM writes();
+----
+0
+
+query I
+SELECT count(*) FROM sn.incident WHERE short_description = 'before the error';
+----
+0
+
+# --- what a later reader sees: the changes after COMMIT, through either catalog
+statement ok
+UPDATE snw.incident SET business_duration = INTERVAL '2 days 4 hours' WHERE number = 'INC0010003';
+
+query II
+SELECT business_duration, (SELECT verification FROM servicenow_last_commit()) FROM sn.incident WHERE number = 'INC0010003';
+----
+2 days 04:00:00	matched

@@ -1,0 +1,155 @@
+# name: test/sql/mock/write_outcomes.test
+# description: what COMMIT says when ServiceNow rejects, computes, refuses or loses changes, and what servicenow_last_commit() shows
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+CREATE MACRO batches() AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/v1/batch');
+
+# --- a business rule rejects one of three changes; the other two stay applied
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/rules', '[{"table": "incident", "operations": ["update"],
+  "condition": "short_descriptionLIKEforbidden", "message": "Short description contains a forbidden word"}]');
+
+statement error
+UPDATE snw.incident SET short_description = CASE number WHEN 'INC0010002' THEN 'a forbidden word' ELSE 'fine' END
+WHERE number IN ('INC0010001', 'INC0010002', 'INC0010003');
+----
+<REGEX>:.*Failed to commit: ServiceNow rejected 1 of 3 changes; 2 were applied and stay applied \(ServiceNow has no rollback\)\. First rejected: update of incident [0-9a-f]{32}: Operation Failed \(Short description contains a forbidden word\)\. See servicenow_last_commit\(\)\..*
+
+query IIIIII
+SELECT i.number, c.status, c.http_status, c.error_message, c.error_detail, i.short_description = 'fine'
+FROM servicenow_last_commit() c JOIN sn.incident i ON i.sys_id = c.sys_id ORDER BY i.number;
+----
+INC0010001	applied	200	NULL	NULL	true
+INC0010002	rejected	403	Operation Failed	Short description contains a forbidden word	false
+INC0010003	applied	200	NULL	NULL	true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/rules', '[]');
+
+# --- a value the instance computes: applied, and marked as stored differently
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/rules', '[{"table": "incident", "operations": ["update"],
+  "condition": "correlation_id=calc", "set": {"priority": "4"}}]');
+
+statement ok
+UPDATE snw.incident SET priority = {'value': '1'}, correlation_id = 'calc' WHERE number = 'INC0010004';
+
+query IIII
+SELECT status, verification, error_message, error_detail FROM servicenow_last_commit();
+----
+applied	different	ServiceNow stored a different value for priority: a business rule, a calculated field or a field ACL decided	[{"field":"priority","sent":"1","stored":"4"}]
+
+statement ok
+SET servicenow_strict_writes = true;
+
+statement error
+UPDATE snw.incident SET priority = {'value': '1'} WHERE number = 'INC0010004';
+----
+<REGEX>:.*Failed to commit: ServiceNow stored the change differently than sent; it stays applied, do not run it again\. See servicenow_last_commit\(\)\..*
+
+statement ok
+RESET servicenow_strict_writes;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/rules', '[]');
+
+# --- one sub-request answered 429: sent again in the next batch, applied
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident/", "method": "PATCH", "status": 429, "times": 1}]');
+
+statement ok
+UPDATE snw.incident SET short_description = 'after a 429' WHERE number IN ('INC0010005', 'INC0010006');
+
+query III
+SELECT list(status), (SELECT count(*) FROM sn.incident WHERE short_description = 'after a 429'), batches() FROM servicenow_last_commit();
+----
+[applied, applied]	2	2
+
+# --- the batch call is refused: nothing ran, nothing applied
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/v1/batch", "status": 403, "message": "Insufficient rights", "times": 1}]');
+
+statement error
+UPDATE snw.incident SET short_description = 'refused' WHERE number = 'INC0010007';
+----
+<REGEX>:.*Failed to commit: ServiceNow refused the batch request, so nothing was sent: ServiceNow 403 on POST /api/now/v1/batch: Insufficient rights\. 1 change was skipped \(not sent\)\. See servicenow_last_commit\(\)\..*
+
+query III
+SELECT status, http_status, (SELECT count(*) FROM sn.incident WHERE short_description = 'refused') FROM servicenow_last_commit();
+----
+skipped	403	0
+
+# --- the connection drops after the batch ran: INSERTs are read back, the PATCH stays unknown
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/v1/batch", "drop": true, "apply": true, "times": 1}]');
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO snw.incident (sys_id, short_description) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1', 'lost answer 1'), ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2', 'lost answer 2');
+
+statement ok
+UPDATE snw.incident SET short_description = 'lost answer 3' WHERE number = 'INC0010008';
+
+statement error
+COMMIT;
+----
+<REGEX>:.*Failed to commit: The outcome of 1 change is unknown \(connection lost during flush: .*\): check the record before retrying\. Of the others, 2 were applied and stay applied\. See servicenow_last_commit\(\)\..*
+
+query III
+SELECT op, status, error_message LIKE 'connection lost during flush%' || CASE op WHEN 'insert' THEN 'reading the record back showed that it was created' ELSE '' END
+FROM servicenow_last_commit() ORDER BY seq;
+----
+insert	applied	true
+insert	applied	true
+update	unknown	true
+
+query I
+SELECT count(*) FROM sn.incident WHERE short_description LIKE 'lost answer %';
+----
+3
+
+# --- the instance answers 500 for the batch: unknown, and an INSERT that was not created is reported as such
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/v1/batch", "status": 500, "message": "Internal error", "times": 1}]');
+
+statement error
+INSERT INTO snw.incident (short_description) VALUES ('after a 500');
+----
+<REGEX>:.*Failed to commit: ServiceNow rejected 1 of 1 change; none was applied\. First rejected: insert into incident [0-9a-f]{32}: ServiceNow answered 500: Internal error; reading the record back showed that it was not created\..*
+
+# --- several faults later, the next write works as usual
+statement ok
+UPDATE snw.incident SET short_description = 'all well' WHERE number = 'INC0010009';
+
+query II
+SELECT status, verification FROM servicenow_last_commit();
+----
+applied	matched
