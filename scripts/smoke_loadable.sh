@@ -25,6 +25,7 @@ check() { # check <name> <sql> <expected last line>
 }
 check "filtered count" "SELECT count(*) > 0 FROM sn.incident WHERE active AND priority.value = '"'"'1'"'"';" true
 check "join of two ServiceNow tables" "SELECT count(*) = (SELECT count(*) FROM sn.incident) FROM sn.incident i JOIN sn.sys_user u ON i.caller_id.value = u.sys_id;" true
+scripts/stock_ducklake.sh
 check "display values" "SELECT display FROM (SELECT DISTINCT priority.display FROM sn.incident WHERE priority.value = '"'"'1'"'"');" "1 - Critical"
 '
 echo "smoke_loadable: $VERSION ok"

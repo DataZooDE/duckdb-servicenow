@@ -175,8 +175,9 @@ certificate.
 
 - `reconcile_every`: done (default 7 days; NULL turns off only the scheduled comparison, `deletes := 'reconcile'` still compares, an
   unreadable audit still falls back; 0 compares every run; negative refused).
-- DuckLake: `INSTALL ducklake`; a test mirrors into a DuckLake catalog (one snapshot per run, the state tables inside it, no primary key
-  there: the claim alone decides).
+- DuckLake: done. `scripts/stock_ducklake.sh` (stock CLI, run by `smoke_loadable.sh`): two snapshots per run (the claim, then all
+  changes), the state tables inside the lake, a failed run leaves the mirror unchanged. Not a sqllogictest: the officially built
+  ducklake binary crashes in DuckDB's test runner (its own build of DuckDB), not in the stock CLI or the Python client.
 - `sys_audit_delete`: role `duckdb_audit_reader` with one read ACL, granted to `svc_duckdb`; the audit path is then also tested on the
   instance.
 - Currency: a contract test on tagged `alm_asset` records finds the format the Table API takes; then `{'amount': x, 'currency': 'EUR'}`.

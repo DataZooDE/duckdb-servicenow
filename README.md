@@ -254,7 +254,7 @@ SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.
 
 - **The first run loads everything; later runs read what changed** since the last one (`sys_updated_on`, minus an overlap of
   one hour by default, `overlap := INTERVAL ...`), and replace those records by `sys_id`. A run is one transaction on the target
-  (DuckLake: one snapshot) and **commits on its own**, so it is refused inside `BEGIN ... COMMIT`. One run per target at a time;
+  (in DuckLake: one snapshot with all its changes, after a small one that claims the target) and **commits on its own**, so it is refused inside `BEGIN ... COMMIT`. One run per target at a time;
   a target is bound to one instance, user, table, query and field list, and a table that is not a mirror is never taken over.
 - **Deleted records** (`deletes := 'auto'`): from `sys_audit_delete` where the user may read it, otherwise by comparing the
   `sys_id`s of the mirror with the instance (`note` says so; reading `sys_audit_delete` makes runs cheaper). A comparison also

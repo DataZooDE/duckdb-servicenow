@@ -332,6 +332,11 @@ not interruptible) is replaced by a small one in the extension, and the library 
 one persistent secret: the second re-reads the secret on `invalid_grant`, and the README says one refreshing process at a time.
 `reconcile_every := 0` is allowed (compares every run); the review proposed refusing it.
 
+**DuckLake as a mirror target** (tested in the stock CLI, `scripts/stock_ducklake.sh`): HLD amendment, a run is **two** snapshots, the
+claim of the target and then everything the run changed; a failed run leaves the mirror unchanged. The officially built `ducklake`
+binary segfaults inside DuckDB's test runner (in `BindDuckLakeScan`, called from the binder the loadable `servicenow` extension carries
+for its internal connection), but not in the stock CLI or the Python client of the same DuckDB version; so the test runs there.
+
 Found while building `reconcile_every`: every NULL argument of `servicenow_sync` is skipped before it is read, so `reconcile_every :=
 NULL` silently meant the default; and two first runs on one target sometimes ended in DuckDB's raw "write-write conflict" or "duplicate
 key", and a conflict on the keyed `CREATE TABLE` could fall back to a state table without its key. Both fixed test-first.

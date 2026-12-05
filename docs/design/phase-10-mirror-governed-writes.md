@@ -32,7 +32,7 @@ One result row per run: `run_id`, `target`, `mode` (`full | incremental`), `rows
 - It runs SQL on an **internal connection** of the same database: `servicenow_*` settings and `TimeZone` are copied from the caller,
   the caller's interrupt is forwarded (the internal query runs through a pending query that checks it), conversion failures are counted
   into the result row.
-- **One transaction on the target** (DuckLake: one snapshot). Reading the ServiceNow catalog in it is allowed (S-2); the delta lives in a
+- **One transaction on the target** (DuckLake: one snapshot, after the claim's own; measured in Phase 11). Reading the ServiceNow catalog in it is allowed (S-2); the delta lives in a
   temporary table. Any error rolls the whole run back. The result row says whether the run committed.
 - **Concurrent runs:** the state row is claimed first in a short transaction of its own (`run_id`, compare-and-set on a lock column with
   a stale timeout); a second run on the same target fails with "another servicenow_sync of <target> is running since ...".
