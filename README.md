@@ -97,7 +97,7 @@ transferred and filtered in DuckDB.
 | `active`, `NOT active` | `.display` of a dropdown: filter on `.value` |
 | `=`, `IN`, `LIKE 'x%'`, `LIKE '%x%'` on text | `<>`, `<`, `>` on text; ranges and `LIKE` on `.value` |
 | `=`, `IN` on `.value` | durations, joins, `count(*)` |
-| `=`, `IN`, `LIKE` on `.display` of a reference: `caller_id.display = 'Abel Tuter'` | `.display` of a reference to a table with an unusual display field |
+| `=`, `IN`, `LIKE` on `.display` of a reference: `caller_id.display = 'Abel Tuter'` | `.display` of a reference to a table that extends another (`cmdb_ci`, `incident`), unless you may read `display_override` in `sys_dictionary_override` |
 | `IS NULL` | `ORDER BY ... LIMIT` on text: `number` |
 | `ORDER BY ... LIMIT` by an integer or date-time, up to 1,000 rows with `OFFSET` | the same with `NULLS FIRST`, or with a filter DuckDB has to check |
 
