@@ -1,0 +1,433 @@
+#include <catch2/catch_test_macros.hpp>
+#include "sn_flush.hpp"
+#include "yyjson.hpp"
+
+#include <map>
+
+using namespace duckdb::servicenow;
+using namespace duckdb_yyjson;
+
+namespace {
+
+std::string Id(int n) {
+	char buf[40];
+	std::snprintf(buf, sizeof(buf), "%032x", n);
+	return buf;
+}
+
+Change Update(int record, std::vector<WrittenField> fields = {{"state", "2", Check::EXACT}}) {
+	Change c;
+	c.table = "incident";
+	c.op = ChangeOp::UPDATE;
+	c.sys_id = Id(record);
+	c.fields = std::move(fields);
+	return c;
+}
+
+Change Insert(int record, std::vector<std::string> points_to = {}) {
+	Change c;
+	c.table = "incident";
+	c.op = ChangeOp::INSERT;
+	c.sys_id = Id(record);
+	c.fields = {{"short_description", "new", Check::EXACT}};
+	c.points_to = std::move(points_to);
+	return c;
+}
+
+Change Delete(int record) {
+	Change c;
+	c.table = "incident";
+	c.op = ChangeOp::DELETE;
+	c.sys_id = Id(record);
+	return c;
+}
+
+struct Sub {
+	std::string id, method, url, body;
+};
+
+std::vector<Sub> Parse(const std::string &request) {
+	std::vector<Sub> out;
+	auto doc = yyjson_read(request.data(), request.size(), 0);
+	REQUIRE(doc);
+	auto list = yyjson_obj_get(yyjson_doc_get_root(doc), "rest_requests");
+	REQUIRE(yyjson_is_arr(list));
+	size_t i, n;
+	yyjson_val *r;
+	yyjson_arr_foreach(list, i, n, r) {
+		Sub s;
+		s.id = yyjson_get_str(yyjson_obj_get(r, "id"));
+		s.method = yyjson_get_str(yyjson_obj_get(r, "method"));
+		s.url = yyjson_get_str(yyjson_obj_get(r, "url"));
+		auto body = yyjson_obj_get(r, "body");
+		if (body && yyjson_get_len(body)) {
+			REQUIRE(Base64Decode(yyjson_get_str(body), s.body));
+		}
+		out.push_back(s);
+	}
+	yyjson_doc_free(doc);
+	return out;
+}
+
+//! A Batch API answer: id -> (status, body); `unserviced` ids.
+std::string Answer(const std::vector<std::pair<std::string, std::pair<int, std::string>>> &served,
+                   const std::vector<std::string> &unserviced = {}) {
+	std::string s = R"({"batch_request_id":"1","serviced_requests":[)";
+	for (size_t i = 0; i < served.size(); i++) {
+		s += (i ? "," : "") + std::string(R"({"id":")") + served[i].first + R"(","status_code":)" +
+		     std::to_string(served[i].second.first) + R"(,"body":")" + Base64Encode(served[i].second.second) + R"("})";
+	}
+	s += R"(],"unserviced_requests":[)";
+	for (size_t i = 0; i < unserviced.size(); i++) {
+		s += (i ? "," : "") + std::string("\"") + unserviced[i] + "\"";
+	}
+	return s + "]}";
+}
+
+std::string Echo(const std::string &sys_id, const std::string &more = "") {
+	return R"({"result":{"sys_id":")" + sys_id + "\"" + more + "}}";
+}
+
+//! Answers every sub-request of the batch with 200 and the echo of what it sent.
+std::string AllApplied(const std::vector<Sub> &subs, const std::vector<Change> &all, const std::vector<size_t> &batch) {
+	std::vector<std::pair<std::string, std::pair<int, std::string>>> served;
+	for (size_t k = 0; k < subs.size(); k++) {
+		auto &c = all[batch[k]];
+		std::string more;
+		for (auto &f : c.fields) {
+			more += ",\"" + f.name + "\":\"" + f.value + "\"";
+		}
+		served.push_back({subs[k].id, {c.op == ChangeOp::DELETE ? 204 : 200, c.op == ChangeOp::DELETE ? "" : Echo(c.sys_id, more)}});
+	}
+	return Answer(served);
+}
+
+} // namespace
+
+TEST_CASE("base64", "[flush]") {
+	REQUIRE(Base64Encode("") == "");
+	REQUIRE(Base64Encode("f") == "Zg==");
+	REQUIRE(Base64Encode("fo") == "Zm8=");
+	REQUIRE(Base64Encode("foo") == "Zm9v");
+	REQUIRE(Base64Encode("{\"a\":\"\xc3\xa4\"}") == "eyJhIjoiw6QifQ==");
+	std::string out;
+	REQUIRE(Base64Decode("Zm9vYg==", out));
+	REQUIRE(out == "foob");
+	REQUIRE_FALSE(Base64Decode("Zm9v!", out));
+	REQUIRE_FALSE(Base64Decode("Zm9", out));
+}
+
+TEST_CASE("one sub-request per change, with the fields named and nothing else", "[flush]") {
+	std::vector<Change> changes = {Insert(1), Update(2), Delete(3)};
+	changes[0].fields.push_back({"caller_id", "", Check::EXACT});
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {0, 1, 2});
+	auto subs = Parse(request);
+	REQUIRE(subs.size() == 3);
+	REQUIRE(subs[0].method == "POST");
+	REQUIRE(subs[0].url == "/api/now/table/incident?sysparm_fields=sys_id,short_description,caller_id&sysparm_input_display_value=false&sysparm_exclude_reference_link=true");
+	REQUIRE(subs[0].body == R"({"sys_id":")" + Id(1) + R"(","short_description":"new","caller_id":""})");
+	REQUIRE(subs[1].method == "PATCH");
+	REQUIRE(subs[1].url == "/api/now/table/incident/" + Id(2) + "?sysparm_fields=sys_id,state&sysparm_input_display_value=false&sysparm_exclude_reference_link=true");
+	REQUIRE(subs[1].body == R"({"state":"2"})");
+	REQUIRE(subs[2].method == "DELETE");
+	REQUIRE(subs[2].url == "/api/now/table/incident/" + Id(3));
+	REQUIRE(subs[2].body.empty());
+	REQUIRE(subs[0].id != subs[1].id);
+	flush.Answered(batch, AllApplied(subs, changes, batch));
+	REQUIRE_FALSE(flush.Next(batch, request));
+	for (auto &c : flush.Changes()) {
+		REQUIRE(c.status == Outcome::APPLIED);
+	}
+	REQUIRE(flush.Changes()[0].verification == Verification::MATCHED);
+	REQUIRE(flush.Changes()[2].verification == Verification::NONE);
+	REQUIRE(flush.ErrorText(true).empty());
+}
+
+TEST_CASE("a batch is a prefix, cut by size, bytes, the same record, and a child of an INSERT in it", "[flush]") {
+	SECTION("size") {
+		std::vector<Change> changes;
+		for (int i = 0; i < 7; i++) {
+			changes.push_back(Update(i));
+		}
+		FlushLimits limits;
+		limits.batch_size = 3;
+		Flush flush(changes, limits);
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {0, 1, 2});
+		flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {3, 4, 5});
+	}
+	SECTION("bytes, but never an empty batch") {
+		std::vector<Change> changes = {Update(1, {{"description", std::string(3000, 'x'), Check::EXACT}}), Update(2), Update(3)};
+		FlushLimits limits;
+		limits.max_bytes = 2000;
+		Flush flush(changes, limits);
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {0});
+		flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {1, 2});
+	}
+	SECTION("the same record twice") {
+		std::vector<Change> changes = {Update(1), Update(2), Update(1), Update(3)};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {0, 1});
+		flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {2, 3});
+	}
+	SECTION("a child of an INSERT in the batch") {
+		std::vector<Change> changes = {Insert(1), Update(2), Insert(3, {Id(1)}), Update(4, {{"parent", Id(9), Check::EXACT}})};
+		changes[3].points_to = {Id(9)}; // an existing record: no cut
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {0, 1});
+		flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(batch == std::vector<size_t> {2, 3});
+	}
+}
+
+TEST_CASE("a rejected change: its record's later changes and the children of a rejected INSERT are skipped", "[flush]") {
+	std::vector<Change> changes = {Insert(1), Update(2), Update(2), Insert(3, {Id(1)}), Update(4)};
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {0, 1});
+	auto subs = Parse(request);
+	flush.Answered(batch, Answer({{subs[0].id, {403, R"x({"error":{"message":"Operation Failed","detail":"Error during insert of incident (Caller is mandatory)"},"status":"failure"})x"}},
+	                              {subs[1].id, {400, R"({"error":{"message":"Invalid state","detail":null},"status":"failure"})"}}}));
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {4});
+	flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+	REQUIRE_FALSE(flush.Next(batch, request));
+	auto &c = flush.Changes();
+	REQUIRE(c[0].status == Outcome::REJECTED);
+	REQUIRE(c[0].http_status == 403);
+	REQUIRE(c[0].error_message == "Operation Failed");
+	REQUIRE(c[0].error_detail == "Error during insert of incident (Caller is mandatory)");
+	REQUIRE(c[2].status == Outcome::SKIPPED);
+	REQUIRE(c[2].error_message == "not sent: an earlier change of this record was not applied");
+	REQUIRE(c[3].status == Outcome::SKIPPED);
+	REQUIRE(c[3].error_message == "not sent: it points to incident " + Id(1) + ", whose INSERT was not applied");
+	REQUIRE(c[4].status == Outcome::APPLIED);
+	REQUIRE(flush.ErrorText(false) ==
+	        "ServiceNow rejected 2 of 5 changes; 1 was applied and stays applied (ServiceNow has no rollback) and 2 were skipped "
+	        "(not sent). First rejected: insert into incident " + Id(1) +
+	        ": Operation Failed (Error during insert of incident (Caller is mandatory)). See servicenow_last_commit().");
+}
+
+TEST_CASE("the HLD's text when only rejections", "[flush]") {
+	std::vector<Change> changes;
+	for (int i = 0; i < 50; i++) {
+		changes.push_back(Update(i));
+	}
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	auto subs = Parse(request);
+	std::vector<std::pair<std::string, std::pair<int, std::string>>> served;
+	for (size_t k = 0; k < subs.size(); k++) {
+		if (k < 13) {
+			served.push_back({subs[k].id, {403, R"({"error":{"message":"Operation Failed","detail":"Assignment group is mandatory"},"status":"failure"})"}});
+		} else {
+			served.push_back({subs[k].id, {200, Echo(changes[batch[k]].sys_id, R"(,"state":"2")")}});
+		}
+	}
+	flush.Answered(batch, Answer(served));
+	REQUIRE_FALSE(flush.Next(batch, request));
+	REQUIRE(flush.ErrorText(false) == "ServiceNow rejected 13 of 50 changes; 37 were applied and stay applied (ServiceNow has no rollback). "
+	                                  "First rejected: update of incident " + Id(0) +
+	                                  ": Operation Failed (Assignment group is mandatory). See servicenow_last_commit().");
+}
+
+TEST_CASE("not run: 429 and unserviced go back to the head, the batch halves, the re-sends are capped", "[flush]") {
+	std::vector<Change> changes = {Update(1), Update(2), Update(3), Update(1), Update(4)};
+	FlushLimits limits;
+	limits.batch_size = 4;
+	limits.max_resends = 2;
+	Flush flush(changes, limits);
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {0, 1, 2});
+	auto subs = Parse(request);
+	flush.Answered(batch, Answer({{subs[0].id, {429, R"({"error":{"message":"Too many requests"}})"}},
+	                              {subs[1].id, {200, Echo(Id(2), R"(,"state":"2")")}}},
+	                             {subs[2].id}));
+	// the two not run come first, before the second change of record 1; batch size 2 now
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {0, 2});
+	subs = Parse(request);
+	flush.Answered(batch, Answer({{subs[1].id, {200, Echo(Id(3), R"(,"state":"2")")}}}, {subs[0].id}));
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {0});
+	subs = Parse(request);
+	flush.Answered(batch, Answer({}, {subs[0].id}));
+	// three times not run: given up, and record 1's next change follows it
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {4});
+	flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+	REQUIRE_FALSE(flush.Next(batch, request));
+	auto &c = flush.Changes();
+	REQUIRE(c[0].status == Outcome::SKIPPED);
+	REQUIRE(c[0].error_message == "not sent: ServiceNow did not run it in 3 attempts (rate limit or the batch's time limit)");
+	REQUIRE(c[1].status == Outcome::APPLIED);
+	REQUIRE(c[2].status == Outcome::APPLIED);
+	REQUIRE(c[3].status == Outcome::SKIPPED);
+	REQUIRE(c[4].status == Outcome::APPLIED);
+	REQUIRE(flush.ErrorText(false) == "2 of 5 changes were skipped (not sent); 3 were applied and stay applied (ServiceNow has no "
+	                                  "rollback). First skipped: update of incident " + Id(1) + ": not sent: ServiceNow did not run it "
+	                                  "in 3 attempts (rate limit or the batch's time limit). See servicenow_last_commit().");
+}
+
+TEST_CASE("fail-closed: what the answer does not account for is unknown", "[flush]") {
+	std::vector<Change> changes = {Update(1), Update(2), Update(3), Update(4), Insert(5), Update(6)};
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch.size() == 6);
+	auto subs = Parse(request);
+	flush.Answered(batch, Answer({{subs[0].id, {200, Echo(Id(1), R"(,"state":"2")")}},
+	                              {subs[0].id, {200, Echo(Id(1), R"(,"state":"2")")}}, // twice
+	                              {subs[2].id, {200, Echo(Id(3), R"(,"state":"2")")}}, // also unserviced
+	                              {subs[3].id, {500, R"({"error":{"message":"Script error"}})"}},
+	                              {subs[4].id, {201, R"({"result":{}})"}},             // no sys_id echoed
+	                              {"nobody", {200, "{}"}}},
+	                             {subs[2].id}));
+	// subs[1] and subs[5] are missing
+	REQUIRE_FALSE(flush.Next(batch, request));
+	for (auto &c : flush.Changes()) {
+		INFO(c.sys_id);
+		REQUIRE(c.status == Outcome::UNKNOWN);
+	}
+	REQUIRE(flush.Changes()[3].http_status == 500);
+	REQUIRE(flush.Changes()[3].error_message == "ServiceNow answered 500: Script error");
+	REQUIRE(flush.Changes()[1].error_message == "the answer did not account for it");
+	REQUIRE(flush.Changes()[4].error_message == "the answer did not show the record");
+	REQUIRE(flush.Unsettled() == std::vector<size_t> {4});
+}
+
+TEST_CASE("a lost batch call stops the flush; settled by reading back INSERT and DELETE", "[flush]") {
+	std::vector<Change> changes = {Insert(1), Delete(2), Update(3), Update(4), Insert(5)};
+	FlushLimits limits;
+	limits.batch_size = 3;
+	Flush flush(changes, limits);
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	flush.Lost(batch, "connection lost during flush");
+	REQUIRE_FALSE(flush.Next(batch, request));
+	auto &c = flush.Changes();
+	REQUIRE(c[0].status == Outcome::UNKNOWN);
+	REQUIRE(c[2].status == Outcome::UNKNOWN);
+	REQUIRE(c[3].status == Outcome::SKIPPED);
+	REQUIRE(c[3].error_message == "not sent: the flush stopped");
+	REQUIRE(c[4].status == Outcome::SKIPPED);
+	REQUIRE(flush.ErrorText(false) == "The outcome of 3 changes is unknown (connection lost during flush): check the records before "
+	                                  "retrying. Of the others, 2 were skipped (not sent). See servicenow_last_commit().");
+	REQUIRE(flush.Unsettled() == std::vector<size_t> {0, 1});
+	flush.ReadBack(0, true);
+	flush.ReadBack(1, true);
+	REQUIRE(c[0].status == Outcome::APPLIED);
+	REQUIRE(c[0].error_message == "the connection was lost; reading the record back showed that it was created");
+	REQUIRE(c[1].status == Outcome::REJECTED);
+	REQUIRE(c[1].error_message == "the connection was lost; reading the record back showed that it still exists");
+	REQUIRE(flush.ErrorText(false) == "The outcome of 1 change is unknown (connection lost during flush): check the record before "
+	                                  "retrying. Of the others, 1 was applied and stays applied, 1 was rejected and 2 were skipped "
+	                                  "(not sent). See servicenow_last_commit().");
+}
+
+TEST_CASE("a refused batch call ran nothing", "[flush]") {
+	std::vector<Change> changes = {Update(1), Update(2)};
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	flush.Refused(batch, 403, "ServiceNow 403 on POST /api/now/v1/batch: Insufficient rights");
+	REQUIRE_FALSE(flush.Next(batch, request));
+	REQUIRE(flush.Changes()[0].status == Outcome::SKIPPED);
+	REQUIRE(flush.Changes()[0].http_status == 403);
+	REQUIRE(flush.ErrorText(false) == "ServiceNow refused the batch request, so nothing was sent: ServiceNow 403 on POST /api/now/v1/batch: "
+	                                  "Insufficient rights. 2 changes were skipped (not sent). See servicenow_last_commit().");
+}
+
+TEST_CASE("cancelled between batches", "[flush]") {
+	std::vector<Change> changes = {Update(1), Update(2), Update(3)};
+	FlushLimits limits;
+	limits.batch_size = 1;
+	Flush flush(changes, limits);
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+	flush.Cancel();
+	REQUIRE_FALSE(flush.Next(batch, request));
+	REQUIRE(flush.Changes()[1].error_message == "not sent: COMMIT was cancelled");
+	REQUIRE(flush.ErrorText(false) == "COMMIT was cancelled after 1 of 3 changes was applied (ServiceNow has no rollback); 2 were "
+	                                  "skipped (not sent). See servicenow_last_commit().");
+}
+
+TEST_CASE("verification of what the instance stored", "[flush]") {
+	std::vector<Change> changes = {
+	    Update(1, {{"priority", "1", Check::EXACT}, {"impact", "1", Check::EXACT}}),
+	    Update(2, {{"short_description", "x", Check::EXACT}, {"work_notes", "taken over", Check::NONE}}),
+	    Update(3, {{"business_duration", "1970-01-01 02:00:00", Check::EXACT}, {"cost", "2.5", Check::NUMBER}}),
+	    Update(4, {{"short_description", "y", Check::EXACT}})};
+	Flush flush(changes, FlushLimits(), [](const std::string &s) {
+		auto out = s;
+		auto at = out.find("secret");
+		return at == std::string::npos ? out : out.replace(at, 6, "***");
+	});
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	auto subs = Parse(request);
+	flush.Answered(batch, Answer({{subs[0].id, {200, Echo(Id(1), R"(,"priority":"4","impact":"1")")}},
+	                              {subs[1].id, {200, Echo(Id(2), R"(,"short_description":"x","work_notes":"")")}},
+	                              {subs[2].id, {200, Echo(Id(3), R"(,"business_duration":"1970-01-01 02:00:00","cost":"2.50")")}},
+	                              {subs[3].id, {200, Echo(Id(4), R"(,"short_description":"secret")")}}}));
+	auto &c = flush.Changes();
+	REQUIRE(c[0].status == Outcome::APPLIED);
+	REQUIRE(c[0].verification == Verification::DIFFERENT);
+	REQUIRE(c[0].error_message == "ServiceNow stored a different value for priority: a business rule, a calculated field or a field "
+	                              "ACL decided");
+	REQUIRE(c[0].error_detail == R"([{"field":"priority","sent":"1","stored":"4"}])");
+	REQUIRE(c[1].verification == Verification::UNVERIFIABLE);
+	REQUIRE(c[1].error_message.empty());
+	REQUIRE(c[2].verification == Verification::MATCHED);
+	REQUIRE(c[3].verification == Verification::DIFFERENT);
+	REQUIRE(c[3].error_detail == R"([{"field":"short_description","sent":"y","stored":"***"}])");
+	REQUIRE(flush.ErrorText(false).empty());
+	REQUIRE(flush.ErrorText(true) == "ServiceNow stored 2 of 4 changes differently than sent; all 4 stay applied, do not run them "
+	                                 "again. See servicenow_last_commit().");
+}
+
+TEST_CASE("an answer that is not JSON is a lost batch", "[flush]") {
+	std::vector<Change> changes = {Update(1)};
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	flush.Answered(batch, "<html>maintenance</html>");
+	REQUIRE(flush.Changes()[0].status == Outcome::UNKNOWN);
+	REQUIRE(flush.ErrorText(false) == "The outcome of 1 change is unknown (the answer to the batch request was not JSON): check the "
+	                                  "record before retrying. See servicenow_last_commit().");
+}
