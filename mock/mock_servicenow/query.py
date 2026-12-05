@@ -43,7 +43,7 @@ class Compiled:
     order: list[tuple[str, bool]] = field(default_factory=list)  # (column, desc)
 
     def order_sql(self) -> str:
-        parts = [f"{q(c)} {'DESC' if d else 'ASC'} NULLS FIRST" for c, d in self.order]
+        parts = [f"{q(c)} {'DESC NULLS LAST' if d else 'ASC NULLS FIRST'}" for c, d in self.order]
         return ", ".join(parts + ["sys_id"])
 
 
@@ -160,7 +160,8 @@ def _cond_sql(table: str, term: str) -> tuple[str, list[Any]]:
     return sql, params
 
 
-def compile_query(table: str, encoded: str | None) -> Compiled:
+def compile_query(table: str, encoded: str | None, strict: bool = True) -> Compiled:
+    """strict=False: leave out conditions that are not understood, as an instance does."""
     out = Compiled()
     if not encoded:
         return out
@@ -178,11 +179,16 @@ def compile_query(table: str, encoded: str | None) -> Compiled:
                 _, f = _resolve(table, term[len("ORDERBY"):])
                 out.order.append((f.name, False))
                 continue
-            if term.startswith("OR") and clauses:
-                sql, params = _cond_sql(table, term[2:])
+            alternative = term.startswith("OR") and bool(clauses)
+            try:
+                sql, params = _cond_sql(table, term[2:] if alternative else term)
+            except QueryError:
+                if strict:
+                    raise
+                continue
+            if alternative:
                 clauses[-1].append(sql)
             else:
-                sql, params = _cond_sql(table, term)
                 clauses.append([sql])
             out.params.extend(params)
         if clauses:

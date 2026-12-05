@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
 
 namespace duckdb {
 namespace servicenow {
@@ -72,6 +75,15 @@ const char *OpText(PredOp op) {
 	}
 }
 
+//! An int32 as it stands in a cell: no sign, zero or space too many.
+bool IsCanonicalInt(const std::string &v) {
+	try {
+		return v.size() <= 11 && std::to_string(std::stoll(v)) == v && std::stoll(v) >= INT32_MIN && std::stoll(v) <= INT32_MAX;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
 //! How a simple predicate on a column of this kind is pushed.
 Pushed Classify(const Pred &p, const ColumnSpec &c) {
 	// DATE: no contract test has run against an instance yet, so DuckDB re-checks it.
@@ -132,18 +144,35 @@ Pushed Classify(const Pred &p, const ColumnSpec &c) {
 		if (p.member != Member::VALUE) {
 			return Pushed::REFUSED;
 		}
-		return p.op == PredOp::EQ || p.op == PredOp::IN ? Pushed::SUPERSET : Pushed::REFUSED;
+		if (p.op != PredOp::EQ && p.op != PredOp::IN) {
+			return Pushed::REFUSED;
+		}
+		return c.kind == SnKind::CHOICE && c.internal_type == "integer" &&
+		               std::all_of(p.values.begin(), p.values.end(), IsCanonicalInt)
+		           ? Pushed::EXACT
+		           : Pushed::SUPERSET;
 	default:
 		return Pushed::REFUSED;
 	}
 }
 
-Translation Simple(const Pred &p, const TableSchema &schema) {
+Translation Simple(const Pred &p, const TableSchema &schema, const DisplayFieldOf &display_of) {
 	auto c = Find(schema, p.column);
 	if (!c) {
 		return {};
 	}
-	auto pushed = Classify(p, *c);
+	auto field = p.column;
+	const bool display = c->kind == SnKind::REFERENCE && p.member == Member::DISPLAY;
+	Pushed pushed;
+	if (display) { // compare the referenced record's display field: a text like any other
+		auto shown = c->internal_type == "reference" && !c->reference.empty() && display_of ? display_of(c->reference) : "";
+		field += "." + shown;
+		Pred text = p;
+		text.member = Member::NONE;
+		pushed = shown.empty() || p.op == PredOp::IS_NULL ? Pushed::REFUSED : Classify(text, ColumnSpec());
+	} else {
+		pushed = Classify(p, *c);
+	}
 	if (pushed == Pushed::REFUSED) {
 		return {};
 	}
@@ -159,7 +188,7 @@ Translation Simple(const Pred &p, const TableSchema &schema) {
 		}
 		text += (text.empty() ? "" : ",") + v;
 	}
-	return {pushed, p.column + OpText(p.op) + text};
+	return {pushed, field + OpText(p.op) + text, display};
 }
 
 bool IsGroup(const Pred &p) {
@@ -168,41 +197,45 @@ bool IsGroup(const Pred &p) {
 
 } // namespace
 
-Translation Translate(const Pred &p, const TableSchema &schema) {
+Translation Translate(const Pred &p, const TableSchema &schema, const DisplayFieldOf &display_of) {
 	if (p.op == PredOp::AND) {
 		std::vector<Translation> parts;
 		Pushed pushed = p.partial ? Pushed::SUPERSET : Pushed::EXACT;
+		bool optional = false;
 		for (auto &child : p.children) {
-			auto t = Translate(child, schema);
+			auto t = Translate(child, schema, display_of);
 			pushed = Weaker(pushed, t.pushed == Pushed::REFUSED ? Pushed::SUPERSET : t.pushed);
+			optional = optional || t.optional;
 			parts.push_back(std::move(t));
 		}
 		auto query = JoinConjuncts(parts);
 		if (query.empty()) {
 			return {};
 		}
-		return {pushed, query};
+		return {pushed, query, optional};
 	}
 	if (p.op == PredOp::OR) {
 		std::string query;
 		Pushed pushed = Pushed::EXACT;
+		bool optional = false;
 		for (auto &child : p.children) {
 			if (IsGroup(child)) {
 				return {}; // (a AND b) OR c needs ^NQ, which would end the keyset condition's scope
 			}
-			auto t = Simple(child, schema);
+			auto t = Simple(child, schema, display_of);
 			if (t.pushed == Pushed::REFUSED) {
 				return {};
 			}
 			pushed = Weaker(pushed, t.pushed);
+			optional = optional || t.optional;
 			query += (query.empty() ? "" : "^OR") + t.query;
 		}
 		if (query.empty()) {
 			return {};
 		}
-		return {pushed, query};
+		return {pushed, query, optional};
 	}
-	return Simple(p, schema);
+	return Simple(p, schema, display_of);
 }
 
 std::string JoinConjuncts(const std::vector<Translation> &parts) {

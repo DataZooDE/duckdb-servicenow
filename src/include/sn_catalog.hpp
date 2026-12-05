@@ -12,5 +12,8 @@ void RegisterCatalog(ExtensionLoader &loader);
 //! The ServiceNow schema of a table of an attached catalog. Throws if `catalog` is not one.
 TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table);
 
+//! The same for another table of the catalog that `table` belongs to, to make a query faster: false if that does not work.
+bool TryDescribeSibling(ClientContext &context, TableCatalogEntry &table, const string &name, TableSchema &out);
+
 } // namespace servicenow
 } // namespace duckdb

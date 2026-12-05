@@ -94,16 +94,18 @@ transferred and filtered in DuckDB.
 | Sent to the instance | Done in DuckDB |
 |---|---|
 | `=`, `IN`, `BETWEEN` and ranges on numbers and times | casts and functions: `priority.value::INTEGER <= 2` |
-| `active`, `NOT active` | anything on `.display` |
+| `active`, `NOT active` | `.display` of a dropdown: filter on `.value` |
 | `=`, `IN`, `LIKE 'x%'`, `LIKE '%x%'` on text | `<>`, `<`, `>` on text; ranges and `LIKE` on `.value` |
-| `=`, `IN` on `.value` | durations, joins, `count(*)`, `ORDER BY ... LIMIT` |
+| `=`, `IN` on `.value`; also `LIKE` on `.display` of a reference: `caller_id.display = 'Abel Tuter'` | durations, joins, `count(*)`, `ORDER BY ... LIMIT` |
 | `IS NULL` | |
 
 `count(*)` and `ORDER BY ... LIMIT` without a filter read the whole table (`count(*)` only the `sys_id`).
 
 DuckDB re-checks a sent filter wherever the instance may be less strict, for example because it ignores
 case. So the result is the same with and without sending it (`SET servicenow_pushdown = false` to compare),
-with one exception: a value DuckDB cannot parse reads as NULL, but the instance does not call it empty.
+with two exceptions: a value DuckDB cannot parse reads as NULL, but the instance does not call it empty; and where rights hide a
+field in some records, it reads as NULL, but the instance still filters by the stored value. If you may not read a field at all,
+a condition on it is an error (`may not filter`).
 
 ```sql
 EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE 'VPN%';

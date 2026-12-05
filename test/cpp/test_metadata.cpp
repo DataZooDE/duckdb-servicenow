@@ -98,3 +98,17 @@ TEST_CASE("INCLUDE becomes an encoded query where exact; empty means fetch all a
 	REQUIRE(IncludeQuery({"incident", "sc_?eq_item"}).empty());
 	REQUIRE(IncludeQuery({}).empty());
 }
+
+TEST_CASE("the field a reference to this table shows", "[metadata]") {
+	auto of = [](const std::vector<DictRow> &rows) {
+		auto s = BuildTableSchema("t", {"p", "t"}, rows);
+		return s.display_column + "/" + DisplayFilterField(s);
+	};
+	CHECK(of({Row("t", "number", "string", "", true), Row("t", "name", "string")}) == "number/number");
+	CHECK(of({Row("t", "name", "string")}) == "name/name"); // nothing marked: sys_user, cmdb_ci
+	CHECK(of({Row("t", "other", "string")}) == "sys_id/");
+	CHECK(of({Row("t", "name", "translated_text")}) == "name/"); // shown translated, stored otherwise
+	CHECK(of({Row("t", "user", "reference", "sys_user", true)}) == "user/");
+	CHECK(of({Choice(Row("t", "kind", "string", "", true), "1")}) == "kind/"); // shows a label
+	CHECK(of({Row("p", "number", "string", "", true), Row("t", "title", "string", "", true)}) == "title/"); // two
+}

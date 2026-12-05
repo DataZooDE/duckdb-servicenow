@@ -23,8 +23,16 @@
   "A-11.trailing_matches_=": true,
   "A-11.trailing_matches_IN": true,
   "A-11.trailing_matches_LIKE": true,
+  "A-12.empty_is_first_ascending": true,
+  "A-12.empty_is_last_descending": true,
   "A-14.avg_decimals": 4,
+  "A-14.min_of_a_reference_is_the_name": true,
   "A-16.duplicate_sys_id.status": 403,
+  "A-2.case_is_merged": true,
+  "A-2.group_by_impact_active_comes_as": [
+    "active",
+    "impact"
+  ],
   "A-3.unserviced_key_present": true,
   "A-7.has_currency_prefix": false,
   "A-9.=.case_insensitive": true,

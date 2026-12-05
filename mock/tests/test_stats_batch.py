@@ -47,14 +47,14 @@ def test_stats_group_by_with_query_and_having(client):
 
 def test_stats_group_by_reference_with_display(client):
     r = client.get(f"{S}/incident", params={"sysparm_count": "true", "sysparm_group_by": "assignment_group",
-                                            "sysparm_display_value": "true"})
+                                            "sysparm_display_value": "all"})
     g = r.json()["result"][0]["groupby_fields"][0]
     assert g["field"] == "assignment_group" and len(g["value"]) == 32 and g["display_value"]
 
 
 def test_stats_unknown_table_and_field(client):
     assert client.get(f"{S}/nope", params={"sysparm_count": "true"}).status_code == 400
-    assert client.get(f"{S}/incident", params={"sysparm_sum_fields": "nope"}).status_code == 400
+    assert client.get(f"{S}/incident", params={"sysparm_sum_fields": "nope"}).status_code == 403
 
 
 def _b64(obj):

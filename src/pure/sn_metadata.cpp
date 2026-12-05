@@ -60,10 +60,23 @@ TableSchema BuildTableSchema(const std::string &table, const std::vector<std::st
 			s.display_column = c.name;
 		}
 	}
-	if (s.display_column.empty()) {
-		s.display_column = "sys_id";
+	if (s.display_column.empty()) { // an instance falls back to a field called name (sys_user, cmdb_ci)
+		const bool named = std::any_of(s.columns.begin(), s.columns.end(), [](const ColumnSpec &c) { return c.name == "name"; });
+		s.display_column = named ? "name" : "sys_id";
 	}
 	return s;
+}
+
+std::string DisplayFilterField(const TableSchema &schema) {
+	std::string field;
+	size_t marked = 0;
+	for (auto &c : schema.columns) {
+		marked += c.display;
+		if (c.name == schema.display_column && c.kind == SnKind::VARCHAR && c.internal_type == "string") {
+			field = c.name; // other texts are shown translated or formatted
+		}
+	}
+	return marked <= 1 ? field : "";
 }
 
 bool MatchGlob(const std::string &p, const std::string &n) {

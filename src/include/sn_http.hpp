@@ -121,6 +121,14 @@ private:
 	string last_token;
 };
 
+//! HTTP 403.
+class ForbiddenException : public IOException {
+public:
+	ForbiddenException(const string &text, string own_words_p) : IOException(text), own_words(std::move(own_words_p)) {
+	}
+	string own_words; // the instance's, without our advice
+};
+
 class ResultDoc;
 //! GET on the Table API: `doc` holds the rows, or an exception says what the instance sent instead.
 //! An error inside a 2xx answer is a PageTooHeavy if the client reports these.

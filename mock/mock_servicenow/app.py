@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import base64
+import re
 import secrets
 import threading
 import time
@@ -53,6 +54,7 @@ class Control:
     rules: list[dict[str, Any]] = field(default_factory=list)
     acls: list[dict[str, Any]] = field(default_factory=list)
     row_acls: list[dict[str, Any]] = field(default_factory=list)  # {table, hide: encoded query}
+    field_acls: list[dict[str, Any]] = field(default_factory=list)  # {table, field, walk}: hidden, and not allowed in a query
     faults: list[dict[str, Any]] = field(default_factory=list)
     log: list[dict[str, Any]] = field(default_factory=list)
 
@@ -214,6 +216,22 @@ def create_app() -> Flask:
             if store.count(table, f"sys_id = ? AND ({cq.where})", [sys_id, *cq.params]):
                 raise Abort(envelope(403, "Operation Failed", r.get("message", "Rejected by business rule")))
 
+    def check_query_rights(table: str, query: str | None) -> None:
+        """A condition on a field the user may not read is refused as a whole, as on a PDI (also on the field after a dot-walk if
+        the ACL says so: a PDI allows most)."""
+        for a in ctl.field_acls:
+            for term in re.split(r"\^(?:NQ|OR(?!DERBY))?", query or ""):
+                path = re.match(r"(?:ORDERBYDESC|ORDERBY)?([a-z0-9_.]*)", term).group(1)
+                *hops, leaf = path.split(".")
+                direct = not hops and a["table"] in registry.ancestors(table)
+                if leaf == a["field"] and (direct or (hops and a.get("walk"))):
+                    raise Abort(envelope(403, "Insufficient rights to query records",
+                                         "Field(s) present in the query do not have permission to be read"))
+
+    def without_hidden_fields(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        hidden = {a["field"] for a in ctl.field_acls if a["table"] in registry.ancestors(table)}
+        return [{k: v for k, v in r.items() if k not in hidden} for r in rows] if hidden else rows
+
     def visible(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Row-level read ACLs act after the limit: a page can come back short, or empty, mid-table."""
         for a in ctl.row_acls:
@@ -270,22 +288,21 @@ def create_app() -> Flask:
     def table_list(table: str) -> Response:
         check_table(table)
         check_acl(table, "read")
+        check_query_rights(table, request.args.get("sysparm_query"))
         try:
             query = None if g.ignore_query else request.args.get("sysparm_query")
             if g.ignore_upper and query:
                 query = "^".join(t for t in query.split("^") if not t.startswith("sys_id<"))
-            cq = compile_query(table, query)
+            cq = compile_query(table, query, strict())
         except QueryError as e:
-            if strict():
-                return envelope(400, "Invalid query", str(e))
-            cq = compile_query(table, None)
+            return envelope(400, "Invalid query", str(e))
         try:
             limit = min(int(request.args.get("sysparm_limit", ctl.max_limit)), ctl.max_limit)
             offset = int(request.args.get("sysparm_offset", 0))
         except ValueError:
             return envelope(400, "Invalid sysparm_limit or sysparm_offset")
         rows = store.select(table, cq.where, cq.params, cq.order_sql(), limit, offset)
-        shown = renderer(table).render(visible(table, rows))
+        shown = without_hidden_fields(table, renderer(table).render(visible(table, rows)))
         if ctl.fixed_ms or ctl.cell_ms:
             time.sleep((ctl.fixed_ms + ctl.cell_ms * sum(len(r) for r in shown)) / 1000)
         resp = jsonify({"result": shown})
@@ -367,10 +384,16 @@ def create_app() -> Flask:
     def stats_api(table: str) -> Response:
         check_table(table)
         check_acl(table, "read")
+        for a in ctl.acls:
+            if a["table"] in registry.ancestors(table) and "aggregate" in a.get("operations", []):
+                return envelope(403, "Insufficient rights to query records", f"No permission to read and aggregate table '{table}'")
+        check_query_rights(table, request.args.get("sysparm_query"))
         try:
-            return jsonify({"result": stats.run(store, table, request.args)})
+            return jsonify({"result": stats.run(store, table, request.args, strict())})
+        except stats.StatsError as e:
+            return envelope(e.status, e.message, e.detail)
         except QueryError as e:
-            return envelope(400, "Invalid aggregate request", str(e))
+            return envelope(400, "Invalid query", str(e))
 
     # ------------------------------------------------------------ batch api
     @app.post("/api/now/v1/batch")
@@ -464,6 +487,11 @@ def create_app() -> Flask:
     @app.post("/__mock/acls")
     def mock_acls() -> Response:
         ctl.acls = list(request.get_json() or [])
+        return jsonify({"ok": True})
+
+    @app.post("/__mock/field_acls")
+    def mock_field_acls() -> Response:
+        ctl.field_acls = list(request.get_json() or [])
         return jsonify({"ok": True})
 
     @app.post("/__mock/row_acls")

@@ -16,7 +16,13 @@ static TableSchema Schema() {
 	col("sys_id", SnKind::VARCHAR, "GUID");
 	col("short_description", SnKind::VARCHAR, "string");
 	col("priority", SnKind::CHOICE, "integer");
+	col("risk", SnKind::CHOICE, "string");
 	col("caller_id", SnKind::REFERENCE, "reference");
+	s.columns.back().reference = "sys_user";
+	col("parent", SnKind::REFERENCE, "reference");
+	s.columns.back().reference = "task";
+	col("document", SnKind::REFERENCE, "document_id");
+	s.columns.back().reference = "sys_user";
 	col("watch_list", SnKind::LIST, "glide_list");
 	col("sys_mod_count", SnKind::INTEGER, "integer");
 	col("cost", SnKind::DOUBLE, "decimal");
@@ -43,11 +49,16 @@ static Pred Group(PredOp op, std::vector<Pred> children) {
 	return p;
 }
 
-static void Check(const Pred &p, Pushed pushed, const std::string &query) {
-	auto t = Translate(p, Schema());
+static std::string DisplayOf(const std::string &table) {
+	return table == "sys_user" ? "name" : ""; // "": not known, or not plain text
+}
+
+static void Check(const Pred &p, Pushed pushed, const std::string &query, bool optional = false) {
+	auto t = Translate(p, Schema(), DisplayOf);
 	INFO(query);
 	REQUIRE(t.pushed == pushed);
 	REQUIRE(t.query == query);
+	REQUIRE(t.optional == optional);
 }
 
 TEST_CASE("numbers, booleans and date-times compare exactly", "[pushdown]") {
@@ -81,15 +92,46 @@ TEST_CASE("strings: the instance compares case-insensitively (A-9)", "[pushdown]
 TEST_CASE("reference and choice members", "[pushdown]") {
 	Check(P(PredOp::EQ, "caller_id", {"bdd640fb06671ad11c80317fa3b1799d"}, Member::VALUE), Pushed::SUPERSET,
 	      "caller_id=bdd640fb06671ad11c80317fa3b1799d");
-	Check(P(PredOp::IN, "priority", {"1", "2"}, Member::VALUE), Pushed::SUPERSET, "priorityIN1,2");
+	Check(P(PredOp::IN, "risk", {"low", "high"}, Member::VALUE), Pushed::SUPERSET, "riskINlow,high");
 	Check(P(PredOp::IS_NULL, "caller_id", {}), Pushed::SUPERSET, "caller_idISEMPTY");
 	Check(P(PredOp::IS_NOT_NULL, "caller_id", {}), Pushed::SUPERSET, "caller_idISNOTEMPTY");
-	// display needs the referenced table's display field: not yet
-	Check(P(PredOp::EQ, "caller_id", {"Anna Schmidt"}, Member::DISPLAY), Pushed::REFUSED, "");
 	Check(P(PredOp::EQ, "caller_id", {"x"}, Member::LINK), Pushed::REFUSED, "");
 	Check(P(PredOp::LT, "priority", {"2"}, Member::VALUE), Pushed::REFUSED, "");
 	Check(P(PredOp::EQ, "watch_list", {"x"}, Member::VALUE), Pushed::REFUSED, "");
 	Check(P(PredOp::EQ, "caller_id", {"x"}), Pushed::REFUSED, ""); // whole struct
+}
+
+TEST_CASE("a dropdown stored as an integer compares exactly", "[pushdown]") {
+	Check(P(PredOp::EQ, "priority", {"1"}, Member::VALUE), Pushed::EXACT, "priority=1");
+	Check(P(PredOp::EQ, "priority", {"0"}, Member::VALUE), Pushed::EXACT, "priority=0");
+	Check(P(PredOp::EQ, "priority", {"-5"}, Member::VALUE), Pushed::EXACT, "priority=-5");
+	Check(P(PredOp::IN, "priority", {"1", "2147483647"}, Member::VALUE), Pushed::EXACT, "priorityIN1,2147483647");
+	// other ways to write a number: the instance compares numbers, SQL compares the text
+	for (auto v : {"01", "+1", "-0", "1.0", "1 ", "2147483648", "99999999999999999999", "x"}) {
+		INFO(v);
+		CHECK(Translate(P(PredOp::EQ, "priority", {v}, Member::VALUE), Schema()).pushed == Pushed::SUPERSET);
+		CHECK(Translate(P(PredOp::IN, "priority", {"1", v}, Member::VALUE), Schema()).pushed == Pushed::SUPERSET);
+	}
+	Check(P(PredOp::EQ, "risk", {"1"}, Member::VALUE), Pushed::SUPERSET, "risk=1");
+}
+
+TEST_CASE("the display value of a reference is a field of the referenced table", "[pushdown]") {
+	Check(P(PredOp::EQ, "caller_id", {"Anna Schmidt"}, Member::DISPLAY), Pushed::SUPERSET, "caller_id.name=Anna Schmidt", true);
+	Check(P(PredOp::IN, "caller_id", {"A", "B"}, Member::DISPLAY), Pushed::SUPERSET, "caller_id.nameINA,B", true);
+	Check(P(PredOp::STARTSWITH, "caller_id", {"An"}, Member::DISPLAY), Pushed::SUPERSET, "caller_id.nameSTARTSWITHAn", true);
+	Check(P(PredOp::ENDSWITH, "caller_id", {"dt"}, Member::DISPLAY), Pushed::SUPERSET, "caller_id.nameENDSWITHdt", true);
+	Check(P(PredOp::CONTAINS, "caller_id", {"na"}, Member::DISPLAY), Pushed::SUPERSET, "caller_id.nameLIKEna", true);
+	Check(P(PredOp::EQ, "caller_id", {"a^b"}, Member::DISPLAY), Pushed::REFUSED, "");
+	Check(P(PredOp::LT, "caller_id", {"B"}, Member::DISPLAY), Pushed::REFUSED, "");
+	Check(P(PredOp::EQ, "parent", {"INC1"}, Member::DISPLAY), Pushed::REFUSED, "");   // display field not known
+	Check(P(PredOp::EQ, "document", {"x"}, Member::DISPLAY), Pushed::REFUSED, "");    // its table varies by record
+	Check(P(PredOp::EQ, "priority", {"1 - High"}, Member::DISPLAY), Pushed::REFUSED, ""); // a label
+	CHECK(Translate(P(PredOp::EQ, "caller_id", {"x"}, Member::DISPLAY), Schema()).pushed == Pushed::REFUSED);
+	// in a group the whole group is optional
+	auto a = P(PredOp::EQ, "sys_mod_count", {"1"});
+	auto d = P(PredOp::EQ, "caller_id", {"A"}, Member::DISPLAY);
+	Check(Group(PredOp::OR, {a, d}), Pushed::SUPERSET, "sys_mod_count=1^ORcaller_id.name=A", true);
+	Check(Group(PredOp::AND, {a, d}), Pushed::SUPERSET, "sys_mod_count=1^caller_id.name=A", true);
 }
 
 TEST_CASE("never pushed: reserved characters, empty values, unsupported types", "[pushdown]") {

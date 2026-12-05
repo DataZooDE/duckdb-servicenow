@@ -1,0 +1,317 @@
+# name: test/sql/mock/display_filters.test
+# description: WHERE caller_id.display = 'Anna Schmidt' is sent as a condition on the referenced table, and never fails a query
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO sent(tbl) AS (SELECT coalesce(string_agg(DISTINCT e->>'$.args.sysparm_query', ' | '), 'nothing')
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl AND NOT contains(e->>'$.args.sysparm_query', 'sys_id>')); -- first pages
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE TABLE rows AS SELECT number, caller_id, assigned_to, priority FROM sn.incident;
+
+# caller_id.display = 'Anna Schmidt'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display = 'Anna Schmidt') EXCEPT (SELECT number FROM rows WHERE caller_id.display = 'Anna Schmidt'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display = 'Anna Schmidt') = (SELECT count(*) FROM rows WHERE caller_id.display = 'Anna Schmidt');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+caller_id.name=Anna Schmidt^ORDERBYsys_id
+
+# caller_id.display IN ('Anna Schmidt', 'Nobody')
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display IN ('Anna Schmidt', 'Nobody')) EXCEPT (SELECT number FROM rows WHERE caller_id.display IN ('Anna Schmidt', 'Nobody')));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display IN ('Anna Schmidt', 'Nobody')) = (SELECT count(*) FROM rows WHERE caller_id.display IN ('Anna Schmidt', 'Nobody'));
+----
+true
+
+query I
+SELECT sent('incident');
+----
+caller_id.nameINAnna Schmidt,Nobody^ORDERBYsys_id
+
+# caller_id.display LIKE 'Anna%'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display LIKE 'Anna%') EXCEPT (SELECT number FROM rows WHERE caller_id.display LIKE 'Anna%'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display LIKE 'Anna%') = (SELECT count(*) FROM rows WHERE caller_id.display LIKE 'Anna%');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+caller_id.nameSTARTSWITHAnna^ORDERBYsys_id
+
+# caller_id.display LIKE '%Schmidt'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display LIKE '%Schmidt') EXCEPT (SELECT number FROM rows WHERE caller_id.display LIKE '%Schmidt'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display LIKE '%Schmidt') = (SELECT count(*) FROM rows WHERE caller_id.display LIKE '%Schmidt');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+caller_id.nameENDSWITHSchmidt^ORDERBYsys_id
+
+# caller_id.display LIKE '%schmi%'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display LIKE '%schmi%') EXCEPT (SELECT number FROM rows WHERE caller_id.display LIKE '%schmi%'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display LIKE '%schmi%') = (SELECT count(*) FROM rows WHERE caller_id.display LIKE '%schmi%');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+caller_id.nameLIKEschmi^ORDERBYsys_id
+
+# caller_id.display = 'anna schmidt'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display = 'anna schmidt') EXCEPT (SELECT number FROM rows WHERE caller_id.display = 'anna schmidt'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display = 'anna schmidt') = (SELECT count(*) FROM rows WHERE caller_id.display = 'anna schmidt');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+caller_id.name=anna schmidt^ORDERBYsys_id
+
+# caller_id.display = 'Anna Schmidt' OR assigned_to.display = 'Anna Schmidt'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display = 'Anna Schmidt' OR assigned_to.display = 'Anna Schmidt') EXCEPT (SELECT number FROM rows WHERE caller_id.display = 'Anna Schmidt' OR assigned_to.display = 'Anna Schmidt'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display = 'Anna Schmidt' OR assigned_to.display = 'Anna Schmidt') = (SELECT count(*) FROM rows WHERE caller_id.display = 'Anna Schmidt' OR assigned_to.display = 'Anna Schmidt');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+caller_id.name=Anna Schmidt^ORassigned_to.name=Anna Schmidt^ORDERBYsys_id
+
+# priority.display = '1 - Critical'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE priority.display = '1 - Critical') EXCEPT (SELECT number FROM rows WHERE priority.display = '1 - Critical'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE priority.display = '1 - Critical') = (SELECT count(*) FROM rows WHERE priority.display = '1 - Critical');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+ORDERBYsys_id
+
+# caller_id.display <> 'Anna Schmidt'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display <> 'Anna Schmidt') EXCEPT (SELECT number FROM rows WHERE caller_id.display <> 'Anna Schmidt'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display <> 'Anna Schmidt') = (SELECT count(*) FROM rows WHERE caller_id.display <> 'Anna Schmidt');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+ORDERBYsys_id
+
+# caller_id.display IS NULL
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display IS NULL) EXCEPT (SELECT number FROM rows WHERE caller_id.display IS NULL));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display IS NULL) = (SELECT count(*) FROM rows WHERE caller_id.display IS NULL);
+----
+true
+
+query I
+SELECT sent('incident');
+----
+ORDERBYsys_id
+
+# caller_id.display = 'a^b'
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM ((SELECT number FROM sn.incident WHERE caller_id.display = 'a^b') EXCEPT (SELECT number FROM rows WHERE caller_id.display = 'a^b'));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display = 'a^b') = (SELECT count(*) FROM rows WHERE caller_id.display = 'a^b');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+ORDERBYsys_id
+
+# EXPLAIN shows it
+query II
+EXPLAIN SELECT number FROM sn.incident WHERE caller_id.display = 'Anna Schmidt';
+----
+physical_plan	<REGEX>:.*caller_id.name=Anna.*
+
+# the referenced table's columns are read once
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) > 0 FROM sn.incident WHERE assigned_to.display = 'Anna Schmidt';
+----
+true
+
+query II
+SELECT sent('sys_db_object'), sent('sys_dictionary');
+----
+nothing	nothing
+
+# an instance that does not allow the condition gets the query without it
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field_acls', '[{"table": "sys_user", "field": "name", "walk": true}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display = 'Anna Schmidt' AND active) = (SELECT count(*) FROM rows JOIN sn.incident i USING (number) WHERE rows.caller_id.display = 'Anna Schmidt' AND i.active);
+----
+true
+
+query I
+SELECT contains(sent('incident'), 'active=true^ORDERBYsys_id');
+----
+true
+
+# a condition the user wrote on a field they may not read is an error that says so, not an empty result
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field_acls', '[{"table": "task", "field": "opened_at"}]');
+
+statement error
+SELECT count(*) FROM sn.incident WHERE opened_at > TIMESTAMP '2020-01-01';
+----
+Field(s) present in the query do not have permission to be read). The user of secret 'sn' may not filter incident by one of these fields: opened_at>2020-01-01 00:00:00
+
+query I
+SELECT count(opened_at) FROM sn.incident;
+----
+0
+
+# a referenced table the user may not see: the filter stays in DuckDB
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field_acls', '[]');
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "sys_db_object", "hide": "name=sys_user"}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display = 'Anna Schmidt') = (SELECT count(*) FROM rows WHERE caller_id.display = 'Anna Schmidt');
+----
+true
+
+query I
+SELECT sent('incident');
+----
+ORDERBYsys_id

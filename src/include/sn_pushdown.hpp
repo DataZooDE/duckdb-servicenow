@@ -8,6 +8,7 @@
 //   REFUSED   not sent at all.
 #include "sn_metadata.hpp"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -49,9 +50,13 @@ enum class Pushed { REFUSED, SUPERSET, EXACT };
 struct Translation {
 	Pushed pushed = Pushed::REFUSED;
 	std::string query; // empty when refused
+	bool optional = false; // refers to another table's field, which the instance may refuse: the same query without it is right too
 };
 
-Translation Translate(const Pred &pred, const TableSchema &schema);
+//! The field of a referenced table that a reference shows (DisplayFilterField); "" when it cannot be used.
+using DisplayFieldOf = std::function<std::string(const std::string &table)>;
+
+Translation Translate(const Pred &pred, const TableSchema &schema, const DisplayFieldOf &display_of = nullptr);
 
 //! Joins translated conjuncts with '^'; refused ones are skipped.
 std::string JoinConjuncts(const std::vector<Translation> &parts);

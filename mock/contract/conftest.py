@@ -40,10 +40,10 @@ def pytest_terminal_summary(terminalreporter, config):
 def pytest_sessionfinish(session, exitstatus):
     seen = session.config._observed
     target = session.config.getoption("--target")
-    # a partial run (-k, a failure) must not overwrite the reference
-    if seen and exitstatus == 0 and not session.config.option.keyword:
-        OBSERVED.mkdir(exist_ok=True)
-        (OBSERVED / f"{target}.json").write_text(json.dumps(seen, indent=2, sort_keys=True) + "\n")
+    if seen and exitstatus == 0:
+        file = OBSERVED / f"{target}.json"
+        known = json.loads(file.read_text()) if file.exists() else {}  # a run of some tests keeps the rest
+        file.write_text(json.dumps(known | seen, indent=2, sort_keys=True) + "\n")
 
 
 @pytest.fixture(scope="session")

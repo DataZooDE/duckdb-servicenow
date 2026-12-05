@@ -753,6 +753,20 @@ TableSchema DescribeTable(ClientContext &context, const string &catalog, const s
 	return entry->sn;
 }
 
+bool TryDescribeSibling(ClientContext &context, TableCatalogEntry &table, const string &name, TableSchema &out) {
+	try {
+		auto entry = table.ParentSchema().Cast<SnSchema>().Table(context, StringUtil::Lower(name));
+		if (entry) {
+			out = entry->sn;
+		}
+		return entry;
+	} catch (const InterruptException &) {
+		throw;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
 void RegisterCatalog(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	StorageExtension::Register(config, "servicenow", make_shared_ptr<SnStorageExtension>());

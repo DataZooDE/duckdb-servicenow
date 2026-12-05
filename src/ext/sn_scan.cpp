@@ -1,4 +1,5 @@
 #include "sn_scan.hpp"
+#include "sn_catalog.hpp"
 #include "sn_http.hpp"
 #include "sn_meta.hpp"
 #include "sn_page_size.hpp"
@@ -89,7 +90,12 @@ struct ScanBind : public TableFunctionData {
 	bool pushdown = true;
 	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
 	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
+	string optional_query; // narrows the result further where the instance allows it; DuckDB checks these filters in any case
 };
+
+string And(const string &a, const string &b) {
+	return a.empty() || b.empty() ? a + b : a + "^" + b;
+}
 
 //! RAW: sysparm_display_value=false, DISPLAY: true, ALL: all (HLD section 7.1).
 enum class DisplayMode { RAW, DISPLAY, ALL };
@@ -116,6 +122,7 @@ struct ScanState : public GlobalTableFunctionState {
 	}
 
 	vector<idx_t> cols; // schema column per output column; INVALID_INDEX for the row id
+	string query; // the encoded query without the keyset part
 	string fields;
 	DisplayMode mode = DisplayMode::RAW;
 	shared_ptr<ConversionLog> failures;
@@ -308,7 +315,7 @@ void FetchPage(const ScanBind &bind, ScanState &state, Stream &stream, idx_t lim
 	const idx_t page_size = state.page_size;
 	limit = limit == 0 ? page_size : MinValue(limit, page_size);
 	auto path = TablePath(bind.schema.name);
-	QueryParams params = {{"sysparm_query", (bind.pushed_query.empty() ? string() : bind.pushed_query + "^") +
+	QueryParams params = {{"sysparm_query", (state.query.empty() ? string() : state.query + "^") +
 	                                            RangeQuery(stream.range, stream.cursor.last_sys_id) + "ORDERBYsys_id"},
 	                      {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
 	                                                : state.mode == DisplayMode::DISPLAY ? "true"
@@ -376,6 +383,16 @@ void ShareWork(ScanState &state, Stream &stream) {
 	state.ranges.Share(stream.range, rows.size(), from, to, state.streams);
 }
 
+//! The instance refuses a whole query because of one condition on a field the user may not read.
+[[noreturn]] void ExplainForbidden(const ScanBind &bind, const ForbiddenException &e) {
+	if (bind.pushed_query.empty() || !StringUtil::Contains(e.own_words, "present in the query")) {
+		throw e;
+	}
+	throw IOException(e.own_words + ". The user of secret '" + bind.creds.secret_name + "' may not filter " + bind.schema.name +
+	                  " by one of these fields: " + bind.pushed_query +
+	                  ". Ask the administrator for read access to the field, or leave the condition out");
+}
+
 //! Reads the first page and decides from it whether several streams are worth it.
 void Plan(ClientContext &context, const ScanBind &bind, ScanState &state) {
 	state.first = make_uniq<Stream>();
@@ -389,7 +406,20 @@ void Plan(ClientContext &context, const ScanBind &bind, ScanState &state) {
 		state.governor->governor.AddScan(static_cast<uint32_t>(state.announced));
 	}
 	stream.client->ServeScan(state.stop);
-	FetchPage(bind, state, stream, bind.first_page);
+	state.query = And(bind.pushed_query, bind.optional_query);
+	try {
+		FetchPage(bind, state, stream, bind.first_page);
+	} catch (ForbiddenException &e) {
+		if (bind.optional_query.empty()) {
+			ExplainForbidden(bind, e);
+		}
+		state.query = bind.pushed_query;
+		try {
+			FetchPage(bind, state, stream, bind.first_page);
+		} catch (ForbiddenException &again) {
+			ExplainForbidden(bind, again);
+		}
+	}
 	const double ms = stream.client->LastMs();
 	auto &rows = stream.page.rows;
 	if (bind.max_streams < 2 || stream.cursor.done || rows.size() < 2) {
@@ -929,19 +959,23 @@ bool ToPred(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pr
 	return true;
 }
 
-void PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_data,
+void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData *bind_data,
                            vector<unique_ptr<Expression>> &filters) {
 	auto &bind = bind_data->Cast<ScanBind>();
 	if (!bind.pushdown) {
 		return;
 	}
-	vector<Translation> parts;
-	idx_t bytes = UrlEncode(bind.pushed_query).size();
+	auto display_of = [&](const string &table) {
+		TableSchema referenced;
+		return TryDescribeSibling(context, *bind.entry, table, referenced) ? DisplayFilterField(referenced) : string();
+	};
+	vector<Translation> parts, optional;
+	idx_t bytes = UrlEncode(And(bind.pushed_query, bind.optional_query)).size();
 	for (idx_t i = 0; i < filters.size();) {
 		Pred p;
 		Translation t;
 		if (ToPred(*filters[i], get, bind, p)) {
-			t = Translate(p, bind.schema);
+			t = Translate(p, bind.schema, display_of);
 			auto size = UrlEncode(t.query).size() + 3; // and the '^' in front
 			if (bytes + size > kMaxQueryBytes) {
 				t = Translation();
@@ -949,31 +983,30 @@ void PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_
 				bytes += size;
 			}
 		}
-		parts.push_back(t);
+		(t.optional ? optional : parts).push_back(t);
 		if (t.pushed == Pushed::EXACT) {
 			filters.erase(filters.begin() + i); // claimed: the instance applies it exactly
 		} else {
 			i++;
 		}
 	}
-	auto query = JoinConjuncts(parts);
-	if (!query.empty()) {
-		bind.pushed_query += (bind.pushed_query.empty() ? "" : "^") + query;
-	}
+	bind.pushed_query = And(bind.pushed_query, JoinConjuncts(parts));
+	bind.optional_query = And(bind.optional_query, JoinConjuncts(optional));
 }
 
 //! Planning must not cost a request, so this is a guess: a ServiceNow table is not one row (DuckDB's default),
 //! and each condition sent narrows it.
 unique_ptr<NodeStatistics> Cardinality(ClientContext &, const FunctionData *bind_data) {
 	auto &bind = bind_data->Cast<ScanBind>();
-	return make_uniq<NodeStatistics>(bind.pushed_query.empty() ? 100000 : 10000);
+	return make_uniq<NodeStatistics>(And(bind.pushed_query, bind.optional_query).empty() ? 100000 : 10000);
 }
 
 InsertionOrderPreservingMap<string> ToString(TableFunctionToStringInput &input) {
 	InsertionOrderPreservingMap<string> result;
 	auto &bind = input.bind_data->Cast<ScanBind>();
 	result["Table"] = bind.schema.name;
-	result["Encoded Query"] = bind.pushed_query.empty() ? "none (reads the whole table)" : bind.pushed_query;
+	auto query = And(bind.pushed_query, bind.optional_query);
+	result["Encoded Query"] = query.empty() ? "none (reads the whole table)" : query;
 	return result;
 }
 

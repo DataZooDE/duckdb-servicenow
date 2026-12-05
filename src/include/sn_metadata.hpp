@@ -51,6 +51,9 @@ bool operator==(const TableSchema &a, const TableSchema &b);
 TableSchema BuildTableSchema(const std::string &table, const std::vector<std::string> &chain_root_first,
                              const std::vector<DictRow> &rows);
 
+//! The field whose text is what a reference to a record of this table shows; "" when that is not certain.
+std::string DisplayFilterField(const TableSchema &schema);
+
 //! '*' and '?' globs, case-sensitive (table names are lower case).
 bool MatchGlob(const std::string &pattern, const std::string &name);
 

@@ -690,6 +690,10 @@ HttpResponse SnClient::Send(const string &method, const string &path, const Quer
                             const string &json_body) {
 	auto r = SendRaw(method, path, query, json_body, "application/json");
 	auto err = ParseError(r.status, r.status >= 200 && r.status < 300 ? "" : Redact(r.body));
+	if (r.status == 403) {
+		auto text = FormatError(err, method, PathOnly(path));
+		throw ForbiddenException(text + Advice(r.status), text);
+	}
 	if (r.status < 200 || r.status >= 300) {
 		throw IOException(FormatError(err, method, PathOnly(path)) + Advice(r.status));
 	}
