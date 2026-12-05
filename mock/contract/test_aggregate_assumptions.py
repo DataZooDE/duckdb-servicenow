@@ -159,3 +159,12 @@ def test_a_dropdown_is_found_by_the_label_it_shows(client, records):
     rows = client.get("/api/now/table/sys_choice", params={
         "sysparm_query": f"label={shown}", "sysparm_fields": "value", "sysparm_limit": 1000}).json()["result"]
     assert "2" in {r["value"] for r in rows}
+
+
+@pytest.mark.assumption("A-2")
+def test_group_by_a_field_of_the_referenced_record(client, records):
+    user = client.get("/api/now/table/sys_user", params={
+        "sysparm_query": "active=true^ORDERBYname", "sysparm_fields": "sys_id,user_name", "sysparm_limit": 1}).json()["result"][0]
+    records.create(short_description="w", caller_id=user["sys_id"])
+    g = stats(client, records, sysparm_count="true", sysparm_group_by="caller_id.user_name", sysparm_display_value="all")
+    assert (g[0]["groupby_fields"][0]["field"], g[0]["groupby_fields"][0]["value"]) == ("caller_id.user_name", user["user_name"])

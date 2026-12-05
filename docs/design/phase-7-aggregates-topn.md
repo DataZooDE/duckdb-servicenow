@@ -28,7 +28,7 @@ Status: reviewed by the crew (docs/decisions.md, review 7) and changed according
   differ.
 - The label of a choice value is in `sys_choice`, by any of its languages; a value without a row there is shown as itself or as `(2)`.
 
-## 1. `servicenow_aggregate(catalog, table, query, group_by, count, sum, avg, min, max, having)`
+## 1. `servicenow_aggregate(catalog, table, query, group_by, count, sum, avg, min, max)`
 
 One request. Columns: the group fields, `count BIGINT`, then `sum_<f>`, `avg_<f>`, `min_<f>`, `max_<f>` in the order of the arguments.
 
@@ -44,7 +44,8 @@ One request. Columns: the group fields, `count BIGINT`, then `sum_<f>`, `avg_<f>
 | reference | STRUCT with display | refused | refused | refused (it would compare names) |
 | list | refused | refused | refused | refused |
 
-- `count` defaults to true, and `having` is the API's own text (`count^*^>^10`), checked for its four parts.
+- `count` defaults to true. There is no `having` (the HLD has one): DuckDB reserves the word, and all groups come in one answer, so
+  `WHERE count > 10` around the call does the same.
 - Fields may dot-walk (`assigned_to.department`); their type is looked up in the referenced table.
 - Cells are found by field name, never by position.
 - **Unknown fields in `query` are an error**, because the instance would ignore the condition. A pure parser takes the conditions apart

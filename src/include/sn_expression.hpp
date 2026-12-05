@@ -1,5 +1,6 @@
 #pragma once
 // Reading bound expressions whose shape differs between DuckDB 1.5 and 2.0.
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -82,6 +83,15 @@ auto Between(const Expression &e, long) -> decltype(std::declval<const B &>().in
 	}
 	auto &b = e.Cast<B>();
 	return {b.input.get(), b.lower.get(), b.upper.get(), b.lower_inclusive, b.upper_inclusive};
+}
+//! An aggregate with nothing but its arguments: no DISTINCT, FILTER or ORDER BY.
+template <class A>
+auto IsPlain(const A &a, int) -> decltype(a.GetFilter(), bool()) {
+	return !a.IsDistinct() && !a.GetFilter() && !a.GetOrderBys();
+}
+template <class A>
+auto IsPlain(const A &a, long) -> decltype(a.filter, bool()) {
+	return !a.IsDistinct() && !a.filter && !a.order_bys;
 }
 } // namespace compat
 

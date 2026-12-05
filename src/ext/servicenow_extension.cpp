@@ -62,6 +62,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	servicenow::RegisterPing(loader);
 	servicenow::RegisterMockHelper(loader);
 	servicenow::RegisterCatalog(loader);
+	servicenow::RegisterAggregate(loader);
 	servicenow::RegisterOptimizer(loader);
 
 	datazoo::RegisterBannerOption(loader);

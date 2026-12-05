@@ -1,0 +1,218 @@
+# name: test/sql/mock/aggregate.test
+# description: servicenow_aggregate(): one request, typed columns, the same numbers as reading the rows, errors that help
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE MACRO requests(prefix) AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE starts_with(e->>'$.path', prefix));
+
+# counting is one request, whatever the size of the table
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count FROM servicenow_aggregate('sn', 'incident');
+----
+60
+
+query II
+SELECT requests('/api/now/stats/incident'), requests('/api/now/table/incident');
+----
+1	0
+
+# types: the groups are like the columns of the table, sums and averages like DuckDB's
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'active', 'opened_at'],
+  sum := ['sys_mod_count', 'business_duration', 'impact'], avg := ['sys_mod_count', 'business_duration'], min := ['opened_at', 'impact'], max := ['opened_at']));
+----
+priority	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+active	BOOLEAN
+opened_at	TIMESTAMP WITH TIME ZONE
+count	BIGINT
+sum_sys_mod_count	HUGEINT
+sum_business_duration	INTERVAL
+sum_impact	HUGEINT
+avg_sys_mod_count	DOUBLE
+avg_business_duration	INTERVAL
+min_opened_at	TIMESTAMP WITH TIME ZONE
+min_impact	INTEGER
+max_opened_at	TIMESTAMP WITH TIME ZONE
+
+# the same numbers as reading the rows, for several groups at once
+query I
+SELECT count(*) FROM (
+  (SELECT priority.value, priority.display, active, count, sum_sys_mod_count, min_opened_at, max_opened_at
+   FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'active'], sum := ['sys_mod_count'], min := ['opened_at'], max := ['opened_at']))
+  EXCEPT
+  (SELECT priority.value, priority.display, active, count(*), sum(sys_mod_count), min(opened_at), max(opened_at) FROM sn.incident GROUP BY ALL));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'active'])) = (SELECT count(DISTINCT (priority.value, active)) FROM sn.incident);
+----
+true
+
+query II
+SELECT abs(avg_sys_mod_count - (SELECT avg(sys_mod_count) FROM sn.incident)) < 0.0001,
+       sum_business_duration = (SELECT to_seconds(sum(epoch(business_duration))) FROM sn.incident)
+FROM servicenow_aggregate('sn', 'incident', sum := ['business_duration'], avg := ['sys_mod_count']);
+----
+true	true
+
+# money: without the currency, because the API leaves it out
+query III
+SELECT typeof(sum_price), sum_price = (SELECT sum(price.amount) FROM sn.sc_req_item), typeof(avg_price) FROM servicenow_aggregate('sn', 'sc_req_item', sum := ['price'], avg := ['price']);
+----
+DECIMAL(38,4)	true	DOUBLE
+
+# a group of records without a value is NULL, as with GROUP BY
+query I
+SELECT count = (SELECT count(*) FROM sn.incident WHERE assigned_to IS NULL) FROM servicenow_aggregate('sn', 'incident', group_by := ['assigned_to']) WHERE assigned_to IS NULL;
+----
+true
+
+# reference groups carry the name, and a field of the referenced record can be a group
+query I
+SELECT count(*) FROM ((SELECT assignment_group.display, count FROM servicenow_aggregate('sn', 'incident', group_by := ['assignment_group']))
+  EXCEPT (SELECT assignment_group.display, count(*) FROM sn.incident GROUP BY ALL));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT "opened_by.department", count FROM servicenow_aggregate('sn', 'incident', group_by := ['opened_by.department']))
+  EXCEPT (SELECT u.department, count(*) FROM sn.incident i JOIN sn.sys_user u ON u.sys_id = i.opened_by.value GROUP BY ALL));
+----
+0
+
+# the filter is the instance's own query language; filter the groups with WHERE
+query I
+SELECT count = (SELECT count(*) FROM sn.incident WHERE active AND priority.value IN ('1', '2')) FROM servicenow_aggregate('sn', 'incident', query := 'active=true^priorityIN1,2');
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM (SELECT 1 FROM sn.incident GROUP BY priority.value HAVING count(*) > 10))
+FROM servicenow_aggregate('sn', 'incident', group_by := ['priority']) WHERE count > 10;
+----
+true
+
+query I
+SELECT count(*) FROM servicenow_aggregate('sn', 'incident', group_by := ['priority'], query := 'number=NOPE');
+----
+0
+
+query III
+SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'number=NOPE', sum := ['sys_mod_count'], min := ['opened_at']);
+----
+0	NULL	NULL
+
+query I
+SELECT count(*) FROM (DESCRIBE SELECT * FROM servicenow_aggregate('sn', 'incident', count := false, max := ['opened_at']));
+----
+1
+
+# EXPLAIN shows what is asked
+query II
+EXPLAIN SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'active=true');
+----
+physical_plan	<REGEX>:.*active=true.*
+
+# --- errors: an instance would ignore a misspelled condition and count everything
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'actve=true');
+----
+servicenow_aggregate: table incident has no field 'actve' (in query). Did you mean 'active'? ServiceNow would ignore the condition and use all records
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'Priority=1');
+----
+table incident has no field 'Priority' (in query). Did you mean 'priority'?
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'active');
+----
+servicenow_aggregate: 'active' in query has no operator (for example active=true). ServiceNow would ignore it and use all records
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'caller_id.nam=x');
+----
+servicenow_aggregate: table sys_user has no field 'nam' (caller_id.nam in query). Did you mean 'name'?
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'number.x=1');
+----
+servicenow_aggregate: number is not a reference, so number.x in query cannot be read
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', group_by := ['prioritty']);
+----
+servicenow_aggregate: table incident has no field 'prioritty' (in group_by). Did you mean 'priority'?
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', sum := ['short_description']);
+----
+servicenow_aggregate: sum := ['short_description'] is not possible: short_description is not a number (string)
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', max := ['assigned_to']);
+----
+servicenow_aggregate: max := ['assigned_to'] is not possible: ServiceNow would compare the names of assigned_to
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', max := ['number']);
+----
+servicenow_aggregate: max := ['number'] is not possible: number is neither a number nor a time (string)
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', count := false);
+----
+servicenow_aggregate: nothing to compute: leave out count := false, or name fields in sum, avg, min or max
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incidnt');
+----
+ServiceNow table 'incidnt' does not exist
+
+statement error
+SELECT * FROM servicenow_aggregate('memory', 'incident');
+----
+'memory' is not a ServiceNow catalog
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'priority']);
+----
+servicenow_aggregate: priority is named twice in group_by
+
+# some tables may be read but not aggregated
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[{"table": "problem", "operations": ["aggregate"]}]');
+
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'problem');
+----
+Aggregating needs more rights than reading. The same question as SQL on the table (SELECT ..., count(*) FROM sn.problem GROUP BY ...) needs only read access

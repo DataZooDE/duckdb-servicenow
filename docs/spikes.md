@@ -52,11 +52,11 @@ column is a display-only struct (display values of plain columns are formatted f
 
 ## S-4 — OptimizerExtension rewrite for Aggregate API pushdown
 
-**Finding: same API on both versions.**
-`OptimizerExtension` with `optimize_function_t(OptimizerExtensionInput&, unique_ptr<LogicalOperator>&)`
-and `pre_optimize_function_t` is identical on 1.5.6 and 2.0.1. The rule matches
-`LOGICAL_AGGREGATE_AND_GROUP_BY` over a `LOGICAL_GET` of `servicenow_scan` (with filters only
-pushed into the get) and replaces the subtree with a `servicenow_aggregate` get. The registration
-call differs between versions (config `optimizer_extensions` vs. the extension loader), so it goes
-behind a `duckdb-compat` helper.
-**Executable test:** Phase 7.
+**Finding: works on both versions with the same code.** `OptimizerExtension::optimize_function` runs after DuckDB's own optimizers and may
+replace parts of the plan. The rule replaces `LOGICAL_AGGREGATE_AND_GROUP_BY` over a `servicenow_scan` by a `LogicalGet` of
+`servicenow_aggregate` that reuses the group index and returns groups first, then the aggregates in their order; `ColumnBindingReplacer`
+changes the bindings of the aggregates above it. `OptimizerExtension::Register` hides the registration difference, so no compat helper is needed.
+A filter in between means that DuckDB re-checks something: no rewrite.
+**Correction:** "filters only pushed into the get" was not enough. Expressions in a projection, extra arguments, FILTER, DISTINCT, `GROUPING()`
+and repeated groups all look like this plan and must be refused one by one.
+**Executable test:** `test/sql/mock/aggregate_pushdown.test`.

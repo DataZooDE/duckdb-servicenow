@@ -132,7 +132,7 @@ public:
 class ResultDoc;
 //! GET on the Table API: `doc` holds the rows, or an exception says what the instance sent instead.
 //! An error inside a 2xx answer is a PageTooHeavy if the client reports these.
-HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc);
+HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc, bool one_object = false);
 
 //! Plain HTTP call without credentials (used by the loopback-only mock helper).
 HttpResponse PlainHttp(ClientContext &context, const InstanceUrl &instance, const string &method, const string &target,

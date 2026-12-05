@@ -19,6 +19,18 @@ void HintFirstPage(FunctionData &bind_data, idx_t rows);
 //! last) are needed. False if the scan cannot use that.
 bool HintTopRows(FunctionData &bind_data, idx_t column, bool descending, idx_t rows);
 
+//! The table behind a ServiceNow scan, if the instance applies all conditions the scan stands for exactly; `query` is
+//! what it sends. Null for other functions.
+struct ScanSource {
+	const TableSchema *schema = nullptr;
+	const Credentials *creds = nullptr;
+	string catalog, query;
+};
+ScanSource ExactSource(const FunctionData &bind_data);
+
+//! A function whose identity lives in its bind data, which DuckDB does not serialize.
+void ForbidSerialization(TableFunction &fn);
+
 //! servicenow_conversion_failures()
 void RegisterScanFunctions(ExtensionLoader &loader);
 

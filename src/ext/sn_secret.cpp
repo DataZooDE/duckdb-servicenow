@@ -146,6 +146,10 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "Seconds before an attached table's columns are read from the instance again "
 	                          "(0: for every statement; servicenow_refresh_metadata() does it at once).",
 	                          LogicalType::BIGINT, Value::BIGINT(3600), TtlIsNotNegative);
+	config.AddExtensionOption("servicenow_aggregate_pushdown",
+	                          "Let the instance compute count(*), and sum, min and max of integer columns, instead of reading the records. Much "
+	                          "faster, but it also counts records that row-level rules hide from you.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("servicenow_pushdown",
 	                          "Send WHERE conditions to the instance where that cannot lose rows; DuckDB re-checks them where "
 	                          "needed. false: read all rows and filter in DuckDB.",

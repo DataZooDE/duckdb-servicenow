@@ -26,6 +26,7 @@ F Named(F f, const vector<string> &names) {
 }
 
 void RegisterPing(ExtensionLoader &loader);
+void RegisterAggregate(ExtensionLoader &loader);
 void RegisterOptimizer(ExtensionLoader &loader);
 void RegisterMockHelper(ExtensionLoader &loader);
 } // namespace servicenow

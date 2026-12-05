@@ -743,6 +743,10 @@ void RefreshScan(ClientContext &, TableFunctionInput &input, DataChunk &output) 
 
 } // namespace
 
+Credentials CredentialsOf(ClientContext &context, const string &catalog) {
+	return GetSnCatalog(context, catalog).Config().creds;
+}
+
 TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table) {
 	auto &sn = GetSnCatalog(context, catalog);
 	auto entry = sn.Main().Table(context, StringUtil::Lower(table));

@@ -102,3 +102,17 @@ TEST_CASE("glide_list splits on commas, empty is empty", "[types]") {
 	REQUIRE(SplitGlideList("a,b,,c") == std::vector<std::string> {"a", "b", "c"});
 	REQUIRE(SplitGlideList(" a , b ") == std::vector<std::string> {"a", "b"});
 }
+
+TEST_CASE("durations of the Aggregate API", "[types]") {
+	auto seconds = [](const std::string &s) {
+		int64_t out = -1;
+		return ParseStatsDuration(s, out) ? out : -1;
+	};
+	CHECK(seconds("00:00:43") == 43);
+	CHECK(seconds("2063 05:58:43") == 2063LL * 86400 + 5 * 3600 + 58 * 60 + 43);
+	CHECK(seconds("1 23:59:59") == 2 * 86400 - 1);
+	for (auto bad : {"", "43", "x 00:00:01", "1  00:00:01", " 00:00:01", "-1 00:00:01", "00:60:00", "24:00:00", "99999999999999999999 00:00:00", "1970-01-01 00:00:01"}) {
+		INFO(bad);
+		CHECK(seconds(bad) == -1);
+	}
+}

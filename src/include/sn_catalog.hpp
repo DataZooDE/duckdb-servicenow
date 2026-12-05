@@ -9,6 +9,10 @@ namespace servicenow {
 //! ATTACH '<instance>' AS sn (TYPE servicenow, SECRET ..., READ_ONLY, ALLOW_DELETE, INCLUDE, WRITE_ROUTES)
 void RegisterCatalog(ExtensionLoader &loader);
 
+struct Credentials;
+//! The login an instance was attached with. Throws if `catalog` is not one.
+Credentials CredentialsOf(ClientContext &context, const string &catalog);
+
 //! The ServiceNow schema of a table of an attached catalog. Throws if `catalog` is not one.
 TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table);
 

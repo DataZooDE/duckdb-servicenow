@@ -29,7 +29,7 @@ static std::string Str(yyjson_val *v) {
 	return v && yyjson_is_str(v) ? std::string(yyjson_get_str(v), yyjson_get_len(v)) : std::string();
 }
 
-ResultKind ResultDoc::Parse(const std::string &body, std::string &error) {
+ResultKind ResultDoc::Parse(const std::string &body, std::string &error, bool one_object) {
 	rows.clear();
 	error.clear();
 	if (doc) {
@@ -51,6 +51,10 @@ ResultKind ResultDoc::Parse(const std::string &body, std::string &error) {
 		return ResultKind::ERROR_BODY;
 	}
 	auto result = yyjson_obj_get(root, "result");
+	if (one_object && result && yyjson_is_obj(result)) {
+		rows.push_back(result);
+		return ResultKind::OK;
+	}
 	if (!result || !yyjson_is_arr(result)) {
 		return ResultKind::BAD_SHAPE;
 	}

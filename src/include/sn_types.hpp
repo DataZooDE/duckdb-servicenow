@@ -30,6 +30,8 @@ bool ParseGlideDateTime(const std::string &s, int64_t &micros_utc);
 bool ParseGlideDate(const std::string &s, int32_t &days_since_epoch);
 bool ParseGlideTime(const std::string &s, int64_t &micros_of_day);
 bool ParseGlideDuration(const std::string &s, int64_t &seconds);
+//! The Aggregate API writes durations as "[days ]HH:MM:SS".
+bool ParseStatsDuration(const std::string &s, int64_t &seconds);
 bool ParseBoolean(const std::string &s, bool &out);
 
 struct Currency {

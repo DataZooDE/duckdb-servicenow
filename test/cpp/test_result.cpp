@@ -40,3 +40,14 @@ TEST_CASE("moving a document keeps its rows valid", "[result]") {
 	ResultDoc c(std::move(b));
 	CHECK(c.rows.size() == 1);
 }
+
+TEST_CASE("a single object is a row only where it is expected", "[result]") {
+	std::string error;
+	ResultDoc doc;
+	CHECK(doc.Parse(R"({"result":{"stats":{"count":"3"}}})", error) == ResultKind::BAD_SHAPE);
+	CHECK(doc.Parse(R"({"result":{"stats":{"count":"3"}}})", error, true) == ResultKind::OK);
+	CHECK(doc.rows.size() == 1);
+	CHECK(doc.Parse(R"({"result":[]})", error, true) == ResultKind::OK);
+	CHECK(doc.rows.empty());
+	CHECK(doc.Parse(R"({"result":"x"})", error, true) == ResultKind::BAD_SHAPE);
+}

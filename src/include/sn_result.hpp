@@ -28,7 +28,8 @@ public:
 	ResultDoc &operator=(ResultDoc &&other) noexcept;
 
 	//! Replaces the content. On anything but OK there are no rows and `error` holds the instance's text.
-	ResultKind Parse(const std::string &body, std::string &error);
+	//! `one_object`: "result" may also be a single object, which is the one row then.
+	ResultKind Parse(const std::string &body, std::string &error, bool one_object = false);
 
 	std::vector<duckdb_yyjson::yyjson_val *> rows;
 

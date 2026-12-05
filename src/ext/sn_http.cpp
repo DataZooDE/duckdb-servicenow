@@ -711,10 +711,10 @@ HttpResponse SnClient::Get(const string &path, const QueryParams &query) {
 	return Send("GET", path, query, "");
 }
 
-HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc) {
+HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc, bool one_object) {
 	auto r = client.Get(path, query);
 	string error;
-	switch (doc.Parse(r.body, error)) {
+	switch (doc.Parse(r.body, error, one_object)) {
 	case ResultKind::OK:
 		string().swap(r.body); // parsed: not two copies of a page
 		return r;

@@ -92,6 +92,31 @@ copy when the user loses a role, and missed records changed during a load: it no
 deletions, the story runs the same statements, and the README test runs the nightly part again in a new process. Texts for
 401, 403, 429, 5xx, web pages and `CREATE TABLE` say what to do next.
 
+## Phase 7 (2026-12-05)
+
+**Crew review 7, the design** (correctness and pragmatist on Claude, design and usability on Codex: all asked for changes). What it found in the
+note before any code was written:
+
+| Finding | Done |
+|---|---|
+| Top-N: a bound found before the scan may be stale when it is used, and fewer than n rows come back | The first page must prove it; otherwise the normal scan starts over |
+| Top-N: the note's inequality was wrong for ascending order; decimals can tie as DOUBLE | Both directions written out and tested; integers and date-times only |
+| `priority.display = '1 - Critical'` through `sys_choice`: a hidden choice row would lose records | Not built |
+| The aggregate rule would have taken `min(-i)`, `max(x, 3)`, `grouping()`, duplicated groups | Each is a test; the rule takes plain columns only |
+| EXACT for dropdowns: `01`, `-0`, 64-bit literals, empty cells | 32-bit integers in shortest form; empty cells measured |
+| `^OR` splitting turns `^ORDERBYnumber` into a field `DERBYnumber` | Was right in the parser already; a test each |
+| `.display` rules: `document_id`, several display fields, other text types | Refused, with a test each |
+
+Decided against the crew: the optimizer rule stays, because BR-23 is a "must" and it is off by default.
+
+**Changes to the HLD:** no `having` argument (a reserved word in DuckDB; `WHERE` around the call does the same); no `min`/`max` of text and
+references; the optimizer rule leaves out `avg` (rounded by the instance), `count(col)` (the API cannot), text, dropdown and reference
+groups; labels of dropdowns are not sent; no `DECIMAL(p,s)` for `decimal` fields; Top-N on integers and date-times only.
+
+**A field the user may not read:** a condition on it is a 403 for the whole query (measured). The error names the conditions. Where rights hide
+a field only in some records, a pushed condition uses the stored value, so a record can come back whose cell reads as NULL. Documented in the
+README; without it no `LIMIT`, Top-N or count could rely on a filter.
+
 ## Open
 
 

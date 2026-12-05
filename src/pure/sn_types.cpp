@@ -190,6 +190,18 @@ bool ParseGlideDuration(const std::string &s, int64_t &seconds) {
 	return ParseDateTimeSeconds(s, seconds);
 }
 
+bool ParseStatsDuration(const std::string &s, int64_t &seconds) {
+	const auto space = s.find(' ');
+	const auto time = space == std::string::npos ? 0 : space + 1;
+	int days = 0;
+	if (s.size() != time + 8 || (time > 0 && (space == 0 || space > 8 || !Digits(s, 0, space, days))) ||
+	    !ParseTimePart(s, time, seconds)) {
+		return false;
+	}
+	seconds += int64_t(days) * 86400;
+	return true;
+}
+
 bool ParseBoolean(const std::string &s, bool &out) {
 	if (s == "true" || s == "1") {
 		out = true;

@@ -111,7 +111,31 @@ ORDER BY opened_at DESC
 LIMIT 10;
 ```
 
-`count(*)` without a filter reads the `sys_id` of every record.
+### Counts and sums on the instance
+
+`count(*)` without a filter reads the `sys_id` of every record. `servicenow_aggregate` asks the instance instead, in one request:
+
+```sql
+SELECT priority.display, assignment_group.display, count
+FROM servicenow_aggregate('sn', 'incident', query := 'active=true', group_by := ['priority', 'assignment_group'])
+ORDER BY count DESC;
+```
+
+- `query` is an [encoded query](https://www.servicenow.com/docs/csh?topicname=c_EncodedQueryStrings.html&version=latest), as *Copy query* in a
+  ServiceNow list gives it. Field names are checked, because ServiceNow ignores a condition on a field it does not know and counts everything.
+- `sum`, `avg`, `min` and `max` take lists of fields and add columns such as `sum_reassignment_count`. A group can be a field of a referenced
+  record: `caller_id.department`.
+- **The instance also counts records that row-level rules hide from you**, so a number can be higher than `count(*)` on the table. It also needs
+  the right to aggregate the table.
+
+If you may see all records anyway, plain SQL can use the same API. It then answers `count(*)`, and `sum`, `min` and `max` of integers,
+grouped by integer, boolean or time columns:
+
+```sql
+SET servicenow_aggregate_pushdown = true;
+SELECT active, count(*), max(sys_updated_on) FROM sn.incident GROUP BY active;
+RESET servicenow_aggregate_pushdown;
+```
 
 DuckDB re-checks a sent filter wherever the instance may be less strict, for example because it ignores
 case. So the result is the same with and without sending it (`SET servicenow_pushdown = false` to compare),

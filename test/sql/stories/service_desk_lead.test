@@ -1,0 +1,88 @@
+# name: test/sql/stories/service_desk_lead.test
+# description: STORY: a service desk lead looks at the backlog by label, the oldest urgent tickets and one caller's tickets, without loading the table
+# group: [servicenow_stories]
+# Compares ServiceNow answers with the same question asked another way, so it holds on any instance.
+
+require servicenow
+
+require icu
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+# the backlog by priority and group, with the names people use: one request
+statement ok
+CREATE TABLE backlog AS SELECT priority.display AS priority, assignment_group.display AS team, count
+FROM servicenow_aggregate('sn', 'incident', query := 'active=true', group_by := ['priority', 'assignment_group']);
+
+query I
+SELECT count(*) > 1 AND bool_and(priority IS NOT NULL) FROM backlog;
+----
+true
+
+# it agrees with reading the tickets (the instance may also count tickets this user cannot see)
+query I
+SELECT count(*) FROM (SELECT priority.display AS priority, assignment_group.display AS team, count(*) AS n FROM sn.incident WHERE active GROUP BY ALL) t
+LEFT JOIN backlog b ON b.priority = t.priority AND b.team IS NOT DISTINCT FROM t.team WHERE b.count IS NULL OR b.count < t.n;
+----
+0
+
+# a misspelled field is noticed: ServiceNow would count every ticket
+statement error
+SELECT * FROM servicenow_aggregate('sn', 'incident', query := 'actve=true');
+----
+Binder Error: servicenow_aggregate: table incident has no field 'actve' (in query). Did you mean 'active'? ServiceNow would ignore the condition and use all records
+
+# the five oldest open tickets of the two highest priorities
+statement ok
+CREATE TABLE oldest AS SELECT number, opened_at, priority.display AS priority FROM sn.incident
+WHERE active AND priority.value IN ('1', '2') ORDER BY opened_at, number LIMIT 5;
+
+query I
+SELECT (SELECT list(number ORDER BY opened_at, number) FROM oldest) = (SELECT list(number) FROM (
+  SELECT number FROM (SELECT number, opened_at, active, priority FROM sn.incident) WHERE active AND priority.value::INTEGER <= 2 ORDER BY opened_at, number LIMIT 5));
+----
+true
+
+# everything one person reported, by name
+statement ok
+SET VARIABLE caller = (SELECT caller_id.display FROM sn.incident WHERE caller_id.display LIKE '% %' ORDER BY number LIMIT 1);
+
+query I
+SELECT count(*) > 0 AND bool_and(caller_id.display = getvariable('caller')) FROM sn.incident WHERE caller_id.display = getvariable('caller');
+----
+true
+
+query I
+SELECT (SELECT count(*) FROM sn.incident WHERE caller_id.display = getvariable('caller')) = (SELECT count(*) FILTER (caller_id.display = getvariable('caller')) FROM sn.incident);
+----
+true
+
+# quick totals in plain SQL, for a user who may see all tickets
+statement ok
+SET servicenow_aggregate_pushdown = true;
+
+query I
+SELECT count(*) >= (SELECT sum(count) FROM backlog) FROM sn.incident;
+----
+true
+
+query I
+SELECT count(*) > 0 AND max(last_change) <= now() FROM (SELECT active, count(*) AS n, max(sys_updated_on) AS last_change FROM sn.incident GROUP BY active);
+----
+true

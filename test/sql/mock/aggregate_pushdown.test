@@ -1,0 +1,557 @@
+# name: test/sql/mock/aggregate_pushdown.test
+# description: servicenow_aggregate_pushdown: SQL aggregates answered by the instance, with the same result
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET 'sn');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_messy", "rows": 1500, "messy": true}');
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE TABLE copy AS SELECT * FROM sn.u_synth_messy;
+
+statement ok
+CREATE MACRO asked() AS (SELECT count(*) FILTER (e->>'$.path' LIKE '/api/now/stats/%') || ' stats, ' || count(*) FILTER (e->>'$.path' = '/api/now/table/u_synth_messy') || ' pages'
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e));
+
+# off by default: the instance also counts records that rights hide
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM sn.u_synth_messy;
+----
+1500
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SET servicenow_aggregate_pushdown = true;
+
+# answered by the instance: one request instead of all pages (each question is asked twice here)
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(*) FROM sn.u_synth_messy) EXCEPT ALL (SELECT count(*) FROM copy)) UNION ALL ((SELECT count(*) FROM copy) EXCEPT ALL (SELECT count(*) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT sum(u_value), min(u_value), max(u_value), count(*), min(u_ts), max(u_ts) FROM sn.u_synth_messy) EXCEPT ALL (SELECT sum(u_value), min(u_value), max(u_value), count(*), min(u_ts), max(u_ts) FROM copy)) UNION ALL ((SELECT sum(u_value), min(u_value), max(u_value), count(*), min(u_ts), max(u_ts) FROM copy) EXCEPT ALL (SELECT sum(u_value), min(u_value), max(u_value), count(*), min(u_ts), max(u_ts) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_flag, count(*) FROM sn.u_synth_messy GROUP BY u_flag) EXCEPT ALL (SELECT u_flag, count(*) FROM copy GROUP BY u_flag)) UNION ALL ((SELECT u_flag, count(*) FROM copy GROUP BY u_flag) EXCEPT ALL (SELECT u_flag, count(*) FROM sn.u_synth_messy GROUP BY u_flag)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(*), u_value, max(u_ts), u_flag, sum(u_value) FROM sn.u_synth_messy GROUP BY u_flag, u_value) EXCEPT ALL (SELECT count(*), u_value, max(u_ts), u_flag, sum(u_value) FROM copy GROUP BY u_flag, u_value)) UNION ALL ((SELECT count(*), u_value, max(u_ts), u_flag, sum(u_value) FROM copy GROUP BY u_flag, u_value) EXCEPT ALL (SELECT count(*), u_value, max(u_ts), u_flag, sum(u_value) FROM sn.u_synth_messy GROUP BY u_flag, u_value)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_ts, count(*) FROM sn.u_synth_messy WHERE u_value > 0 GROUP BY ALL) EXCEPT ALL (SELECT u_ts, count(*) FROM copy WHERE u_value > 0 GROUP BY ALL)) UNION ALL ((SELECT u_ts, count(*) FROM copy WHERE u_value > 0 GROUP BY ALL) EXCEPT ALL (SELECT u_ts, count(*) FROM sn.u_synth_messy WHERE u_value > 0 GROUP BY ALL)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_value, count(*) AS n FROM sn.u_synth_messy WHERE u_flag GROUP BY u_value HAVING n > 10) EXCEPT ALL (SELECT u_value, count(*) AS n FROM copy WHERE u_flag GROUP BY u_value HAVING n > 10)) UNION ALL ((SELECT u_value, count(*) AS n FROM copy WHERE u_flag GROUP BY u_value HAVING n > 10) EXCEPT ALL (SELECT u_value, count(*) AS n FROM sn.u_synth_messy WHERE u_flag GROUP BY u_value HAVING n > 10)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_value + 1, -count(*) FROM sn.u_synth_messy GROUP BY u_value) EXCEPT ALL (SELECT u_value + 1, -count(*) FROM copy GROUP BY u_value)) UNION ALL ((SELECT u_value + 1, -count(*) FROM copy GROUP BY u_value) EXCEPT ALL (SELECT u_value + 1, -count(*) FROM sn.u_synth_messy GROUP BY u_value)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT max(n) FROM (SELECT u_value, count(*) AS n FROM sn.u_synth_messy GROUP BY u_value)) EXCEPT ALL (SELECT max(n) FROM (SELECT u_value, count(*) AS n FROM copy GROUP BY u_value))) UNION ALL ((SELECT max(n) FROM (SELECT u_value, count(*) AS n FROM copy GROUP BY u_value)) EXCEPT ALL (SELECT max(n) FROM (SELECT u_value, count(*) AS n FROM sn.u_synth_messy GROUP BY u_value))));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT * FROM (SELECT u_value, count(*) AS n FROM sn.u_synth_messy WHERE u_value IS NOT NULL GROUP BY u_value) ORDER BY n DESC, u_value LIMIT 3) EXCEPT ALL (SELECT * FROM (SELECT u_value, count(*) AS n FROM copy WHERE u_value IS NOT NULL GROUP BY u_value) ORDER BY n DESC, u_value LIMIT 3)) UNION ALL ((SELECT * FROM (SELECT u_value, count(*) AS n FROM copy WHERE u_value IS NOT NULL GROUP BY u_value) ORDER BY n DESC, u_value LIMIT 3) EXCEPT ALL (SELECT * FROM (SELECT u_value, count(*) AS n FROM sn.u_synth_messy WHERE u_value IS NOT NULL GROUP BY u_value) ORDER BY n DESC, u_value LIMIT 3)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(*), sum(u_value), min(u_ts) FROM sn.u_synth_messy WHERE u_value = 12345) EXCEPT ALL (SELECT count(*), sum(u_value), min(u_ts) FROM copy WHERE u_value = 12345)) UNION ALL ((SELECT count(*), sum(u_value), min(u_ts) FROM copy WHERE u_value = 12345) EXCEPT ALL (SELECT count(*), sum(u_value), min(u_ts) FROM sn.u_synth_messy WHERE u_value = 12345)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_flag, count(*) FROM sn.u_synth_messy WHERE u_value = 12345 GROUP BY u_flag) EXCEPT ALL (SELECT u_flag, count(*) FROM copy WHERE u_value = 12345 GROUP BY u_flag)) UNION ALL ((SELECT u_flag, count(*) FROM copy WHERE u_value = 12345 GROUP BY u_flag) EXCEPT ALL (SELECT u_flag, count(*) FROM sn.u_synth_messy WHERE u_value = 12345 GROUP BY u_flag)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT b.u_value, n FROM (SELECT u_value, count(*) AS n FROM sn.u_synth_messy GROUP BY u_value) a JOIN (SELECT DISTINCT u_value FROM copy) b ON a.u_value = b.u_value) EXCEPT ALL (SELECT b.u_value, n FROM (SELECT u_value, count(*) AS n FROM copy GROUP BY u_value) a JOIN (SELECT DISTINCT u_value FROM copy) b ON a.u_value = b.u_value)) UNION ALL ((SELECT b.u_value, n FROM (SELECT u_value, count(*) AS n FROM copy GROUP BY u_value) a JOIN (SELECT DISTINCT u_value FROM copy) b ON a.u_value = b.u_value) EXCEPT ALL (SELECT b.u_value, n FROM (SELECT u_value, count(*) AS n FROM sn.u_synth_messy GROUP BY u_value) a JOIN (SELECT DISTINCT u_value FROM copy) b ON a.u_value = b.u_value)));
+----
+0
+
+query I
+SELECT asked();
+----
+2 stats, 0 pages
+
+query I
+SELECT typeof(sum(u_value)) || typeof(min(u_value)) || typeof(count(*)) FROM sn.u_synth_messy;
+----
+HUGEINTINTEGERBIGINT
+
+# not possible on the instance, or not with the same result: DuckDB does these
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT min(-u_value), sum(u_value + 1) FROM sn.u_synth_messy) EXCEPT ALL (SELECT min(-u_value), sum(u_value + 1) FROM copy)) UNION ALL ((SELECT min(-u_value), sum(u_value + 1) FROM copy) EXCEPT ALL (SELECT min(-u_value), sum(u_value + 1) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT max(u_value, 3) FROM sn.u_synth_messy) EXCEPT ALL (SELECT max(u_value, 3) FROM copy)) UNION ALL ((SELECT max(u_value, 3) FROM copy) EXCEPT ALL (SELECT max(u_value, 3) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(u_value) FROM sn.u_synth_messy) EXCEPT ALL (SELECT count(u_value) FROM copy)) UNION ALL ((SELECT count(u_value) FROM copy) EXCEPT ALL (SELECT count(u_value) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT avg(u_value) FROM sn.u_synth_messy) EXCEPT ALL (SELECT avg(u_value) FROM copy)) UNION ALL ((SELECT avg(u_value) FROM copy) EXCEPT ALL (SELECT avg(u_value) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(DISTINCT u_value) FROM sn.u_synth_messy) EXCEPT ALL (SELECT count(DISTINCT u_value) FROM copy)) UNION ALL ((SELECT count(DISTINCT u_value) FROM copy) EXCEPT ALL (SELECT count(DISTINCT u_value) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT sum(DISTINCT u_value) FROM sn.u_synth_messy) EXCEPT ALL (SELECT sum(DISTINCT u_value) FROM copy)) UNION ALL ((SELECT sum(DISTINCT u_value) FROM copy) EXCEPT ALL (SELECT sum(DISTINCT u_value) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(*) FILTER (u_flag) FROM sn.u_synth_messy) EXCEPT ALL (SELECT count(*) FILTER (u_flag) FROM copy)) UNION ALL ((SELECT count(*) FILTER (u_flag) FROM copy) EXCEPT ALL (SELECT count(*) FILTER (u_flag) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT sum(u_value) FILTER (u_flag) FROM sn.u_synth_messy) EXCEPT ALL (SELECT sum(u_value) FILTER (u_flag) FROM copy)) UNION ALL ((SELECT sum(u_value) FILTER (u_flag) FROM copy) EXCEPT ALL (SELECT sum(u_value) FILTER (u_flag) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_name, count(*) FROM sn.u_synth_messy GROUP BY u_name) EXCEPT ALL (SELECT u_name, count(*) FROM copy GROUP BY u_name)) UNION ALL ((SELECT u_name, count(*) FROM copy GROUP BY u_name) EXCEPT ALL (SELECT u_name, count(*) FROM sn.u_synth_messy GROUP BY u_name)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT sum(u_amount), max(u_amount) FROM sn.u_synth_messy) EXCEPT ALL (SELECT sum(u_amount), max(u_amount) FROM copy)) UNION ALL ((SELECT sum(u_amount), max(u_amount) FROM copy) EXCEPT ALL (SELECT sum(u_amount), max(u_amount) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT max(u_name) FROM sn.u_synth_messy) EXCEPT ALL (SELECT max(u_name) FROM copy)) UNION ALL ((SELECT max(u_name) FROM copy) EXCEPT ALL (SELECT max(u_name) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT DISTINCT u_flag FROM sn.u_synth_messy) EXCEPT ALL (SELECT DISTINCT u_flag FROM copy)) UNION ALL ((SELECT DISTINCT u_flag FROM copy) EXCEPT ALL (SELECT DISTINCT u_flag FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_flag, grouping(u_flag), count(*) FROM sn.u_synth_messy GROUP BY u_flag) EXCEPT ALL (SELECT u_flag, grouping(u_flag), count(*) FROM copy GROUP BY u_flag)) UNION ALL ((SELECT u_flag, grouping(u_flag), count(*) FROM copy GROUP BY u_flag) EXCEPT ALL (SELECT u_flag, grouping(u_flag), count(*) FROM sn.u_synth_messy GROUP BY u_flag)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_flag, u_value, count(*) FROM sn.u_synth_messy GROUP BY ROLLUP (u_flag, u_value)) EXCEPT ALL (SELECT u_flag, u_value, count(*) FROM copy GROUP BY ROLLUP (u_flag, u_value))) UNION ALL ((SELECT u_flag, u_value, count(*) FROM copy GROUP BY ROLLUP (u_flag, u_value)) EXCEPT ALL (SELECT u_flag, u_value, count(*) FROM sn.u_synth_messy GROUP BY ROLLUP (u_flag, u_value))));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_flag, count(*) FROM sn.u_synth_messy GROUP BY GROUPING SETS ((u_flag), ())) EXCEPT ALL (SELECT u_flag, count(*) FROM copy GROUP BY GROUPING SETS ((u_flag), ()))) UNION ALL ((SELECT u_flag, count(*) FROM copy GROUP BY GROUPING SETS ((u_flag), ())) EXCEPT ALL (SELECT u_flag, count(*) FROM sn.u_synth_messy GROUP BY GROUPING SETS ((u_flag), ()))));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(*) FROM sn.u_synth_messy WHERE u_name = 'beta') EXCEPT ALL (SELECT count(*) FROM copy WHERE u_name = 'beta')) UNION ALL ((SELECT count(*) FROM copy WHERE u_name = 'beta') EXCEPT ALL (SELECT count(*) FROM sn.u_synth_messy WHERE u_name = 'beta')));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(*) FROM sn.u_synth_messy WHERE abs(u_value) = 2) EXCEPT ALL (SELECT count(*) FROM copy WHERE abs(u_value) = 2)) UNION ALL ((SELECT count(*) FROM copy WHERE abs(u_value) = 2) EXCEPT ALL (SELECT count(*) FROM sn.u_synth_messy WHERE abs(u_value) = 2)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT u_value % 2, count(*) FROM sn.u_synth_messy GROUP BY 1) EXCEPT ALL (SELECT u_value % 2, count(*) FROM copy GROUP BY 1)) UNION ALL ((SELECT u_value % 2, count(*) FROM copy GROUP BY 1) EXCEPT ALL (SELECT u_value % 2, count(*) FROM sn.u_synth_messy GROUP BY 1)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT count(*) FROM (SELECT * FROM sn.u_synth_messy LIMIT 100)) EXCEPT ALL (SELECT count(*) FROM (SELECT * FROM copy LIMIT 100))) UNION ALL ((SELECT count(*) FROM (SELECT * FROM copy LIMIT 100)) EXCEPT ALL (SELECT count(*) FROM (SELECT * FROM sn.u_synth_messy LIMIT 100))));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT sum(u_value), min(sys_id) FROM sn.u_synth_messy) EXCEPT ALL (SELECT sum(u_value), min(sys_id) FROM copy)) UNION ALL ((SELECT sum(u_value), min(sys_id) FROM copy) EXCEPT ALL (SELECT sum(u_value), min(sys_id) FROM sn.u_synth_messy)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (((SELECT any_value(u_flag) FROM sn.u_synth_messy WHERE u_flag) EXCEPT ALL (SELECT any_value(u_flag) FROM copy WHERE u_flag)) UNION ALL ((SELECT any_value(u_flag) FROM copy WHERE u_flag) EXCEPT ALL (SELECT any_value(u_flag) FROM sn.u_synth_messy WHERE u_flag)));
+----
+0
+
+query I
+SELECT starts_with(asked(), '0 stats');
+----
+true
+
+# one scan for two uses
+query I
+WITH t AS MATERIALIZED (SELECT * FROM sn.u_synth_messy) SELECT (SELECT count(*) FROM t) = 1500 AND (SELECT sum(u_value) FROM t) = (SELECT sum(u_value) FROM copy);
+----
+true
+
+# in a view, a prepared statement, and shown by EXPLAIN
+statement ok
+CREATE VIEW v AS SELECT u_flag, count(*) AS n FROM sn.u_synth_messy GROUP BY u_flag;
+
+query I
+SELECT sum(n) FROM v;
+----
+1500
+
+statement ok
+PREPARE p AS SELECT count(*) FROM sn.u_synth_messy WHERE u_value = $1;
+
+query I nosort p3
+EXECUTE p(3);
+----
+
+query I nosort p3
+SELECT count(*) FROM copy WHERE u_value = 3;
+----
+
+query II
+EXPLAIN SELECT u_flag, count(*) FROM sn.u_synth_messy WHERE u_value > 0 GROUP BY u_flag;
+----
+physical_plan	<REGEX>:.*(Servicenow Aggregate|SERVICENOW_AGGREGATE).*u_value>0.*Groups:.*u_flag.*
+
+# records the user may not see are counted: the reason why it is off by default
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "u_synth_messy", "hide": "u_flag=true"}]');
+
+query I
+SELECT count(*) FROM sn.u_synth_messy;
+----
+1500
+
+statement ok
+SET servicenow_aggregate_pushdown = false;
+
+query I
+SELECT count(*) = (SELECT count(*) FROM copy WHERE u_flag IS NOT TRUE) FROM sn.u_synth_messy;
+----
+true
+
+statement ok
+SET servicenow_aggregate_pushdown = true;
+
+# without the right to aggregate, the error names the way out
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[{"table": "u_synth_messy", "operations": ["aggregate"]}]');
+
+statement error
+SELECT count(*) FROM sn.u_synth_messy;
+----
+Aggregating needs more rights than reading. SET servicenow_aggregate_pushdown = false, and DuckDB reads the records and counts them itself
+
+statement ok
+SET servicenow_pushdown = false;
+
+query I
+SELECT count(*) = (SELECT count(*) FROM copy WHERE u_flag IS NOT TRUE) FROM sn.u_synth_messy;
+----
+true

@@ -1,14 +1,20 @@
+#include "sn_aggregate.hpp"
+#include "sn_expression.hpp"
 #include "sn_functions.hpp"
+#include "sn_meta.hpp"
 #include "sn_scan.hpp"
 
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
-#include "sn_expression.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 namespace servicenow {
@@ -100,11 +106,129 @@ bool ToScanColumn(const Expression &e, LogicalOperator &child, LogicalGet *&get,
 	}
 }
 
+//! The column a group or an aggregate reads, if the instance treats it like DuckDB: integers, date-times, and booleans as groups.
+bool StatsField(const Expression &e, LogicalOperator &child, const ScanSource &source, LogicalGet *&get, bool boolean, ColumnSpec &out) {
+	idx_t column = 0;
+	if (!ToScanColumn(e, child, get, column) || column >= source.schema->columns.size()) {
+		return false;
+	}
+	out = source.schema->columns[column];
+	return out.kind == SnKind::INTEGER || out.kind == SnKind::BIGINT || out.kind == SnKind::TIMESTAMP || (boolean && out.kind == SnKind::BOOLEAN);
+}
+
+//! Aggregate -> [projections that pass columns on] -> scan, with every condition applied exactly by the instance, becomes one
+//! request to the Aggregate API. Only what it can represent completely (docs/design/phase-7-aggregates-topn.md, section 2).
+unique_ptr<LogicalOperator> ToStats(ClientContext &context, LogicalAggregate &agg) {
+	if (agg.expressions.empty() || agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty()) {
+		return nullptr;
+	}
+	auto *op = agg.children[0].get();
+	while (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		op = op->children[0].get();
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_GET || !op->Cast<LogicalGet>().bind_data) {
+		return nullptr;
+	}
+	auto source = ExactSource(*op->Cast<LogicalGet>().bind_data);
+	if (!source.schema) {
+		return nullptr;
+	}
+	auto bind = make_uniq<StatsBind>();
+	bind->creds = *source.creds;
+	bind->base_url = ResolveInstance(context, *source.creds).base;
+	bind->catalog = source.catalog;
+	bind->table = source.schema->name;
+	bind->query = source.query;
+	bind->from_sql = true;
+	LogicalGet *get = nullptr;
+	vector<string> names;
+	auto add = [&](StatsKind kind, ColumnSpec field, const LogicalType &type) {
+		names.push_back((kind == StatsKind::GROUP ? "" : "aggregate_" + std::to_string(names.size()) + "_") + field.name);
+		bind->columns.push_back({kind, std::move(field), type});
+	};
+	for (auto &group : agg.groups) {
+		ColumnSpec field;
+		if (!StatsField(*group, *agg.children[0], source, get, true, field) || std::find(names.begin(), names.end(), field.name) != names.end()) {
+			return nullptr;
+		}
+		add(StatsKind::GROUP, field, LogicalTypeOf(field.kind));
+	}
+	for (auto &expression : agg.expressions) {
+		if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			return nullptr;
+		}
+		auto &a = expression->Cast<BoundAggregateExpression>();
+		auto name = compat::FunctionName(a, 0);
+		auto &arguments = compat::Children(a, 0);
+		if (!compat::IsPlain(a, 0)) {
+			return nullptr;
+		}
+		if (name == "count_star" && arguments.empty() && duckdb_compat::ReturnType(a) == LogicalType::BIGINT) {
+			add(StatsKind::COUNT, ColumnSpec(), LogicalType::BIGINT);
+			continue;
+		}
+		ColumnSpec field;
+		auto kind = name == "sum" ? StatsKind::SUM : name == "min" ? StatsKind::MIN : StatsKind::MAX;
+		LogicalType type;
+		string reason;
+		if ((name != "sum" && name != "min" && name != "max") || arguments.size() != 1 ||
+		    !StatsField(*arguments[0], *agg.children[0], source, get, false, field) || !StatsType(kind, field, type, reason) ||
+		    type != duckdb_compat::ReturnType(a)) {
+			return nullptr;
+		}
+		add(kind, field, type);
+	}
+	vector<LogicalType> types;
+	decltype(LogicalGet::names) column_names;
+	for (idx_t i = 0; i < names.size(); i++) {
+		types.push_back(bind->columns[i].type);
+		column_names.push_back(decltype(LogicalGet::names)::value_type(names[i]));
+	}
+	auto fn = StatsFunction();
+	ForbidSerialization(fn);
+	// the index of the groups, which come first: only the aggregates get new bindings
+	auto stats = make_uniq<LogicalGet>(agg.group_index, decltype(LogicalGet::function)(fn), std::move(bind), types, column_names);
+	for (idx_t i = 0; i < names.size(); i++) {
+		stats->AddColumnId(i);
+	}
+	stats->ResolveOperatorTypes();
+	return std::move(stats);
+}
+
+//! Replaces the aggregates below `node`; the new bindings are left to the caller, who knows the whole plan.
+void AggregatesToStats(ClientContext &context, unique_ptr<LogicalOperator> &node, ColumnBindingReplacer &replacer) {
+	for (auto &child : node->children) {
+		AggregatesToStats(context, child, replacer);
+	}
+	if (node->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	auto stats = ToStats(context, node->Cast<LogicalAggregate>());
+	if (!stats) {
+		return;
+	}
+	auto before = node->GetColumnBindings(), after = stats->GetColumnBindings();
+	for (idx_t i = 0; i < before.size(); i++) {
+		if (!(before[i] == after[i])) {
+			replacer.replacement_bindings.emplace_back(before[i], after[i]);
+		}
+	}
+	node = std::move(stats);
+}
+
 } // namespace
 
 void RegisterOptimizer(ExtensionLoader &loader) {
 	OptimizerExtension extension;
-	extension.optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) {
+	extension.optimize_function = [](OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+		Value on;
+		if (duckdb_compat::TryGetContextSetting(input.context, "servicenow_aggregate_pushdown", on) && !on.IsNull() && BooleanValue::Get(on)) {
+			ColumnBindingReplacer replacer;
+			AggregatesToStats(input.context, plan, replacer);
+			if (!replacer.replacement_bindings.empty()) {
+				replacer.VisitOperator(*plan);
+			}
+		}
 		Hints(*plan);
 	};
 	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), std::move(extension));
