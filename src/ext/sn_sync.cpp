@@ -2,7 +2,10 @@
 // (docs/design/phase-10-mirror-governed-writes.md §1). One run = SQL on an internal connection, one transaction on the target.
 #include "sn_sync.hpp"
 
+#include "sn_catalog.hpp"
+#include "sn_encode.hpp"
 #include "sn_functions.hpp"
+#include "sn_secret.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -203,6 +206,135 @@ string Join(const vector<string> &list, const string &sep) {
 	return out;
 }
 
+Value Minus(const Value &ts, interval_t span_p) {
+	const int64_t span = span_p.micros + (span_p.days + int64_t(span_p.months) * 30) * Interval::MICROS_PER_DAY;
+	return Value::TIMESTAMPTZ(timestamp_tz_t(ts.GetValue<timestamp_tz_t>().value - span));
+}
+
+//! 'a','b',... in chunks that fit an encoded query.
+vector<string> IdLists(const vector<Value> &ids, size_t per) {
+	vector<string> out;
+	string cur;
+	size_t n = 0;
+	for (auto &id : ids) {
+		cur += (n ? "," : "") + id.ToString();
+		if (++n == per) {
+			out.push_back(cur);
+			cur.clear();
+			n = 0;
+		}
+	}
+	if (n) {
+		out.push_back(cur);
+	}
+	return out;
+}
+
+vector<Value> Column(const std::vector<std::vector<Value>> &rows) {
+	vector<Value> out;
+	for (auto &r : rows) {
+		out.push_back(r[0]);
+	}
+	return out;
+}
+
+//! Deleted records (§1.3): proven by the audit where the user can read it, otherwise by comparing ids with the source.
+void Deletes(Internal &sql, ClientContext &context, const SyncBind &b, const string &target, const string &source, const string &list,
+             const Value &started_at, Value &audit_cursor, Value &last_reconcile, RunResult &out) {
+	if (b.deletes == "none") {
+		out.deletes_by = "none";
+		return;
+	}
+	const auto secret = CredentialsOf(context, b.catalog).secret_name;
+	bool compare = b.deletes == "reconcile";
+	if (!compare) {
+		const auto from = audit_cursor.IsNull() ? started_at : Minus(audit_cursor, b.overlap);
+		string from_text;
+		{
+			string error;
+			EncodeGlideDateTime(from.GetValue<timestamp_tz_t>().value, from_text, error);
+		}
+		const auto counted = sql.One("SELECT map_extract(headers, 'x-total-count')[1] FROM servicenow_request(" + Literal(b.catalog) +
+		                             ", 'GET', '/api/now/table/sys_audit_delete', params := MAP {'sysparm_query': " +
+		                             Literal("sys_created_on>=" + from_text) +
+		                             ", 'sysparm_limit': '1', 'sysparm_fields': 'sys_id'})");
+		const int64_t total = counted.IsNull() ? 0 : std::stoll(counted.ToString());
+		sql.Run("CREATE OR REPLACE TEMP TABLE _sn_audit AS SELECT documentkey AS sys_id, sys_created_on FROM " + Quote(b.catalog) +
+		        ".main.sys_audit_delete WHERE sys_created_on >= " + from.ToSQLString());
+		const auto visible = sql.One("SELECT count(*) FROM _sn_audit").GetValue<int64_t>();
+		if (visible < total) {
+			const auto counts = "(" + std::to_string(total) + " deleted records counted, " + std::to_string(visible) + " visible)";
+			if (b.deletes == "audit") {
+				SyncError("the deleted records in sys_audit_delete are hidden from the user of secret '" + secret + "' " + counts +
+				          "; deletes := 'auto' compares the mirror with the instance instead, or ask for read access to "
+				          "sys_audit_delete");
+			}
+			out.note = "sys_audit_delete is hidden from the user of secret '" + secret + "' " + counts +
+			           ": compared the mirror with the instance instead; read access to sys_audit_delete makes runs cheaper";
+			compare = true;
+		} else {
+			out.deletes_by = "audit";
+			// proven deletes, not read again in this run, and not back under the same sys_id
+			auto candidates = Column(sql.Run("SELECT sys_id FROM " + target + " WHERE sys_id IN (SELECT sys_id FROM _sn_audit EXCEPT "
+			                                 "SELECT sys_id FROM _sn_delta)"));
+			vector<Value> gone;
+			for (auto &ids : IdLists(candidates, 100)) {
+				std::set<string> back;
+				for (auto &v : Column(sql.Run("SELECT sys_id FROM servicenow_query(" + Literal(b.catalog) + ", " + Literal(b.table) +
+				                              ", " + Literal("sys_idIN" + ids) + ")"))) {
+					back.insert(v.ToString());
+				}
+				for (auto &id : StringUtil::Split(ids, ',')) {
+					if (!back.count(id)) {
+						gone.push_back(Value(id));
+					}
+				}
+			}
+			for (auto &ids : IdLists(gone, 500)) {
+				string in;
+				for (auto &id : StringUtil::Split(ids, ',')) {
+					in += (in.empty() ? "" : ", ") + Literal(id);
+				}
+				sql.Run("DELETE FROM " + target + " WHERE sys_id IN (" + in + ")");
+			}
+			out.deleted = static_cast<int64_t>(gone.size());
+			auto newest = sql.One("SELECT max(sys_created_on) FROM _sn_audit");
+			if (!newest.IsNull()) {
+				audit_cursor = newest;
+			} else if (audit_cursor.IsNull()) {
+				audit_cursor = started_at;
+			}
+			// the audit can miss deletes (tables without delete audit, cleanup jobs): compare once a week anyway
+			const auto week = interval_t {0, 7, 0};
+			compare = last_reconcile.IsNull() || Minus(started_at, week) > last_reconcile;
+			if (!compare) {
+				return;
+			}
+		}
+	}
+	// a complete id scan of the source, compared both ways
+	out.deletes_by = "reconcile";
+	sql.Run("CREATE OR REPLACE TEMP TABLE _sn_ids AS SELECT sys_id FROM " + source);
+	const auto size = sql.One("SELECT count(*) FROM " + target).GetValue<int64_t>();
+	sql.Run("CREATE OR REPLACE TEMP TABLE _sn_remove AS SELECT sys_id FROM " + target + " EXCEPT SELECT sys_id FROM _sn_ids");
+	const auto remove = sql.One("SELECT count(*) FROM _sn_remove").GetValue<int64_t>();
+	const int64_t limit = b.max_delete >= 0 ? b.max_delete : std::max<int64_t>((size * 5 + 99) / 100, 100);
+	if (remove > limit) {
+		SyncError("this run would remove " + std::to_string(remove) + " of " + std::to_string(size) + " records of " + b.target_text +
+		          " (deleted in ServiceNow, or no longer visible to the user of secret '" + secret + "'); max_delete allows " +
+		          std::to_string(limit) + ". Check the user's access, or allow it: max_delete := " + std::to_string(remove));
+	}
+	sql.Run("DELETE FROM " + target + " WHERE sys_id IN (SELECT sys_id FROM _sn_remove)");
+	out.deleted += remove;
+	auto missing = Column(sql.Run("SELECT sys_id FROM _sn_ids EXCEPT SELECT sys_id FROM " + target));
+	for (auto &ids : IdLists(missing, 100)) {
+		sql.Run("INSERT INTO " + target + " BY NAME SELECT " + list + " FROM servicenow_query(" + Literal(b.catalog) + ", " +
+		        Literal(b.table) + ", " + Literal("sys_idIN" + ids) + ")");
+	}
+	out.restored = static_cast<int64_t>(missing.size());
+	last_reconcile = started_at;
+}
+
 //! One run; throws on any error after rolling back.
 RunResult Sync(ClientContext &context, const SyncBind &b) {
 	RunResult out;
@@ -249,9 +381,10 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	string fields_text = "[" + Join(b.fields, ", ") + "]";
 
 	// state: one row per target, for one table, query and field list
-	auto state = sql.Run("SELECT \"table\", query, fields, watermark, generation FROM " + meta + ".sync_state WHERE target = " +
+	auto state = sql.Run("SELECT \"table\", query, fields, watermark, generation, audit_cursor, last_reconcile FROM " + meta +
+	                     ".sync_state WHERE target = " +
 	                     Literal(b.target_text));
-	Value watermark(LogicalType::TIMESTAMP_TZ);
+	Value watermark(LogicalType::TIMESTAMP_TZ), audit_cursor(LogicalType::TIMESTAMP_TZ), last_reconcile(LogicalType::TIMESTAMP_TZ);
 	int32_t generation = 1;
 	if (!state.empty() && !b.full) {
 		auto table = state[0][0].ToString(), query = state[0][1].ToString(), fields = state[0][2].ToString();
@@ -265,6 +398,8 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		}
 		watermark = state[0][3];
 		generation = state[0][4].GetValue<int32_t>();
+		audit_cursor = state[0][5];
+		last_reconcile = state[0][6];
 	} else if (!state.empty()) {
 		generation = state[0][4].GetValue<int32_t>() + 1;
 	}
@@ -320,6 +455,21 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		sql.Run("DELETE FROM " + target + " USING _sn_delta WHERE " + target + ".sys_id = _sn_delta.sys_id");
 		sql.Run("INSERT INTO " + target + " BY NAME SELECT " + list + " FROM _sn_delta");
 
+		if (out.mode == "incremental") {
+			// records updated in the window that the query no longer matches
+			if (!b.query.empty()) {
+				sql.Run("CREATE OR REPLACE TEMP TABLE _sn_window AS SELECT sys_id FROM " + source_table + where);
+				out.left_query = sql.One("SELECT count(*) FROM " + target + " WHERE sys_id IN (SELECT sys_id FROM _sn_window EXCEPT "
+				                         "SELECT sys_id FROM _sn_delta)")
+				                     .GetValue<int64_t>();
+				sql.Run("DELETE FROM " + target + " WHERE sys_id IN (SELECT sys_id FROM _sn_window EXCEPT SELECT sys_id FROM _sn_delta)");
+			}
+			Deletes(sql, context, b, target, source, list, started_at, audit_cursor, last_reconcile, out);
+		} else {
+			audit_cursor = started_at; // a full load needs no deletes; the audit is read from here on
+			last_reconcile = started_at;
+		}
+
 		// the new watermark: the newest record read, never lower than before
 		auto newest = sql.One("SELECT max(sys_updated_on) FROM " + target);
 		if (!newest.IsNull() && (watermark.IsNull() || newest > watermark)) {
@@ -329,7 +479,7 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		sql.Run("DELETE FROM " + meta + ".sync_state WHERE target = " + Literal(b.target_text));
 		sql.Run("INSERT INTO " + meta + ".sync_state VALUES (" + Literal(b.target_text) + ", NULL, " + Literal(b.table) + ", " +
 		        Literal(b.query) + ", " + Literal(fields_text) + ", " + std::to_string(generation) + ", " +
-		        watermark.ToSQLString() + ", NULL, NULL, NULL, NULL)");
+		        watermark.ToSQLString() + ", " + audit_cursor.ToSQLString() + ", " + last_reconcile.ToSQLString() + ", NULL, NULL)");
 		const auto finished_at = Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::GetCurrentTimestamp()));
 		sql.Run("INSERT INTO " + meta + ".sync_runs VALUES (" + Literal(out.run_id) + ", " + Literal(b.target_text) + ", " +
 		        started_at.ToSQLString() + ", " + finished_at.ToSQLString() + ", " + Literal(out.mode) + ", true, " +

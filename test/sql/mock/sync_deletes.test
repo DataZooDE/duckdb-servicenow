@@ -1,0 +1,128 @@
+# name: test/sql/mock/sync_deletes.test
+# description: servicenow_sync removes deleted records (audit, or a comparison when the audit is hidden), records that left the query, and fetches records that are missing
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+statement ok
+INSERT INTO snd.incident (short_description, correlation_id) SELECT 'mirrored ' || i, 'sync_deletes' FROM range(6) t(i);
+
+statement ok
+CREATE MACRO run(mode) AS TABLE SELECT * FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident',
+  query := 'correlation_id=sync_deletes', fields := ['short_description', 'correlation_id'], deletes := mode);
+
+query II
+SELECT mode, inserted FROM run('auto');
+----
+full	6
+
+statement ok
+CREATE MACRO same() AS (SELECT count(*) FROM (
+  (SELECT sys_id, short_description FROM sn.incident WHERE correlation_id = 'sync_deletes' EXCEPT SELECT sys_id, short_description FROM lake.main.incident)
+  UNION ALL
+  (SELECT sys_id, short_description FROM lake.main.incident EXCEPT SELECT sys_id, short_description FROM sn.incident WHERE correlation_id = 'sync_deletes')));
+
+# one deleted, one moved out of the query: the audit finds the first, the window scan the second
+statement ok
+DELETE FROM snd.incident WHERE short_description = 'mirrored 0';
+
+statement ok
+UPDATE snd.incident SET correlation_id = 'elsewhere' WHERE short_description = 'mirrored 1';
+
+query IIII
+SELECT deleted, left_query, deletes_by, note FROM run('auto');
+----
+1	1	audit	NULL
+
+query I
+SELECT same();
+----
+0
+
+# the audit hidden from the user: auto compares instead, and says so
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "sys_audit_delete", "hide": "sys_idISNOTEMPTY"}]');
+
+statement ok
+DELETE FROM snd.incident WHERE short_description = 'mirrored 2';
+
+query III
+SELECT deleted, deletes_by, note LIKE '%sys_audit_delete%hidden%' FROM run('auto');
+----
+1	reconcile	true
+
+query I
+SELECT same();
+----
+0
+
+statement ok
+DELETE FROM snd.incident WHERE short_description = 'mirrored 3';
+
+statement error
+SELECT * FROM run('audit');
+----
+<REGEX>:.*servicenow_sync: the deleted records in sys_audit_delete are hidden from the user of secret 'sn'.*deletes := 'auto'.*
+
+# a record lost from the mirror comes back; the comparison is two-way
+statement ok
+DELETE FROM lake.main.incident WHERE short_description = 'mirrored 4';
+
+# (inside the overlap it is simply read again; older ones are fetched by the comparison)
+query III
+SELECT deleted, inserted + restored, deletes_by FROM run('reconcile');
+----
+1	1	reconcile
+
+query I
+SELECT same();
+----
+0
+
+# the guard: more removals than allowed are refused, and the run changes nothing
+statement ok
+DELETE FROM snd.incident WHERE short_description IN ('mirrored 4', 'mirrored 5');
+
+statement error
+SELECT * FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_deletes',
+  fields := ['short_description', 'correlation_id'], deletes := 'reconcile', max_delete := 1);
+----
+<REGEX>:.*servicenow_sync: this run would remove 2 of 2 records of lake\.main\.incident \(deleted in ServiceNow, or no longer visible to the user of secret 'sn'\); max_delete allows 1\. Check the user's access, or allow it: max_delete := 2.*
+
+query I
+SELECT count(*) FROM lake.main.incident;
+----
+2
+
+query I
+SELECT deleted FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_deletes',
+  fields := ['short_description', 'correlation_id'], deletes := 'reconcile', max_delete := 2);
+----
+2
+
+query I
+SELECT same();
+----
+0
