@@ -1,0 +1,74 @@
+# name: test/sql/pdi/aggregate.test
+# description: the instance's counts, sums, averages and extremes are the ones DuckDB computes from the records
+# group: [servicenow_pdi]
+
+require servicenow
+
+require icu
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE TABLE inc AS SELECT * FROM sn.incident;
+
+query IIIIII
+SELECT count = (SELECT count(*) FROM inc), sum_reassignment_count = (SELECT sum(reassignment_count) FROM inc),
+       abs(avg_reassignment_count - (SELECT avg(reassignment_count) FROM inc)) < 0.0001, min_opened_at = (SELECT min(opened_at) FROM inc),
+       max_closed_at = (SELECT max(closed_at) FROM inc), sum_impact = (SELECT sum(impact.value::INTEGER) FROM inc)
+FROM servicenow_aggregate('sn', 'incident', sum := ['reassignment_count', 'impact'], avg := ['reassignment_count'], min := ['opened_at'], max := ['closed_at']);
+----
+true	true	true	true	true	true
+
+query III
+SELECT epoch(sum_calendar_duration) = (SELECT sum(epoch(calendar_duration)) FROM inc), epoch(min_calendar_duration) = (SELECT min(epoch(calendar_duration)) FROM inc),
+       abs(epoch(avg_calendar_duration) - (SELECT avg(epoch(calendar_duration)) FROM inc)) <= 1
+FROM servicenow_aggregate('sn', 'incident', sum := ['calendar_duration'], min := ['calendar_duration'], avg := ['calendar_duration']);
+----
+true	true	true
+
+# groups of every kind, also without a value
+query I
+SELECT count(*) FROM ((SELECT priority.value, active, assigned_to.value, assigned_to.display, count FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'active', 'assigned_to']))
+  EXCEPT ALL (SELECT priority.value, active, assigned_to.value, assigned_to.display, count(*) FROM inc GROUP BY ALL));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT "caller_id.user_name", count FROM servicenow_aggregate('sn', 'incident', group_by := ['caller_id.user_name']))
+  EXCEPT ALL (SELECT u.user_name, count(*) FROM inc LEFT JOIN sn.sys_user u ON u.sys_id = caller_id.value GROUP BY ALL));
+----
+0
+
+# money
+query II
+SELECT count >= (SELECT count(*) FROM sn.alm_asset), abs(sum_cost - (SELECT sum(cost.amount) FROM sn.alm_asset)) < 0.01 FROM servicenow_aggregate('sn', 'alm_asset', sum := ['cost']);
+----
+true	true
+
+# plain SQL through the same API
+statement ok
+SET servicenow_aggregate_pushdown = true;
+
+query I
+SELECT count(*) FROM ((SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM sn.incident GROUP BY ALL)
+  EXCEPT ALL (SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM inc GROUP BY ALL));
+----
+0
+
+query II
+EXPLAIN SELECT active, count(*) FROM sn.incident GROUP BY active;
+----
+physical_plan	<REGEX>:.*(Servicenow Aggregate|SERVICENOW_AGGREGATE).*
