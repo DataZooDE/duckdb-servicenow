@@ -23,7 +23,12 @@ std::vector<std::string> QueryGroups(const std::string &encoded);
 //! Without ORDERBY, ORDERBYDESC and GROUPBY: they say how a list shows the records, not which.
 std::string WithoutOrdering(const std::string &encoded);
 
-//! `encoded` AND `conditions`: an encoded query has no brackets, so the conditions go into every group.
+//! Without empty terms, EQ and a leading NQ, which change nothing on an instance; a bare NQ is an error. The result can
+//! have conditions appended: it never ends with a '^'. False and `error` if it cannot.
+bool NormalizeQuery(const std::string &encoded, std::string &out, std::string &error);
+
+//! `encoded` AND `conditions`: an encoded query has no brackets, so the conditions go into every group. `encoded` must be
+//! normalized (NormalizeQuery).
 std::string AndEachGroup(const std::string &encoded, const std::string &conditions);
 
 } // namespace servicenow

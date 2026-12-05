@@ -971,14 +971,19 @@ unique_ptr<FunctionData> QueryBind(ClientContext &context, TableFunctionBindInpu
 	const auto catalog = input.inputs[0].ToString();
 	auto &entry = CatalogTable(context, catalog, input.inputs[1].ToString());
 	auto schema = DescribeTable(context, catalog, duckdb_compat::Str(entry.name));
-	// "Copy query" on a list adds how the list is sorted; the scan reads in the order of sys_id, SQL sorts
-	const auto raw = WithoutOrdering(input.inputs[2].ToString());
+	// "Copy query" on a list adds how the list is sorted; the scan reads in the order of sys_id, SQL sorts. A trailing '^' must go:
+	// '^^' is a '^' in a value, so the conditions of the scan would become part of the last value
+	string raw, error;
+	if (!NormalizeQuery(WithoutOrdering(input.inputs[2].ToString()), raw, error)) {
+		throw BinderException(string(kQuery) + ": " + error + " in encoded_query. An instance would ignore the ^NQ and AND the rest");
+	}
 	const auto groups = QueryGroups(raw);
-	for (idx_t i = 0; i < groups.size() && !raw.empty(); i++) {
-		if (groups[i].find_first_not_of(" \t\r\n") == string::npos) { // an instance would ignore it
-			throw BinderException(string(kQuery) + ": group " + std::to_string(i + 1) + " of the encoded query is empty: write a condition "
-			                      "after each ^NQ, or leave the ^NQ out");
-		}
+	const string key = "sys_id>" + string(32, 'f') + "^sys_id<" + string(32, 'f');
+	const auto bytes = UrlEncode(And(AndEachGroup(raw, key), "ORDERBYsys_id")).size();
+	if (bytes > kMaxQueryBytes) {
+		throw BinderException(string(kQuery) + ": the encoded query is too long for one request (" + std::to_string(bytes) +
+		                      " bytes encoded with the key of a page in each of its " + std::to_string(groups.size()) + " groups; at most " +
+		                      std::to_string(kMaxQueryBytes) + "). Split it into several calls joined with UNION");
 	}
 	FieldResolver(context, kQuery, catalog, schema).CheckQuery(raw, "encoded_query");
 	auto data = MakeScanBind(context, CredentialsOf(context, catalog), schema, entry);

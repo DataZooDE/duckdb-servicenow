@@ -108,6 +108,8 @@ def _leaf_sql(f: registry.Field, op: str, value: str) -> tuple[str, list[Any]]:
         return "".join(ch for ch in low if not unicodedata.combining(ch))
 
     def val(v: str) -> Any:
+        if f.internal_type == "boolean" and v.lower() not in ("true", "1", "false", "0"):
+            return False  # an instance compares any other text as false ("true^" too, measured 2026-12-05)
         return text(v) if stringy else convert(f, v)
 
     if op == "ISEMPTY":
@@ -171,10 +173,13 @@ def compile_query(table: str, encoded: str | None, strict: bool = True) -> Compi
     if not encoded:
         return out
     group_sqls: list[str] = []
-    for group in encoded.replace("^^", ESCAPED).split("^NQ"):
+    # a bare NQ (nothing before the next '^') starts no group: an instance ignores it (measured 2026-12-05)
+    # and an NQ in front of the first condition joins nothing
+    normal = re.sub(r"^\s*NQ", "", re.sub(r"\^\s*NQ\s*(?=\^|$)", "", encoded.replace("^^", ESCAPED)))
+    for group in normal.split("^NQ"):
         clauses: list[list[str]] = []  # AND of OR-lists
         for term in (t.lstrip() for t in group.split("^")):
-            if term in ("", "EQ") or term.startswith("GROUPBY"):
+            if term.strip() in ("", "EQ") or term.startswith("GROUPBY"):
                 continue
             if term.startswith("ORDERBYDESC"):
                 _, f = _resolve(table, term[len("ORDERBYDESC"):].strip())

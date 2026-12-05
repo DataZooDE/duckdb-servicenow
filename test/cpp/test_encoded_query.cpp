@@ -99,11 +99,8 @@ TEST_CASE("a condition for the whole query goes into every group", "[encoded_que
 	CHECK(AndEachGroup("a=1^NQb=2", "c=1^d=2") == "a=1^c=1^d=2^NQb=2^c=1^d=2");
 	CHECK(AndEachGroup("a=1^ORb=2^NQe=3", "c=1") == "a=1^ORb=2^c=1^NQe=3^c=1"); // OR binds tighter than ^
 	CHECK(AndEachGroup("a=x^^NQb=2", "c=1") == "a=x^^NQb=2^c=1");
-	CHECK(AndEachGroup("a=1^EQ", "c=1") == "a=1^c=1"); // EQ ends a query: what follows it would be ignored
-	CHECK(AndEachGroup("a=1^EQ^NQb=2^EQ", "c=1") == "a=1^c=1^NQb=2^c=1");
-	CHECK(AndEachGroup("a=x^^^EQ", "c=1") == "a=x^^^c=1");  // a value that ends with '^', then EQ
-	CHECK(AndEachGroup("a=x^^EQ", "c=1") == "a=x^^EQ^c=1"); // the value is "x^EQ"
-	CHECK(AndEachGroup("a=EQ", "c=1") == "a=EQ^c=1");
+	CHECK(AndEachGroup("a=x^^", "c=1") == "a=x^^^c=1"); // a value that ends with '^'
+
 }
 
 TEST_CASE("a copied list filter without its sort order", "[encoded_query]") {
@@ -118,4 +115,29 @@ TEST_CASE("a copied list filter without its sort order", "[encoded_query]") {
 	CHECK(WithoutOrdering("a=1^ ORDERBYnumber") == "a=1");
 	CHECK(WithoutOrdering("a=1^NQORDERBYx^b=2") == "a=1^NQb=2"); // the groups stay apart
 	CHECK(WithoutOrdering("a=1^NQGROUPBYx") == "a=1");
+}
+
+static std::string Normal(const std::string &encoded) {
+	std::string out, error;
+	return NormalizeQuery(encoded, out, error) ? out : "error: " + error;
+}
+
+TEST_CASE("a pasted query in the form the scan can add conditions to", "[encoded_query]") {
+	// measured on an instance (2026-12-05): an empty term, EQ anywhere and a leading NQ change nothing;
+	// "a^^b" is a '^' in the value of a, so a condition appended after a trailing '^' would become part of a value
+	CHECK(Normal("") == "");
+	CHECK(Normal("active=true") == "active=true");
+	CHECK(Normal("active=true^") == "active=true");
+	CHECK(Normal("^active=true^^priority=1^") == "active=true^^priority=1");
+	CHECK(Normal("active=true^ ^priority=1") == "active=true^priority=1");
+	CHECK(Normal("active=true^EQ^priority=1^ EQ ") == "active=true^priority=1");
+	CHECK(Normal("NQactive=true^NQ priority=1") == "active=true^NQ priority=1");
+	CHECK(Normal("a=x^^") == "a=x^^");    // the value is "x^"
+	CHECK(Normal("a=x^^^") == "a=x^^");   // ... and then an empty term
+	CHECK(Normal("a=EQ^b=NQ") == "a=EQ^b=NQ");
+	CHECK(Normal("a=1^RLQUERYt.task,>=1^^b=2^ENDRLQUERY") == "a=1^RLQUERYt.task,>=1^^b=2^ENDRLQUERY");
+	// an instance ignores a bare NQ and ANDs what follows: almost certainly not what was meant
+	CHECK(Normal("active=true^NQ") == "error: ^NQ must be followed directly by a condition (term 2)");
+	CHECK(Normal("active=true^NQ^priority=1") == "error: ^NQ must be followed directly by a condition (term 2)");
+	CHECK(Normal("active=true^ NQ ") == "error: ^NQ must be followed directly by a condition (term 2)");
 }

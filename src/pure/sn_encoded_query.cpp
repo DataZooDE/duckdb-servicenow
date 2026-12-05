@@ -208,25 +208,33 @@ std::string WithoutOrdering(const std::string &encoded) {
 	return Join(kept);
 }
 
+bool NormalizeQuery(const std::string &encoded, std::string &out, std::string &error) {
+	std::vector<std::string> kept;
+	size_t n = 0;
+	for (auto &t : RawTerms(encoded)) {
+		n++;
+		auto text = SkipSpace(t.text);
+		text = text.substr(0, text.find_last_not_of(" \t\r\n") + 1);
+		if (!t.block && (text.empty() || text == "EQ")) {
+			continue;
+		}
+		if (!t.block && text == "NQ") {
+			error = "^NQ must be followed directly by a condition (term " + std::to_string(n) + ")";
+			return false;
+		}
+		kept.push_back(kept.empty() && !t.block && StartsWith(text, "NQ") ? text.substr(2) : t.text);
+	}
+	out = Join(kept);
+	return true;
+}
+
 std::string AndEachGroup(const std::string &encoded, const std::string &conditions) {
 	if (encoded.empty() || conditions.empty()) {
 		return encoded + conditions;
 	}
 	std::string out;
 	for (auto &group : QueryGroups(encoded)) {
-		auto g = group; // without a final EQ, which ends a query: what follows it would be ignored
-		if (SkipSpace(g) == "EQ") {
-			g.clear();
-		} else if (g.size() > 3 && g.compare(g.size() - 2, 2, "EQ") == 0) {
-			size_t carets = 0; // "^^" is a '^' in a value
-			while (carets < g.size() - 2 && g[g.size() - 3 - carets] == '^') {
-				carets++;
-			}
-			if (carets % 2 == 1) {
-				g.resize(g.size() - 3);
-			}
-		}
-		out += (out.empty() ? "" : "^NQ") + (g.empty() ? conditions : g + "^" + conditions);
+		out += (out.empty() ? "" : "^NQ") + group + "^" + conditions;
 	}
 	return out;
 }

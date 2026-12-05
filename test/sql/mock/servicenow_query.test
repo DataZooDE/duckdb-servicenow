@@ -65,9 +65,36 @@ SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'inciden
 true
 
 query I
-SELECT bool_and(q = '' OR regexp_matches(q, '^active=true\^priority=1\^sys_id>[0-9a-f]+\^NQcategory=network\^ORpriority=5\^sys_id>[0-9a-f]+\^ORDERBYsys_id$')
+SELECT bool_and(regexp_matches(q, '^active=true\^priority=1\^sys_id>[0-9a-f]+\^NQcategory=network\^ORpriority=5\^sys_id>[0-9a-f]+\^ORDERBYsys_id$')
               OR q = 'active=true^priority=1^NQcategory=network^ORpriority=5^ORDERBYsys_id')
 FROM (SELECT unnest(string_split(log('incident'), ' | ')) AS q);
+----
+true
+
+# a pasted query may end with '^' (also once its ORDERBY is gone) or hold EQ: the next condition must not become part of a value ('^^')
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^'))
+     = (SELECT list(number ORDER BY number) FROM local WHERE active);
+----
+true
+
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^ORDERBYDESCnumber^'))
+     = (SELECT list(number ORDER BY number) FROM local WHERE active);
+----
+true
+
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^EQ^priority=1^EQ '))
+     = (SELECT list(number ORDER BY number) FROM local WHERE active AND priority.value = '1');
+----
+true
+
+query I
+SELECT log('incident') NOT LIKE '%^^%';
 ----
 true
 
@@ -105,10 +132,18 @@ RESET servicenow_partition_threshold;
 statement ok
 RESET servicenow_page_size;
 
-# first rows and LIMIT, as on the table
+# first rows and LIMIT, as on the table: the bound is asked for in each group
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
 query I
-SELECT (SELECT list(number) FROM (SELECT number FROM servicenow_query('sn', 'incident', 'priority=1^NQpriority=2') ORDER BY sys_updated_on DESC, number LIMIT 4))
-     = (SELECT list(number) FROM (SELECT number FROM local WHERE priority.value IN ('1', '2') ORDER BY sys_updated_on DESC, number LIMIT 4));
+SELECT (SELECT list(sys_updated_on) FROM (SELECT sys_updated_on FROM servicenow_query('sn', 'incident', 'priority=1^NQpriority=2') ORDER BY sys_updated_on DESC LIMIT 4))
+     = (SELECT list(sys_updated_on) FROM (SELECT sys_updated_on FROM local WHERE priority.value IN ('1', '2') ORDER BY sys_updated_on DESC LIMIT 4));
+----
+true
+
+query I
+SELECT log('incident') LIKE 'priority=1^sys_updated_onISNOTEMPTY^NQpriority=2^sys_updated_onISNOTEMPTY^ORDERBYDESCsys_updated_on | %';
 ----
 true
 
@@ -159,7 +194,19 @@ physical_plan	<REGEX>:.*active=true\^NQcategory=network[^\^].*
 statement error
 SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ	');
 ----
-<REGEX>:.*servicenow_query: group 2 of the encoded query is empty.*
+<REGEX>:.*servicenow_query: \^NQ must be followed directly by a condition \(term 2\).*
+
+# an instance ignores a bare NQ and ANDs what follows
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ^priority=1');
+----
+<REGEX>:.*servicenow_query: \^NQ must be followed directly by a condition \(term 2\).*
+
+# too long for one request, once the key of a page is in each group: said before anything is sent
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ' || repeat('number=INC0010001^ORnumber=INC0010002^NQ', 120) || 'active=false');
+----
+<REGEX>:.*servicenow_query: the encoded query is too long for one request \([0-9]+ bytes encoded with the key of a page in each of its 122 groups; at most 5000\).*
 
 statement error
 SELECT * FROM servicenow_query('sn', 'incident', NULL);

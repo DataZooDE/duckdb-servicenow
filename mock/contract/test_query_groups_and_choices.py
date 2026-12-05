@@ -51,3 +51,32 @@ def test_a_table_may_have_its_own_list_for_an_inherited_field(client):
     assert values("incident", "state")  # incident's own list for task's state
     assert values("incident", "priority") == set()  # none: the form shows task's
     assert values("task", "priority") >= {"1", "2", "3", "4", "5"}
+
+
+def count(client, query):
+    r = client.get(INC, params={"sysparm_query": query, "sysparm_fields": "sys_id", "sysparm_limit": 1})
+    assert r.status_code == 200, f"HTTP {r.status_code} {r.text[:200]}"
+    return int(r.headers["x-total-count"])
+
+
+@pytest.mark.assumption("A-11")
+def test_what_changes_nothing_in_an_encoded_query(client):
+    """Why servicenow_query drops empty terms, EQ and a leading NQ before it adds conditions."""
+    both = count(client, "active=true^priority=1")
+    assert count(client, "active=true^") == count(client, "^active=true") == count(client, "active=true")
+    assert count(client, "active=true^EQ^priority=1") == count(client, "active=true^EQ ^priority=1") == both
+    assert count(client, "NQactive=true") == count(client, "active=true")
+
+
+@pytest.mark.assumption("A-11")
+def test_a_bare_nq_is_ignored(client):
+    """Why servicenow_query refuses one: the conditions after it are ANDed, not ORed."""
+    assert count(client, "active=true^NQ^priority=1") == count(client, "active=true^priority=1")
+    assert count(client, "active=true^NQ") == count(client, "active=true")
+
+
+@pytest.mark.assumption("A-11")
+def test_a_condition_after_a_trailing_caret_becomes_part_of_the_value(client):
+    """'^^' is a '^' in a value: why a trailing '^' must go before the scan appends its conditions."""
+    assert count(client, "active=true^^priority=1") != count(client, "active=true^priority=1")
+    assert count(client, "active=true^^priority=1") == count(client, "active=true^^")
