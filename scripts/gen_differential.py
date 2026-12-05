@@ -226,6 +226,7 @@ PDI_VARS = {
     "opened_lo": "SELECT quantile_disc(opened_at, 0.2) FROM sn.incident",
     "mods": "SELECT quantile_disc(sys_mod_count, 0.5) FROM sn.incident",
     "caller": "SELECT caller_id.value FROM sn.incident WHERE caller_id IS NOT NULL ORDER BY number LIMIT 1",
+    "caller_name": "SELECT caller_id.display FROM sn.incident WHERE caller_id IS NOT NULL ORDER BY number LIMIT 1",
     "id": "SELECT min(sys_id) FROM sn.incident",
 }
 PDI_CASES = [
@@ -237,12 +238,22 @@ PDI_CASES = [
     "short_description LIKE '%' || right($descr, 4)", "short_description ILIKE '%' || upper(substr($descr, 3, 4)) || '%'",
     "short_description IN ($descr, 'no such text')", "short_description IS NULL", "short_description <> $descr",
     "priority.value = '1'", "priority.value IN ('1', '2')", "priority.value <> '1'", "caller_id.value = $caller",
+    "caller_id.display = $caller_name", "caller_id.display LIKE left($caller_name, 4) || '%'", "caller_id.display = upper($caller_name)",
+    "caller_id.display LIKE '%' || right($caller_name, 4) AND active", "cmdb_ci.display LIKE '%a%'", "parent.display LIKE 'INC%'",
     "caller_id IS NULL", "caller_id IS NOT NULL", "assigned_to IS NULL", "correlation_id IS NULL",
     "sys_id = $id", "sys_id > $id", "active AND (priority.value = '1' OR sys_mod_count > $mods)",
     "short_description = 'NULL'", "short_description = 'javascript:gs.now()'", "short_description = 'a^b'",
 ]
 PDI_TABLES = [("task", "sys_class_name = 'incident'"), ("sys_user", "active"), ("sys_user", "email LIKE '%@example.com'"),
               ("cmdb_ci", "install_status.value = '1'"), ("sys_db_object", "name LIKE 'sc_%' AND is_extendable")]
+
+
+PDI_ORDERS = {
+    "incident": [("", "opened_at DESC", "LIMIT 10"), ("", "opened_at", "LIMIT 10 OFFSET 3"), ("", "closed_at DESC, number", "LIMIT 20"),
+                 ("WHERE active", "sys_updated_on DESC", "LIMIT 5"), ("WHERE priority.value IN ('1', '3')", "opened_at", "LIMIT 7"),
+                 ("", "reassignment_count DESC, sys_id", "LIMIT 12"), ("", "closed_at", "LIMIT 60")],
+    "sys_user": [("", "sys_created_on DESC", "LIMIT 25"), ("WHERE active", "sys_mod_count DESC, sys_id", "LIMIT 25")],
+}
 
 
 def pdi() -> str:
@@ -297,6 +308,11 @@ WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
 statement ok
 INSERT INTO results SELECT {q(where)}, count(*) FROM ref;
 """
+    out += "\n# ORDER BY ... LIMIT against the same question on a copy\n"
+    for table, orders in PDI_ORDERS.items():
+        out += f"\nstatement ok\nCREATE OR REPLACE TABLE copy AS SELECT * FROM sn.{table};\n"
+        for where, order, limit in orders:
+            out += topn_check(f"sn.{table}", "copy", where, order, limit)
     return out + """
 # not vacuous
 query I
@@ -304,6 +320,40 @@ SELECT count(*) FILTER (n > 0) > count(*) / 2 FROM results;
 ----
 true
 """
+
+
+def topn_check(table: str, copy: str, where: str, order: str, limit: str) -> str:
+    """The sort keys of the result, in order: equal for any choice among ties."""
+    keys = ", ".join(k.split()[0] for k in order.split(", "))
+    rows = f"SELECT list(r) FROM (SELECT ({keys}) AS r FROM %s {where} ORDER BY {order} {limit})"
+    return f"""
+query I
+SELECT ({rows.replace("%s", table)}) IS NOT DISTINCT FROM ({rows.replace("%s", copy)});
+----
+true
+"""
+
+
+def topn_fuzz(seed: int, cases: int) -> str:
+    rng = random.Random(seed)
+    out = HEADER.replace("pushdown_differential.test", "topn_fuzz.test").replace(
+        "exact-or-refuse: identical results with and without pushdown, expected encoded queries",
+        f"{cases} random ORDER BY ... LIMIT queries, compared with the same query on a copy (seed {seed})")
+    out += f"""
+statement ok
+SELECT servicenow_mock_http('POST', '${{SERVICENOW_MOCK_URL}}/__mock/synthetic', '{{"name": "{FUZZ_TABLE}", "rows": 1500, "messy": true}}');
+"""
+    out += "\nstatement ok\nCREATE TABLE copy AS SELECT * FROM sn.u_synth_messy;\n"
+    keys = ["u_value", "u_value DESC", "u_ts", "u_ts DESC", "u_value NULLS FIRST", "u_ts DESC NULLS FIRST", "u_flag", "u_amount DESC", "u_name"]
+    filters = ["", "WHERE u_flag", "WHERE u_value > 0", "WHERE u_value IN (1, 2, 3)", "WHERE u_ts IS NULL", "WHERE u_name = 'beta'",
+               "WHERE u_value BETWEEN -3 AND 3 AND u_flag", "WHERE u_value = 12345"]
+    for _ in range(cases):
+        order = [rng.choice(keys[:4] if rng.random() < 0.7 else keys)]
+        if rng.random() < 0.6:
+            order.append(rng.choice([k for k in keys if k.split()[0] != order[0].split()[0]]))
+        limit = f"LIMIT {rng.choice([1, 2, 5, 17, 100, 700, 1600])}" + rng.choice(["", "", " OFFSET 3", " OFFSET 50"])
+        out += topn_check("sn.u_synth_messy", "copy", rng.choice(filters), ", ".join(order + ["sys_id"]), limit)
+    return out
 
 
 def main() -> None:
@@ -316,6 +366,7 @@ def main() -> None:
     seed = random.SystemRandom().randrange(2**31) if args.fuzz_seed == "random" else int(args.fuzz_seed)
     (root / args.fuzz_out).write_text(fuzz(seed, args.fuzz_cases))
     print(f"wrote {args.fuzz_out} ({args.fuzz_cases} cases, seed {seed})")
+    (root / "test/sql/mock/topn_fuzz.test").write_text(topn_fuzz(20261205, 60))
     (root / "test/sql/pdi/pushdown_differential.test").write_text(pdi())
     body = HEADER + "".join(case(i, *c) for i, c in enumerate(CASES))
     body += "\n# the cases are not vacuous: most return rows\nquery I\nSELECT count(*) >= 20 FROM (\n"

@@ -41,6 +41,9 @@ statement ok
 SET VARIABLE caller = (SELECT caller_id.value FROM sn.incident WHERE caller_id IS NOT NULL ORDER BY number LIMIT 1);
 
 statement ok
+SET VARIABLE caller_name = (SELECT caller_id.display FROM sn.incident WHERE caller_id IS NOT NULL ORDER BY number LIMIT 1);
+
+statement ok
 SET VARIABLE id = (SELECT min(sys_id) FROM sn.incident);
 
 statement ok
@@ -551,6 +554,114 @@ statement ok
 SET servicenow_pushdown = false;
 
 statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE caller_id.display = getvariable('caller_name');
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.incident WHERE caller_id.display = getvariable('caller_name')) got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO results SELECT 'caller_id.display = getvariable(''caller_name'')', count(*) FROM ref;
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE caller_id.display LIKE left(getvariable('caller_name'), 4) || '%';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.incident WHERE caller_id.display LIKE left(getvariable('caller_name'), 4) || '%') got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO results SELECT 'caller_id.display LIKE left(getvariable(''caller_name''), 4) || ''%''', count(*) FROM ref;
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE caller_id.display = upper(getvariable('caller_name'));
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.incident WHERE caller_id.display = upper(getvariable('caller_name'))) got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO results SELECT 'caller_id.display = upper(getvariable(''caller_name''))', count(*) FROM ref;
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE caller_id.display LIKE '%' || right(getvariable('caller_name'), 4) AND active;
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.incident WHERE caller_id.display LIKE '%' || right(getvariable('caller_name'), 4) AND active) got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO results SELECT 'caller_id.display LIKE ''%'' || right(getvariable(''caller_name''), 4) AND active', count(*) FROM ref;
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE cmdb_ci.display LIKE '%a%';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.incident WHERE cmdb_ci.display LIKE '%a%') got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO results SELECT 'cmdb_ci.display LIKE ''%a%''', count(*) FROM ref;
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE parent.display LIKE 'INC%';
+
+statement ok
+SET servicenow_pushdown = true;
+
+query I
+SELECT count(*) FROM ref FULL JOIN (SELECT sys_id FROM sn.incident WHERE parent.display LIKE 'INC%') got USING (sys_id)
+WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
+----
+0
+
+statement ok
+INSERT INTO results SELECT 'parent.display LIKE ''INC%''', count(*) FROM ref;
+
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
 CREATE OR REPLACE TABLE ref AS SELECT sys_id FROM sn.incident WHERE caller_id IS NULL;
 
 statement ok
@@ -816,6 +927,59 @@ WHERE ref.sys_id IS NULL OR got.sys_id IS NULL;
 
 statement ok
 INSERT INTO results SELECT 'name LIKE ''sc_%'' AND is_extendable', count(*) FROM ref;
+
+# ORDER BY ... LIMIT against the same question on a copy
+
+statement ok
+CREATE OR REPLACE TABLE copy AS SELECT * FROM sn.incident;
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (opened_at) AS r FROM sn.incident  ORDER BY opened_at DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (opened_at) AS r FROM copy  ORDER BY opened_at DESC LIMIT 10));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (opened_at) AS r FROM sn.incident  ORDER BY opened_at LIMIT 10 OFFSET 3)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (opened_at) AS r FROM copy  ORDER BY opened_at LIMIT 10 OFFSET 3));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (closed_at, number) AS r FROM sn.incident  ORDER BY closed_at DESC, number LIMIT 20)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (closed_at, number) AS r FROM copy  ORDER BY closed_at DESC, number LIMIT 20));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (sys_updated_on) AS r FROM sn.incident WHERE active ORDER BY sys_updated_on DESC LIMIT 5)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (sys_updated_on) AS r FROM copy WHERE active ORDER BY sys_updated_on DESC LIMIT 5));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (opened_at) AS r FROM sn.incident WHERE priority.value IN ('1', '3') ORDER BY opened_at LIMIT 7)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (opened_at) AS r FROM copy WHERE priority.value IN ('1', '3') ORDER BY opened_at LIMIT 7));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (reassignment_count, sys_id) AS r FROM sn.incident  ORDER BY reassignment_count DESC, sys_id LIMIT 12)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (reassignment_count, sys_id) AS r FROM copy  ORDER BY reassignment_count DESC, sys_id LIMIT 12));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (closed_at) AS r FROM sn.incident  ORDER BY closed_at LIMIT 60)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (closed_at) AS r FROM copy  ORDER BY closed_at LIMIT 60));
+----
+true
+
+statement ok
+CREATE OR REPLACE TABLE copy AS SELECT * FROM sn.sys_user;
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (sys_created_on) AS r FROM sn.sys_user  ORDER BY sys_created_on DESC LIMIT 25)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (sys_created_on) AS r FROM copy  ORDER BY sys_created_on DESC LIMIT 25));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (sys_mod_count, sys_id) AS r FROM sn.sys_user WHERE active ORDER BY sys_mod_count DESC, sys_id LIMIT 25)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (sys_mod_count, sys_id) AS r FROM copy WHERE active ORDER BY sys_mod_count DESC, sys_id LIMIT 25));
+----
+true
 
 # not vacuous
 query I

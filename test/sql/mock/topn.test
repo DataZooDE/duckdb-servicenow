@@ -1,0 +1,373 @@
+# name: test/sql/mock/topn.test
+# description: ORDER BY ... LIMIT reads a few records, and is right whatever the instance does
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET 'sn');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_big", "rows": 20000}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_messy", "rows": 1500, "messy": true}');
+
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE TABLE big AS SELECT * FROM sn.u_synth_big;
+
+statement ok
+CREATE TABLE messy AS SELECT * FROM sn.u_synth_messy;
+
+statement ok
+DESCRIBE sn.incident;
+
+statement ok
+CREATE MACRO log(tbl) AS (SELECT coalesce(string_agg((e->>'$.args.sysparm_query') || ' ' || (e->>'$.args.sysparm_limit'), ' | ' ORDER BY (e->>'$.ts')::DOUBLE), 'nothing')
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl);
+
+# the ten newest: one request for the bound, one for the records, one that proves the end
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(u_name) FROM (SELECT u_name FROM sn.u_synth_big ORDER BY u_ts DESC LIMIT 10)) = (SELECT list(u_name) FROM (SELECT u_name FROM big ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+query I
+SELECT regexp_replace(log('u_synth_big'), 'sys_id>[0-9a-f]+', 'sys_id>ID');
+----
+u_tsISNOTEMPTY^ORDERBYDESCu_ts 10 | u_ts>=2025-01-02 14:52:10^ORDERBYsys_id 6666 | u_ts>=2025-01-02 14:52:10^sys_id>ID^ORDERBYsys_id 6666
+
+# the oldest, with an offset, an expression and a filter the instance applies exactly
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT list(v) FROM (SELECT u_value + 1 AS v FROM sn.u_synth_big WHERE u_flag ORDER BY u_ts LIMIT 3 OFFSET 2);
+----
+[5, 7, 9]
+
+query I
+SELECT split_part(log('u_synth_big'), ' | ', 1);
+----
+u_flag=true^u_tsISNOTEMPTY^ORDERBYu_ts 5
+
+query I
+SELECT contains(log('u_synth_big'), 'u_flag=true^u_ts<=2025-01-01 00:00:56^ORDERBYsys_id');
+----
+true
+
+# more sort keys: the bound is inclusive, so ties are decided by DuckDB
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_value, u_name) AS r FROM sn.u_synth_big  ORDER BY u_value DESC, u_name LIMIT 25)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_value, u_name) AS r FROM big  ORDER BY u_value DESC, u_name LIMIT 25));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_value, u_ts) AS r FROM sn.u_synth_big  ORDER BY u_value, u_ts DESC LIMIT 25)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_value, u_ts) AS r FROM big  ORDER BY u_value, u_ts DESC LIMIT 25));
+----
+true
+
+# a dropdown filter by its value does not prevent it; a text filter does, because DuckDB has to check it
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (SELECT number FROM sn.incident WHERE priority.value IN ('1', '2') AND active ORDER BY opened_at DESC LIMIT 5);
+----
+5
+
+query I
+SELECT split_part(log('incident'), ' | ', 1);
+----
+priorityIN1,2^active=true^opened_atISNOTEMPTY^ORDERBYDESCopened_at 5
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big WHERE u_name LIKE '%99%' ORDER BY u_ts DESC LIMIT 5)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big WHERE u_name LIKE '%99%' ORDER BY u_ts DESC LIMIT 5));
+----
+true
+
+query I
+SELECT contains(log('u_synth_big'), 'ORDERBYDESC');
+----
+false
+
+# empty values sort last in both directions, so they only matter when there are too few others
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_messy  ORDER BY u_ts LIMIT 20)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM messy  ORDER BY u_ts LIMIT 20));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_messy  ORDER BY u_ts DESC LIMIT 20)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM messy  ORDER BY u_ts DESC LIMIT 20));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM sn.u_synth_messy  ORDER BY u_value, sys_id LIMIT 20)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM messy  ORDER BY u_value, sys_id LIMIT 20));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM sn.u_synth_messy  ORDER BY u_value DESC, sys_id LIMIT 20)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM messy  ORDER BY u_value DESC, sys_id LIMIT 20));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts, sys_id) AS r FROM sn.u_synth_messy WHERE u_value = 3 AND u_flag ORDER BY u_ts, sys_id LIMIT 900)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts, sys_id) AS r FROM messy WHERE u_value = 3 AND u_flag ORDER BY u_ts, sys_id LIMIT 900));
+----
+true
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM sn.u_synth_messy WHERE u_flag ORDER BY u_value DESC NULLS FIRST, sys_id LIMIT 20)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM messy WHERE u_flag ORDER BY u_value DESC NULLS FIRST, sys_id LIMIT 20));
+----
+true
+
+# text is sorted by another collation there, decimals can tie here, NULLS FIRST needs the empty ones: these read the table
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_name, sys_id) AS r FROM sn.u_synth_messy  ORDER BY u_name DESC, sys_id LIMIT 7)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_name, sys_id) AS r FROM messy  ORDER BY u_name DESC, sys_id LIMIT 7));
+----
+true
+
+query I
+SELECT starts_with(log('u_synth_messy'), 'ORDERBYsys_id');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_amount, sys_id) AS r FROM sn.u_synth_messy  ORDER BY u_amount, sys_id LIMIT 7)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_amount, sys_id) AS r FROM messy  ORDER BY u_amount, sys_id LIMIT 7));
+----
+true
+
+query I
+SELECT starts_with(log('u_synth_messy'), 'ORDERBYsys_id');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_flag, sys_id) AS r FROM sn.u_synth_messy  ORDER BY u_flag, sys_id LIMIT 7)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_flag, sys_id) AS r FROM messy  ORDER BY u_flag, sys_id LIMIT 7));
+----
+true
+
+query I
+SELECT starts_with(log('u_synth_messy'), 'ORDERBYsys_id');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM sn.u_synth_messy  ORDER BY u_value NULLS FIRST, sys_id LIMIT 7)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_value, sys_id) AS r FROM messy  ORDER BY u_value NULLS FIRST, sys_id LIMIT 7));
+----
+true
+
+query I
+SELECT starts_with(log('u_synth_messy'), 'ORDERBYsys_id');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (SELECT sys_id FROM sn.u_synth_messy ORDER BY abs(u_value) LIMIT 7);
+----
+7
+
+query I
+SELECT starts_with(log('u_synth_messy'), 'ORDERBYsys_id');
+----
+true
+
+# planning sends nothing; a prepared statement looks again
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+EXPLAIN SELECT u_name FROM sn.u_synth_big ORDER BY u_ts DESC LIMIT 10;
+----
+physical_plan	<REGEX>:.*First Rows:.*10 by u_ts.*DESC.*
+
+statement ok
+PREPARE newest AS SELECT u_value FROM sn.u_synth_big ORDER BY u_ts DESC LIMIT 1;
+
+query I
+SELECT log('u_synth_big');
+----
+nothing
+
+query I
+EXECUTE newest;
+----
+999
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "then_sql": "UPDATE t_u_synth_big SET u_value = 7 WHERE u_name = ''row 19999''"}]');
+
+query I
+SELECT count(number) FROM (SELECT number FROM sn.incident LIMIT 1);
+----
+1
+
+query I
+EXECUTE newest;
+----
+7
+
+statement ok
+UPDATE big SET u_value = 7 WHERE u_name = 'row 19999';
+
+# an instance that sorts by something else: more records, the same result
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "ignore_order": true, "times": 1}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+# records that rights hide: the instance counts them, the user does not see them
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "u_synth_big", "hide": "u_ts>2025-01-02 14:51:00"}]');
+
+query I
+SELECT (SELECT list(u_ts) FROM (SELECT u_ts FROM sn.u_synth_big ORDER BY u_ts DESC LIMIT 10)) = (SELECT list(u_ts) FROM (SELECT u_ts FROM big WHERE u_ts <= TIMESTAMP '2025-01-02 14:51:00' ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+# the records the bound came from change before they are read: it proves nothing any more
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "then_sql": "UPDATE t_u_synth_big SET u_flag = false WHERE u_ts > TIMESTAMP ''2025-01-02 14:51:00''"}]');
+
+statement ok
+UPDATE big SET u_flag = false WHERE u_ts > TIMESTAMP '2025-01-02 14:51:00';
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big WHERE u_flag ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big WHERE u_flag ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+# a request that fails only costs the shortcut
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "status": 504, "times": 1}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "status": 429, "times": 1}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "status": 403, "times": 1}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "corrupt": {"u_ts": "not a time"}, "times": 1}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "body": {"result": {}}, "times": 1}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "drop": true, "times": 1}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+# with several streams, below a join, from a table read once for two uses
+statement ok
+SET servicenow_partition_threshold = 0;
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_value, u_ts) AS r FROM sn.u_synth_big  ORDER BY u_value, u_ts DESC LIMIT 100)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_value, u_ts) AS r FROM big  ORDER BY u_value, u_ts DESC LIMIT 100));
+----
+true
+
+statement ok
+RESET servicenow_partition_threshold;
+
+query I
+SELECT count(*) = 3 AND max(a.u_ts) = (SELECT max(u_ts) FROM big) FROM (SELECT * FROM sn.u_synth_big ORDER BY u_ts DESC LIMIT 3) a JOIN big b USING (sys_id);
+----
+true
+
+query I
+WITH t AS MATERIALIZED (SELECT sys_id, u_ts FROM sn.u_synth_big) SELECT (SELECT count(*) FROM t) = 20000 AND (SELECT max(u_ts) FROM (SELECT u_ts FROM t ORDER BY u_ts DESC LIMIT 3)) = (SELECT max(u_ts) FROM big);
+----
+true
+
+# off with the other pushdowns
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 10));
+----
+true
+
+query I
+SELECT contains(log('u_synth_big'), 'u_ts');
+----
+false

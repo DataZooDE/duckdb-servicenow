@@ -106,12 +106,12 @@ SELECT limits('u_synth_big');
 ----
 1000 1000
 
-# ordered, grouped and distinct results need every row
+# ordered by text, grouped and distinct results need every row (topn.test: by numbers and times)
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 query I
-SELECT count(*) FROM (SELECT * FROM sn.u_synth_big ORDER BY u_value LIMIT 10);
+SELECT count(*) FROM (SELECT * FROM sn.u_synth_big ORDER BY u_name LIMIT 10);
 ----
 10
 

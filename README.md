@@ -96,10 +96,22 @@ transferred and filtered in DuckDB.
 | `=`, `IN`, `BETWEEN` and ranges on numbers and times | casts and functions: `priority.value::INTEGER <= 2` |
 | `active`, `NOT active` | `.display` of a dropdown: filter on `.value` |
 | `=`, `IN`, `LIKE 'x%'`, `LIKE '%x%'` on text | `<>`, `<`, `>` on text; ranges and `LIKE` on `.value` |
-| `=`, `IN` on `.value`; also `LIKE` on `.display` of a reference: `caller_id.display = 'Abel Tuter'` | durations, joins, `count(*)`, `ORDER BY ... LIMIT` |
-| `IS NULL` | |
+| `=`, `IN` on `.value`; also `LIKE` on `.display` of a reference: `caller_id.display = 'Abel Tuter'` | durations, joins, `count(*)` |
+| `IS NULL` | `ORDER BY ... LIMIT` on text: `number` |
+| `ORDER BY ... LIMIT` up to 1,000 rows on an integer or date-time | `ORDER BY ... LIMIT` below a filter DuckDB has to check |
 
-`count(*)` and `ORDER BY ... LIMIT` without a filter read the whole table (`count(*)` only the `sys_id`).
+The newest or oldest records are quick if they are sorted by a time and filtered by what the instance checks exactly: `active`, times,
+numbers, and `.value` of a dropdown that stores numbers.
+
+```sql
+SELECT number, short_description, opened_at
+FROM sn.incident
+WHERE active AND priority.value IN ('1', '2')
+ORDER BY opened_at DESC
+LIMIT 10;
+```
+
+`count(*)` without a filter reads the `sys_id` of every record.
 
 DuckDB re-checks a sent filter wherever the instance may be less strict, for example because it ignores
 case. So the result is the same with and without sending it (`SET servicenow_pushdown = false` to compare),

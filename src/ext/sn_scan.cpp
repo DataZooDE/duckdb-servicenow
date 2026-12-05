@@ -1,5 +1,6 @@
 #include "sn_scan.hpp"
 #include "sn_catalog.hpp"
+#include "sn_expression.hpp"
 #include "sn_http.hpp"
 #include "sn_meta.hpp"
 #include "sn_page_size.hpp"
@@ -45,6 +46,7 @@ constexpr idx_t kMaxLoggedFailures = 10000;
 constexpr double kMinRestMs = 4000;
 constexpr double kMinPages = 3;
 constexpr idx_t kRangesPerStream = 4;
+constexpr idx_t kMaxTopRows = 1000;
 constexpr double kSlowFactor = 3; // per row, against the first page
 //! ... and slow for a person as well.
 double SlowMs() {
@@ -86,6 +88,9 @@ struct ScanBind : public TableFunctionData {
 	idx_t page_size = 0;  // 0: by the number of columns requested
 	idx_t first_page = 0; // rows of the first page when a LIMIT needs no more; 0: a normal page
 	idx_t max_streams = 1;
+	idx_t top_rows = 0; // ORDER BY the column `top` ... LIMIT top_rows (docs/design/phase-7-aggregates-topn.md); 0: no
+	idx_t top = 0;
+	bool top_desc = false;
 	int64_t threshold = -1; // rows; -1: by the time that remains
 	bool pushdown = true;
 	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
@@ -383,6 +388,77 @@ void ShareWork(ScanState &state, Stream &stream) {
 	state.ranges.Share(stream.range, rows.size(), from, to, state.streams);
 }
 
+//! An integer or date-time cell as a number that sorts like it. False: empty or not valid, which DuckDB reads as NULL.
+bool SortKey(const ColumnSpec &c, yyjson_val *row, int64_t &key, string &wire) {
+	auto cell = yyjson_obj_get(row, c.name.c_str());
+	wire = Text(cell && yyjson_is_obj(cell) ? yyjson_obj_get(cell, "value") : cell);
+	if (c.kind == SnKind::TIMESTAMP) {
+		return ParseGlideDateTime(wire, key);
+	}
+	if (!ParseInt(wire, key) || (c.kind == SnKind::INTEGER && (key < NumericLimits<int32_t>::Minimum() || key > NumericLimits<int32_t>::Maximum()))) {
+		return false;
+	}
+	wire = std::to_string(key);
+	return true;
+}
+
+//! ORDER BY c DESC LIMIT n: the instance names n records it would return first, whatever its order is worth. With v the
+//! smallest of their values, every row of the result has c >= v. "" when this does not work: then all records are read.
+string TopBound(ClientContext &context, const ScanBind &bind, const string &query) {
+	auto &c = bind.schema.columns[bind.top];
+	try {
+		SnClient client(context, bind.creds);
+		client.BeQuick(10);
+		ResultDoc page;
+		GetRows(client, TablePath(bind.schema.name),
+		        {{"sysparm_query", And(query, c.name + "ISNOTEMPTY^ORDERBY" + (bind.top_desc ? "DESC" : "") + c.name)},
+		         {"sysparm_display_value", "false"},
+		         {"sysparm_exclude_reference_link", "true"},
+		         {"sysparm_no_count", "true"},
+		         {"sysparm_fields", c.name},
+		         {"sysparm_limit", std::to_string(bind.top_rows)}},
+		        page);
+		idx_t found = 0;
+		int64_t last = 0;
+		string bound;
+		for (auto row : page.rows) {
+			int64_t key;
+			string wire;
+			if (!SortKey(c, row, key, wire)) {
+				continue;
+			}
+			if (found++ == 0 || (bind.top_desc ? key < last : key > last)) {
+				last = key;
+				bound = wire;
+			}
+		}
+		return found < bind.top_rows ? "" : c.name + (bind.top_desc ? ">=" : "<=") + bound;
+	} catch (const InterruptException &) {
+		throw;
+	} catch (std::exception &) {
+		return "";
+	}
+}
+
+//! Reads the first page with the bound. False: not enough records any more, so it proves nothing.
+bool FirstPageOfTop(const ScanBind &bind, ScanState &state, Stream &stream, const string &bound) {
+	const auto query = state.query;
+	state.query = And(query, bound);
+	FetchPage(bind, state, stream);
+	idx_t found = 0;
+	for (auto row : stream.page.rows) {
+		int64_t key;
+		string wire;
+		found += SortKey(bind.schema.columns[bind.top], row, key, wire);
+	}
+	if (found >= bind.top_rows) {
+		return true;
+	}
+	state.query = query;
+	stream.cursor = PageCursor();
+	return false;
+}
+
 //! The instance refuses a whole query because of one condition on a field the user may not read.
 [[noreturn]] void ExplainForbidden(const ScanBind &bind, const ForbiddenException &e) {
 	if (bind.pushed_query.empty() || !StringUtil::Contains(e.own_words, "present in the query")) {
@@ -408,7 +484,10 @@ void Plan(ClientContext &context, const ScanBind &bind, ScanState &state) {
 	stream.client->ServeScan(state.stop);
 	state.query = And(bind.pushed_query, bind.optional_query);
 	try {
-		FetchPage(bind, state, stream, bind.first_page);
+		auto bound = bind.top_rows > 0 && bind.top_rows <= state.page_size ? TopBound(context, bind, state.query) : string();
+		if (bound.empty() || !FirstPageOfTop(bind, state, stream, bound)) {
+			FetchPage(bind, state, stream, bind.first_page);
+		}
 	} catch (ForbiddenException &e) {
 		if (bind.optional_query.empty()) {
 			ExplainForbidden(bind, e);
@@ -602,82 +681,6 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 
 
 // --- WHERE clause -> Pred (DuckDB 1.5 and 2.0 expression shapes) -----------------------------------
-namespace compat {
-template <class E>
-auto Children(const E &e, int) -> decltype((e.GetChildren())) {
-	return e.GetChildren();
-}
-template <class E>
-auto Children(const E &e, long) -> decltype((e.children)) {
-	return e.children;
-}
-template <class E>
-auto BindingOf(const E &e, int) -> decltype((e.Binding())) {
-	return e.Binding();
-}
-template <class E>
-auto BindingOf(const E &e, long) -> decltype((e.binding)) {
-	return e.binding;
-}
-inline idx_t IndexOf(idx_t i) {
-	return i;
-}
-template <class P>
-auto IndexOf(const P &p) -> decltype(p.GetIndex()) {
-	return p.GetIndex();
-}
-template <class F>
-auto FunctionName(const F &f, int) -> decltype(duckdb_compat::Str(f.Function().GetName())) {
-	return duckdb_compat::Str(f.Function().GetName());
-}
-template <class F>
-auto FunctionName(const F &f, long) -> decltype(duckdb_compat::Str(f.function.name)) {
-	return duckdb_compat::Str(f.function.name);
-}
-using Sides = std::pair<const Expression *, const Expression *>;
-// 2.0: a comparison is a BoundFunctionExpression with static helpers on BoundComparisonExpression.
-template <class C>
-auto ComparisonSides(const Expression &e, int)
-    -> decltype(C::Left(std::declval<const BoundFunctionExpression &>()), Sides()) {
-	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-		return {nullptr, nullptr};
-	}
-	auto &f = e.Cast<BoundFunctionExpression>();
-	return {&C::Left(f), &C::Right(f)};
-}
-// 1.5: a BoundComparisonExpression with left/right members.
-template <class C>
-auto ComparisonSides(const Expression &e, long) -> decltype(std::declval<const C &>().left, Sides()) {
-	if (e.GetExpressionClass() != C::TYPE) {
-		return {nullptr, nullptr};
-	}
-	auto &c = e.Cast<C>();
-	return {c.left.get(), c.right.get()};
-}
-struct BetweenParts {
-	const Expression *input = nullptr, *lower = nullptr, *upper = nullptr;
-	bool lower_inclusive = false, upper_inclusive = false;
-};
-// 2.0: BETWEEN is a BoundFunctionExpression with static helpers.
-template <class B>
-auto Between(const Expression &e, int) -> decltype(B::Input(std::declval<const BoundFunctionExpression &>()), BetweenParts()) {
-	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-		return {};
-	}
-	auto &f = e.Cast<BoundFunctionExpression>();
-	return {&B::Input(f), &B::LowerBound(f), &B::UpperBound(f), B::LowerInclusive(f), B::UpperInclusive(f)};
-}
-// 1.5: a BoundBetweenExpression with members.
-template <class B>
-auto Between(const Expression &e, long) -> decltype(std::declval<const B &>().input, BetweenParts()) {
-	if (e.GetExpressionClass() != B::TYPE) {
-		return {};
-	}
-	auto &b = e.Cast<B>();
-	return {b.input.get(), b.lower.get(), b.upper.get(), b.lower_inclusive, b.upper_inclusive};
-}
-} // namespace compat
-
 struct Target {
 	string column;
 	const ColumnSpec *spec = nullptr;
@@ -1007,6 +1010,9 @@ InsertionOrderPreservingMap<string> ToString(TableFunctionToStringInput &input) 
 	result["Table"] = bind.schema.name;
 	auto query = And(bind.pushed_query, bind.optional_query);
 	result["Encoded Query"] = query.empty() ? "none (reads the whole table)" : query;
+	if (bind.top_rows > 0) {
+		result["First Rows"] = std::to_string(bind.top_rows) + " by " + bind.schema.columns[bind.top].name + (bind.top_desc ? " DESC" : "");
+	}
 	return result;
 }
 
@@ -1090,6 +1096,22 @@ void HintFirstPage(FunctionData &bind_data, idx_t rows) {
 	if (bind) {
 		bind->first_page = rows;
 	}
+}
+
+bool HintTopRows(FunctionData &bind_data, idx_t column, bool descending, idx_t rows) {
+	auto bind = dynamic_cast<ScanBind *>(&bind_data);
+	if (!bind || !bind->pushdown || column >= bind->schema.columns.size() || rows == 0 || rows > kMaxTopRows ||
+	    UrlEncode(bind->pushed_query).size() > kMaxQueryBytes || !bind->optional_query.empty()) {
+		return false;
+	}
+	auto &c = bind->schema.columns[column];
+	if (c.kind != SnKind::INTEGER && c.kind != SnKind::BIGINT && c.kind != SnKind::TIMESTAMP) { // comparisons are exact
+		return false;
+	}
+	bind->top = column;
+	bind->top_desc = descending;
+	bind->top_rows = rows;
+	return true;
 }
 
 namespace {

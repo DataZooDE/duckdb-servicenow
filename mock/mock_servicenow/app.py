@@ -76,7 +76,7 @@ def create_app() -> Flask:
         hit, delay = None, 0
         with fault_lock:
             for f in ctl.faults:
-                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "ignore_upper", "body", "close_after", "close_before"}
+                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "ignore_upper", "ignore_order", "then_sql", "body", "close_after", "close_before"}
                 if f.get("times", 1) <= 0 or (hit and not only_delay):
                     continue
                 if not request.path.startswith(f.get("path", "/")):
@@ -112,6 +112,8 @@ def create_app() -> Flask:
         g.corrupt = None
         g.ignore_query = False
         g.ignore_upper = False
+        g.ignore_order = False
+        g.then_sql = None
         g.close_after = False
         if request.path.startswith("/__mock"):
             return None
@@ -145,6 +147,10 @@ def create_app() -> Flask:
                 g.ignore_query = True
             elif f.get("ignore_upper"):  # ... or only the upper bound of a key range
                 g.ignore_upper = True
+            elif f.get("ignore_order"):  # sorts by something else
+                g.ignore_order = True
+            elif f.get("then_sql"):  # records change right after this answer
+                g.then_sql = f["then_sql"]
             elif f.get("corrupt"):
                 g.corrupt = dict(f["corrupt"])
             elif f.get("drop"):
@@ -177,6 +183,9 @@ def create_app() -> Flask:
             if getattr(g, "close_after", False):  # an idle timeout: the connection just goes away
                 sock = request.environ.get("werkzeug.socket")
                 resp.call_on_close(lambda: sock.shutdown(2))
+        if getattr(g, "then_sql", None):
+            with store.lock:
+                store.con.execute(g.then_sql)
         if getattr(g, "corrupt", None) and resp.is_json:
             body = resp.get_json()
             rows = body.get("result") if isinstance(body, dict) else None
@@ -293,6 +302,8 @@ def create_app() -> Flask:
             query = None if g.ignore_query else request.args.get("sysparm_query")
             if g.ignore_upper and query:
                 query = "^".join(t for t in query.split("^") if not t.startswith("sys_id<"))
+            if g.ignore_order and query:
+                query = "^".join(t for t in query.split("^") if not t.startswith("ORDERBY"))
             cq = compile_query(table, query, strict())
         except QueryError as e:
             return envelope(400, "Invalid query", str(e))

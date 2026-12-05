@@ -15,6 +15,10 @@ TableFunction ScanFunction();
 //! If this is a ServiceNow scan's bind data: no more than `rows` rows are expected to be read from it.
 void HintFirstPage(FunctionData &bind_data, idx_t rows);
 
+//! If this is a ServiceNow scan's bind data: only the first `rows` rows in the order of schema column `column` (empty values
+//! last) are needed. False if the scan cannot use that.
+bool HintTopRows(FunctionData &bind_data, idx_t column, bool descending, idx_t rows);
+
 //! servicenow_conversion_failures()
 void RegisterScanFunctions(ExtensionLoader &loader);
 
