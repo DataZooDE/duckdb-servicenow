@@ -152,6 +152,48 @@ a condition on it is an error (`may not filter`).
 EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
 ```
 
+## Encoded queries, choice lists and the REST API
+
+**`servicenow_query(catalog, table, encoded_query)`** reads the records of an encoded query, with the columns of the table. Paste a
+filter from a ServiceNow list (*Copy query*) as it is; how the list was sorted does not matter. `^NQ` (a new query, OR'ed with
+the ones before) works, and a `WHERE` on the result applies to all of it and is sent too.
+
+```sql
+SELECT number, priority.display, category.display
+FROM servicenow_query('sn', 'incident', 'active=true^priority=1^ORpriority=2^NQcategory=network^ORDERBYDESCsys_updated_on')
+WHERE opened_at >= now() - INTERVAL 30 DAY;
+```
+
+Field names and operators are checked as in `servicenow_aggregate`: ServiceNow would ignore a condition it cannot read and return
+every record.
+
+**`servicenow_choices(catalog, table, field)`** lists a dropdown's entries as a form of the table shows them: `value`, `label`,
+`sequence`, `inactive`, `dependent_value`, `language`, and `defined_on`. A table may have a list of its own for a field it inherits
+(`incident` has one for `state`); otherwise the list of the nearest table it extends counts (`task` for `priority`).
+
+```sql
+SELECT c.label AS state, count(i.number) AS tickets                       -- also states without tickets
+FROM servicenow_choices('sn', 'incident', 'state') c
+LEFT JOIN sn.incident i ON i.state.value = c.value AND i.active
+WHERE NOT c.inactive
+GROUP BY c.sequence, c.label ORDER BY c.sequence;
+```
+
+**`servicenow_request(catalog, method, path, body := ..., params := MAP {...})`** makes one call of the instance's REST API with the
+login of the `ATTACH`, for what the catalog has no table for. It returns `status`, `headers` and `body` (JSON). An error of the
+instance is a row with its status, not an exception.
+
+```sql
+SELECT status, body->'$.result'
+FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
+                        params := MAP {'sysparm_query': 'active=true', 'sysparm_fields': 'name,manager', 'sysparm_limit': '5'});
+```
+
+- The path starts with `/api/`; the query string goes into `params`, which are encoded for you.
+- `POST`, `PUT` and `PATCH` need an `ATTACH ... (READ_ONLY false)`, `DELETE` also `ALLOW_DELETE true`. They are sent once, when the
+  query runs, not at `COMMIT`; `ROLLBACK` does not undo them. `EXPLAIN` sends nothing.
+- A request that failed on the way is not repeated if it could change something: check before you send it again.
+
 ## Large tables and nightly loads
 
 - **Name the columns you need.** ServiceNow takes time per field. On a developer instance, 1,000 records of `cmdb_ci` took

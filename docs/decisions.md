@@ -136,6 +136,26 @@ Not done: a separate EXPLAIN line for the optional condition.
 a field only in some records, a pushed condition uses the stored value, so a record can come back whose cell reads as NULL. Documented in the
 README; without it no `LIMIT`, Top-N or count could rely on a filter.
 
+## Phase 8, escape hatches (2026-12-05)
+
+Measured on the instance first (read only): `^NQ` ORs whole queries; a condition at the end belongs to the last group only (`sys_id>X`
+appended once returned 18 records, 9 of them wrong); `ORDERBY` anywhere orders all groups. `incident` has a choice list of its own for
+`state`, none for `priority` (`task`'s counts). Contract tests: `mock/contract/test_query_groups_and_choices.py`.
+
+- **`servicenow_query(catalog, table, encoded_query)`** returns the columns of the table and runs on the table's scan, so `SELECT`
+  chooses the fields and `WHERE`, `LIMIT`, Top-N, streams and the aggregate rule work as on the table. Every condition of our own (key of
+  the next page, key ranges, pushed filters, bounds) goes into each `^NQ` group. **HLD change, decided by the user:** no `fields` and no
+  `display_value` arguments; `SELECT` does both.
+- `ORDERBY`, `ORDERBYDESC` and `GROUPBY` in it are dropped: *Copy query* on a list adds them, and they do not change which records match.
+  First they were an error; the story of a process owner who pastes a list filter changed that. Empty groups are an error.
+- **`servicenow_choices(catalog, table, field)`**: the list of the table itself or of the nearest table it extends that has one, all
+  languages, retired entries marked. One request; 10,000 entries or more are an error, not a cut-off list.
+- **`servicenow_request`**: only paths under `/api/`; no `?` (params are encoded for us), no `..`, `//`, encoded dots or slashes, spaces
+  or control characters. Methods other than GET need `READ_ONLY false`, DELETE also `ALLOW_DELETE true`, as tables will (BR-6, BR-45).
+  It is sent when the query runs, not at COMMIT. Writes are sent once except after a 429, as everywhere. An error status is a row, not an
+  exception; `Set-Cookie` is not returned; the answer passes the same redaction as error texts.
+- **`servicenow_last_commit()`**: the HLD section 10.1 columns, empty until Phase 9 writes.
+
 ## Open
 
 
