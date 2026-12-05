@@ -1,0 +1,105 @@
+# name: test/sql/mock/sync_basic.test
+# description: servicenow_sync: a full load, then incremental runs that pick up what changed; state in the target database; one transaction per run
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+# a run commits on its own: not inside a transaction
+statement ok
+BEGIN;
+
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident');
+----
+<REGEX>:.*servicenow_sync commits on its own; run it outside BEGIN \.\.\. COMMIT.*
+
+statement ok
+ROLLBACK;
+
+# the first run loads everything
+query IIIII
+SELECT mode, rows_read = (SELECT count(*) FROM sn.incident), inserted = rows_read, updated, deletes_by
+FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', fields := ['number', 'short_description', 'state'], deletes := 'none');
+----
+full	true	true	0	none
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE lake.main.incident) ORDER BY column_name;
+----
+number	VARCHAR
+short_description	VARCHAR
+state	STRUCT("value" VARCHAR, display VARCHAR, link VARCHAR)
+sys_id	VARCHAR
+sys_updated_on	TIMESTAMP WITH TIME ZONE
+
+query I
+SELECT count(*) FROM (SELECT sys_id, number, short_description, state FROM lake.main.incident EXCEPT SELECT sys_id, number, short_description, state FROM sn.incident);
+----
+0
+
+# the state travels with the data
+query IIII
+SELECT target, "table", query, watermark = (SELECT max(sys_updated_on) FROM lake.main.incident) FROM lake._servicenow.sync_state;
+----
+lake.main.incident	incident	(empty)	true
+
+# one record changed, one created: the next run reads only those
+statement ok
+UPDATE snw.incident SET short_description = 'changed for the mirror' WHERE number = 'INC0010003';
+
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) VALUES ('new for the mirror', 'sync_basic');
+
+# (records read again inside the overlap whose sys_updated_on did not move are counted as unchanged)
+query IIIII
+SELECT mode, inserted, updated, rows_read = inserted + updated + unchanged, deletes_by FROM servicenow_sync('sn', 'incident',
+  target := 'lake.main.incident', fields := ['number', 'short_description', 'state'], deletes := 'none');
+----
+incremental	1	1	true	none
+
+query I
+SELECT count(*) FROM (SELECT sys_id, number, short_description, state FROM sn.incident EXCEPT SELECT sys_id, number, short_description, state FROM lake.main.incident);
+----
+0
+
+# CALL works as well, and a run without changes reads nothing new
+statement ok
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', fields := ['number', 'short_description', 'state'], deletes := 'none');
+
+query II
+SELECT count(*), max(mode) FROM lake._servicenow.sync_runs;
+----
+3	incremental
+
+# a different subset into the same target is refused: it would mix two mirrors
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', fields := ['number'], deletes := 'none');
+----
+<REGEX>:.*servicenow_sync: lake\.main\.incident mirrors incident with the fields \[number, short_description, state\], not \[number\]; use another target, or full := true to load it anew.*
+
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'sn.main.incident_copy');
+----
+<REGEX>:.*servicenow_sync: the target must be a table in a DuckDB database, not in the ServiceNow catalog 'sn'.*

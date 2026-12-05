@@ -1,0 +1,410 @@
+// servicenow_sync: an incremental mirror of a ServiceNow table into a table of any attached DuckDB database
+// (docs/design/phase-10-mirror-governed-writes.md §1). One run = SQL on an internal connection, one transaction on the target.
+#include "sn_sync.hpp"
+
+#include "sn_functions.hpp"
+
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb_compat.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <random>
+#include <thread>
+
+namespace duckdb {
+namespace servicenow {
+
+namespace {
+
+const char *const kSync = "servicenow_sync";
+
+string Quote(const string &identifier) {
+	return "\"" + StringUtil::Replace(identifier, "\"", "\"\"") + "\"";
+}
+
+string Literal(const string &text) {
+	return "'" + StringUtil::Replace(text, "'", "''") + "'";
+}
+
+[[noreturn]] void SyncError(const string &text) {
+	throw InvalidInputException("%s: %s", kSync, text);
+}
+
+struct SyncBind : public TableFunctionData {
+	string catalog, table, query, deletes = "auto";
+	string target_db, target_schema = "main", target_table, target_text;
+	vector<string> fields; // empty: all
+	interval_t overlap = interval_t {0, 0, 3600LL * 1000000};
+	bool full = false;
+	int64_t max_delete = -1; // -1: the guard
+};
+
+struct SyncState : public GlobalTableFunctionState {
+	bool done = false;
+};
+
+//! The settings of the caller that a run must see on its internal connection.
+const char *const kCopied[] = {"servicenow_allow_insecure_loopback", "servicenow_max_retries", "servicenow_ca_cert_file",
+                               "servicenow_page_size", "servicenow_max_streams", "servicenow_partition_threshold",
+                               "servicenow_metadata_ttl", "servicenow_pushdown", "TimeZone"};
+
+//! Runs SQL on the internal connection; the caller's Ctrl-C interrupts it.
+class Internal {
+public:
+	explicit Internal(ClientContext &caller_p) : caller(caller_p), con(*caller_p.db) {
+		for (auto name : kCopied) {
+			Value v;
+			if (duckdb_compat::TryGetContextSetting(caller, name, v) && !v.IsNull()) {
+				Run("SET " + string(name) + " = " + v.ToSQLString());
+			}
+		}
+	}
+	using Rows = std::vector<std::vector<Value>>;
+	Rows Run(const string &sql) {
+		std::atomic<bool> finished {false};
+		std::mutex m;
+		std::condition_variable cv;
+		std::thread watcher([&] {
+			std::unique_lock<std::mutex> lock(m);
+			while (!finished) {
+				if (caller.IsInterrupted()) {
+					con.Interrupt();
+				}
+				cv.wait_for(lock, std::chrono::milliseconds(100));
+			}
+		});
+		unique_ptr<QueryResult> result;
+		try {
+			result = con.Query(sql);
+		} catch (...) {
+			Stop(finished, m, cv, watcher);
+			throw;
+		}
+		Stop(finished, m, cv, watcher);
+		if (result->HasError()) {
+			result->ThrowError();
+		}
+		return duckdb_compat::FetchRows(*result);
+	}
+	Value One(const string &sql) {
+		auto r = Run(sql);
+		return r.empty() || r[0].empty() ? Value() : r[0][0];
+	}
+
+private:
+	static void Stop(std::atomic<bool> &finished, std::mutex &m, std::condition_variable &cv, std::thread &watcher) {
+		{
+			std::lock_guard<std::mutex> lock(m);
+			finished = true;
+		}
+		cv.notify_all();
+		watcher.join();
+	}
+	ClientContext &caller;
+	Connection con;
+};
+
+string NewRunId() {
+	std::random_device device;
+	char buf[17];
+	snprintf(buf, sizeof(buf), "%08x%08x", device(), device());
+	return buf;
+}
+
+unique_ptr<FunctionData> SyncBindFn(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                    duckdb_compat::BindNames &names) {
+	auto bind = make_uniq<SyncBind>();
+	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		SyncError("the catalog and the table must not be NULL");
+	}
+	bind->catalog = input.inputs[0].ToString();
+	bind->table = StringUtil::Lower(input.inputs[1].ToString());
+	for (auto &kv : input.named_parameters) {
+		auto key = StringUtil::Lower(duckdb_compat::Str(kv.first));
+		auto &v = kv.second;
+		if (v.IsNull()) {
+			continue;
+		}
+		if (key == "target") {
+			bind->target_text = v.ToString();
+		} else if (key == "query") {
+			bind->query = v.ToString();
+		} else if (key == "fields") {
+			for (auto &f : ListValue::GetChildren(v)) {
+				bind->fields.push_back(StringUtil::Lower(f.ToString()));
+			}
+		} else if (key == "deletes") {
+			bind->deletes = StringUtil::Lower(v.ToString());
+			if (bind->deletes != "auto" && bind->deletes != "audit" && bind->deletes != "reconcile" && bind->deletes != "none") {
+				SyncError("deletes is 'auto', 'audit', 'reconcile' or 'none', not '" + bind->deletes + "'");
+			}
+		} else if (key == "overlap") {
+			bind->overlap = IntervalValue::Get(v);
+		} else if (key == "full") {
+			bind->full = BooleanValue::Get(v);
+		} else if (key == "max_delete") {
+			bind->max_delete = BigIntValue::Get(v);
+		}
+	}
+	if (bind->target_text.empty()) {
+		SyncError("name the target table: target := 'mydb.main." + bind->table + "'");
+	}
+	auto parts = StringUtil::Split(bind->target_text, '.');
+	if (parts.size() == 3) {
+		bind->target_db = parts[0], bind->target_schema = parts[1], bind->target_table = parts[2];
+	} else if (parts.size() == 2) {
+		bind->target_db = parts[0], bind->target_table = parts[1];
+	} else if (parts.size() == 1) {
+		bind->target_db = duckdb_compat::Str(DatabaseManager::GetDefaultDatabase(context)), bind->target_table = parts[0];
+	} else {
+		SyncError("the target is database.schema.table, not '" + bind->target_text + "'");
+	}
+	auto target_catalog = Catalog::GetCatalogEntry(context, duckdb_compat::Ident(bind->target_db));
+	if (!target_catalog) {
+		SyncError("the database '" + bind->target_db + "' of the target is not attached");
+	}
+	if (target_catalog->GetCatalogType() == "servicenow") {
+		SyncError("the target must be a table in a DuckDB database, not in the ServiceNow catalog '" + bind->target_db + "'");
+	}
+	bind->target_text = bind->target_db + "." + bind->target_schema + "." + bind->target_table;
+	types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT,
+	         LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
+	         LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ, LogicalType::INTERVAL, LogicalType::BIGINT, LogicalType::VARCHAR};
+	duckdb_compat::AssignBindNames(names, {"run_id", "target", "mode", "rows_read", "inserted", "updated", "unchanged", "left_query",
+	                                       "deleted", "restored", "deletes_by", "watermark", "duration", "conversion_failures",
+	                                       "note"});
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> SyncInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<SyncState>();
+}
+
+struct RunResult {
+	string run_id, mode = "incremental", deletes_by = "none", note;
+	int64_t rows_read = 0, inserted = 0, updated = 0, unchanged = 0, left_query = 0, deleted = 0, restored = 0, failures = 0;
+	Value watermark = Value(LogicalType::TIMESTAMP_TZ);
+};
+
+string Join(const vector<string> &list, const string &sep) {
+	string out;
+	for (auto &s : list) {
+		out += (out.empty() ? "" : sep) + s;
+	}
+	return out;
+}
+
+//! One run; throws on any error after rolling back.
+RunResult Sync(ClientContext &context, const SyncBind &b) {
+	RunResult out;
+	out.run_id = NewRunId();
+	Internal sql(context);
+	const string db = Quote(b.target_db), schema = Quote(b.target_schema);
+	const string target = db + "." + schema + "." + Quote(b.target_table);
+	const string meta = db + "._servicenow";
+	sql.Run("CREATE SCHEMA IF NOT EXISTS " + meta);
+	sql.Run("CREATE TABLE IF NOT EXISTS " + meta +
+	        ".sync_state (target VARCHAR, instance VARCHAR, \"table\" VARCHAR, query VARCHAR, fields VARCHAR, generation INTEGER, "
+	        "watermark TIMESTAMPTZ, audit_cursor TIMESTAMPTZ, last_reconcile TIMESTAMPTZ, running_since TIMESTAMPTZ, run_id VARCHAR)");
+	sql.Run("CREATE TABLE IF NOT EXISTS " + meta +
+	        ".sync_runs (run_id VARCHAR, target VARCHAR, started TIMESTAMPTZ, finished TIMESTAMPTZ, mode VARCHAR, committed BOOLEAN, "
+	        "rows_read BIGINT, inserted BIGINT, updated BIGINT, unchanged BIGINT, left_query BIGINT, deleted BIGINT, restored BIGINT, "
+	        "deletes_by VARCHAR, watermark TIMESTAMPTZ, error VARCHAR, note VARCHAR)");
+
+	// the columns: sys_id, sys_updated_on and the requested ones, with the live table's types
+	const string source_table = Quote(b.catalog) + ".main." + Quote(b.table);
+	auto described = sql.Run("SELECT column_name, column_type FROM (DESCRIBE " + source_table + ")");
+	vector<string> columns, types;
+	std::map<string, string> available;
+	for (auto &row : described) {
+		available[row[0].ToString()] = row[1].ToString();
+	}
+	vector<string> wanted = b.fields;
+	if (wanted.empty()) {
+		for (auto &row : described) {
+			wanted.push_back(row[0].ToString());
+		}
+	}
+	for (auto required : {"sys_id", "sys_updated_on"}) {
+		if (std::find(wanted.begin(), wanted.end(), required) == wanted.end()) {
+			wanted.insert(wanted.begin(), required);
+		}
+	}
+	for (auto &w : wanted) {
+		if (!available.count(w)) {
+			SyncError(b.table + " has no field '" + w + "'");
+		}
+		columns.push_back(w);
+		types.push_back(available[w]);
+	}
+	string fields_text = "[" + Join(b.fields, ", ") + "]";
+
+	// state: one row per target, for one table, query and field list
+	auto state = sql.Run("SELECT \"table\", query, fields, watermark, generation FROM " + meta + ".sync_state WHERE target = " +
+	                     Literal(b.target_text));
+	Value watermark(LogicalType::TIMESTAMP_TZ);
+	int32_t generation = 1;
+	if (!state.empty() && !b.full) {
+		auto table = state[0][0].ToString(), query = state[0][1].ToString(), fields = state[0][2].ToString();
+		if (table != b.table || query != b.query) {
+			SyncError(b.target_text + " mirrors " + table + (query.empty() ? "" : " with query '" + query + "'") + ", not " + b.table +
+			          (b.query.empty() ? "" : " with query '" + b.query + "'") + "; use another target, or full := true to load it anew");
+		}
+		if (fields != fields_text) {
+			SyncError(b.target_text + " mirrors " + table + " with the fields " + (fields == "[]" ? "all" : fields) + ", not " +
+			          (b.fields.empty() ? "all" : fields_text) + "; use another target, or full := true to load it anew");
+		}
+		watermark = state[0][3];
+		generation = state[0][4].GetValue<int32_t>();
+	} else if (!state.empty()) {
+		generation = state[0][4].GetValue<int32_t>() + 1;
+	}
+
+	const auto started_at = Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::GetCurrentTimestamp()));
+	sql.Run("BEGIN");
+	try {
+		if (b.full) {
+			sql.Run("DROP TABLE IF EXISTS " + target);
+		}
+		const bool exists = sql.One("SELECT count(*) FROM duckdb_tables() WHERE database_name = " + Literal(b.target_db) +
+		                            " AND schema_name = " + Literal(b.target_schema) + " AND table_name = " +
+		                            Literal(b.target_table))
+		                        .GetValue<int64_t>() > 0;
+		if (!exists) {
+			string ddl;
+			for (idx_t i = 0; i < columns.size(); i++) {
+				ddl += (i ? ", " : "") + Quote(columns[i]) + " " + types[i];
+			}
+			sql.Run("CREATE TABLE " + target + " (" + ddl + ")");
+		}
+		if (!exists || sql.One("SELECT count(*) FROM " + target).GetValue<int64_t>() == 0) {
+			watermark = Value(LogicalType::TIMESTAMP_TZ); // a missing or empty target is loaded in full
+		}
+		out.mode = watermark.IsNull() ? "full" : "incremental";
+
+		string list;
+		for (auto &c : columns) {
+			list += (list.empty() ? "" : ", ") + Quote(c);
+		}
+		const string source = b.query.empty() ? source_table
+		                                      : "servicenow_query(" + Literal(b.catalog) + ", " + Literal(b.table) + ", " +
+		                                            Literal(b.query) + ")";
+		string where;
+		if (!watermark.IsNull()) { // computed here: TIMESTAMPTZ arithmetic in SQL would need ICU
+			const int64_t span = b.overlap.micros + (b.overlap.days + int64_t(b.overlap.months) * 30) * Interval::MICROS_PER_DAY;
+			const auto from = Value::TIMESTAMPTZ(timestamp_tz_t(watermark.GetValue<timestamp_tz_t>().value - span));
+			where = " WHERE sys_updated_on >= " + from.ToSQLString();
+		}
+		sql.Run("CREATE OR REPLACE TEMP TABLE _sn_delta AS SELECT " + list + " FROM " + source + where +
+		        " QUALIFY row_number() OVER (PARTITION BY sys_id ORDER BY sys_updated_on DESC NULLS LAST) = 1");
+		out.rows_read = sql.One("SELECT count(*) FROM _sn_delta").GetValue<int64_t>();
+		string same;
+		for (auto &c : columns) {
+			same += (same.empty() ? "" : " AND ") + string("d.") + Quote(c) + " IS NOT DISTINCT FROM t." + Quote(c);
+		}
+		auto counts = sql.Run("SELECT count(t.sys_id), count(t.sys_id) FILTER (WHERE " + same + ") FROM _sn_delta d LEFT JOIN " +
+		                      target + " t ON t.sys_id = d.sys_id");
+		const auto existing = counts[0][0].GetValue<int64_t>();
+		out.unchanged = counts[0][1].GetValue<int64_t>();
+		out.updated = existing - out.unchanged;
+		out.inserted = out.rows_read - existing;
+		sql.Run("DELETE FROM " + target + " USING _sn_delta WHERE " + target + ".sys_id = _sn_delta.sys_id");
+		sql.Run("INSERT INTO " + target + " BY NAME SELECT " + list + " FROM _sn_delta");
+
+		// the new watermark: the newest record read, never lower than before
+		auto newest = sql.One("SELECT max(sys_updated_on) FROM " + target);
+		if (!newest.IsNull() && (watermark.IsNull() || newest > watermark)) {
+			watermark = newest;
+		}
+		out.watermark = watermark;
+		sql.Run("DELETE FROM " + meta + ".sync_state WHERE target = " + Literal(b.target_text));
+		sql.Run("INSERT INTO " + meta + ".sync_state VALUES (" + Literal(b.target_text) + ", NULL, " + Literal(b.table) + ", " +
+		        Literal(b.query) + ", " + Literal(fields_text) + ", " + std::to_string(generation) + ", " +
+		        watermark.ToSQLString() + ", NULL, NULL, NULL, NULL)");
+		const auto finished_at = Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::GetCurrentTimestamp()));
+		sql.Run("INSERT INTO " + meta + ".sync_runs VALUES (" + Literal(out.run_id) + ", " + Literal(b.target_text) + ", " +
+		        started_at.ToSQLString() + ", " + finished_at.ToSQLString() + ", " + Literal(out.mode) + ", true, " +
+		        std::to_string(out.rows_read) + ", " + std::to_string(out.inserted) + ", " + std::to_string(out.updated) + ", " +
+		        std::to_string(out.unchanged) + ", " + std::to_string(out.left_query) + ", " + std::to_string(out.deleted) + ", " +
+		        std::to_string(out.restored) + ", " + Literal(out.deletes_by) + ", " + watermark.ToSQLString() + ", NULL, " +
+		        Literal(out.note) + ")");
+		sql.Run("COMMIT");
+	} catch (...) {
+		try {
+			sql.Run("ROLLBACK");
+		} catch (...) {
+		}
+		throw;
+	}
+	return out;
+}
+
+void SyncScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &bind = input.bind_data->Cast<SyncBind>();
+	auto &state = input.global_state->Cast<SyncState>();
+	if (state.done) {
+		duckdb_compat::SetChildCardinality(output, 0);
+		return;
+	}
+	state.done = true;
+	if (!context.transaction.IsAutoCommit()) {
+		SyncError("servicenow_sync commits on its own; run it outside BEGIN ... COMMIT");
+	}
+	const auto started = std::chrono::steady_clock::now();
+	auto r = Sync(context, bind);
+	const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
+	vector<Value> row = {Value(r.run_id),
+	                     Value(bind.target_text),
+	                     Value(r.mode),
+	                     Value::BIGINT(r.rows_read),
+	                     Value::BIGINT(r.inserted),
+	                     Value::BIGINT(r.updated),
+	                     Value::BIGINT(r.unchanged),
+	                     Value::BIGINT(r.left_query),
+	                     Value::BIGINT(r.deleted),
+	                     Value::BIGINT(r.restored),
+	                     Value(r.deletes_by),
+	                     r.watermark,
+	                     Value::INTERVAL(interval_t {0, 0, micros}),
+	                     Value::BIGINT(r.failures),
+	                     r.note.empty() ? Value() : Value(r.note)};
+	for (idx_t i = 0; i < row.size(); i++) {
+		output.SetValue(i, 0, row[i]);
+	}
+	duckdb_compat::SetChildCardinality(output, 1);
+}
+
+} // namespace
+
+void RegisterSync(ExtensionLoader &loader) {
+	TableFunction sync(kSync, {LogicalType::VARCHAR, LogicalType::VARCHAR}, SyncScan, SyncBindFn, SyncInit);
+	duckdb_compat::AddNamedParameter(sync, "target", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(sync, "query", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(sync, "fields", LogicalType::LIST(LogicalType::VARCHAR));
+	duckdb_compat::AddNamedParameter(sync, "deletes", LogicalType::VARCHAR);
+	duckdb_compat::AddNamedParameter(sync, "overlap", LogicalType::INTERVAL);
+	duckdb_compat::AddNamedParameter(sync, "full", LogicalType::BOOLEAN);
+	duckdb_compat::AddNamedParameter(sync, "max_delete", LogicalType::BIGINT);
+	CreateTableFunctionInfo info(Named(sync, {"catalog", "table"}));
+	FunctionDescription d;
+	d.parameter_names = {"catalog", "table"};
+	d.description = "servicenow_sync(catalog, table, target := 'db.schema.table', query, fields, deletes, overlap, full, max_delete): "
+	                "an incremental mirror of a ServiceNow table into a table of any attached DuckDB database. Each run reads what "
+	                "changed since the last one and commits on its own; the state is kept in the target database (_servicenow).";
+	d.examples = {"CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident')"};
+	d.categories = {"servicenow"};
+	info.descriptions.push_back(std::move(d));
+	loader.RegisterFunction(std::move(info));
+}
+
+} // namespace servicenow
+} // namespace duckdb
