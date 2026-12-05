@@ -195,6 +195,34 @@ is a call of its own (README).
 
 Not done: naming the encoded query `query` in `servicenow_query` as in `servicenow_aggregate`; it is positional there.
 
+## Phase 9, staged writes (2026-12-05)
+
+**Crew review 11, design** (design and usability on Claude, security on Codex; correctness on Muse failed on a quota error), on
+`docs/design/phase-9-writes.md` before any write code. Verdict: request changes. Every finding was checked against the code or DuckDB's
+source; all were taken:
+
+| Finding | Decision |
+|---|---|
+| An INSERT would have sent `""` for every column it does not name, clearing the instance's defaults | Only named columns are sent (`column_index_map`); an explicit NULL clears |
+| `MERGE` and, on 2.0.1, `ON CONFLICT` reach the INSERT/UPDATE/DELETE hooks through DuckDB's default `PlanMergeInto` | Overridden and refused |
+| A change sent again after a 429 could overtake a later change of the same record; dependants in one batch cannot be skipped | A batch is a prefix of the queue, never holds one record twice nor a child of an INSERT in it; re-queue at the head, capped, halving |
+| The display lookup built an encoded query from user input | The pushdown literal check first |
+| Batch answers were not reconciled fail-closed | Unique ids; missing, repeated or contradictory ids are `unknown`; an INSERT counts as applied only when its `sys_id` is echoed |
+| Ctrl-C or any exception on the commit path could call a sent batch "not sent" or lose the log | Submitted batches are `unknown` whatever the exception; COMMIT catches everything, publishes the log, returns the error |
+| The encoding table did not match the catalog's types (TIMESTAMPTZ, currency and list are STRUCTs; `1e+21`) | Derived from `LogicalTypeOf`, tested over every kind; currency writes refused until a contract test; fixed notation |
+| Some error types keep a DuckDB transaction alive: a statement failing at row 500 would have left 499 rows staged | Statement-local buffers, appended at `Finalize` |
+| A 4xx on the batch call itself (nothing ran) was `unknown` | `skipped`, with advice; a 401 with OAuth renews and sends once more |
+| Catching a VARCHAR→STRUCT cast cannot work for `INSERT … VALUES` (DuckDB's binder fails first) | Promise narrowed to UPDATE SET and INSERT … SELECT; README |
+| No bound on UPDATE without WHERE, on one record matched twice, on staged memory | Decided by the user: `servicenow_max_write_rows` (10,000) and DELETE without WHERE refused; matched twice and 256 MB refused |
+| Error texts hid the cause and missed combinations | One generator, the first rejection inline, table-tested |
+| §5.4 values not stored as sent | Decided by the user: COMMIT succeeds, `verification` column, opt-in `servicenow_strict_writes` |
+| Unknown INSERTs and DELETEs can be resolved by reading the `sys_id` | Done after the flush; PATCH stays unknown |
+| POST with an existing `sys_id`, currency format, sub-request 429: unverified | Contract tests on the real instance |
+| Smaller texts: ATTACH options, re-ATTACH line, BY NAME advice, row-id position from the logical operator, own module | Taken |
+
+Not taken: checking `max_length` while staging. The dictionary's length is not enforced the same way for every type, and
+`verification` shows a value the instance cut.
+
 ## Open
 
 
