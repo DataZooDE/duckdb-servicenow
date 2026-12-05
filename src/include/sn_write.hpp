@@ -24,6 +24,7 @@ struct WriteTarget {
 	bool writable = false;
 	bool allow_delete = false;
 	string route = "table";
+	string data_source; // route 'ire'
 };
 
 PhysicalOperator &PlanSnInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,

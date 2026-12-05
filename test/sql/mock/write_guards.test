@@ -241,7 +241,7 @@ ATTACH '' AS snr (TYPE servicenow, SECRET sn, READ_ONLY false, WRITE_ROUTES {'in
 statement error
 UPDATE snr.incident SET short_description = 'x' WHERE number = 'INC0010001';
 ----
-<REGEX>:.*UPDATE on incident: WRITE_ROUTES sends it by the route 'import_set', which is not implemented in this release; only the Table API route \('table'\) is.*
+<REGEX>:.*UPDATE incident: WRITE_ROUTES sends it as an import set, but incident is not a staging table \(it does not extend sys_import_set_row\).*
 
 statement ok
 UPDATE snr.problem SET short_description = 'problem via the table route' WHERE number = (SELECT min(number) FROM sn.problem);

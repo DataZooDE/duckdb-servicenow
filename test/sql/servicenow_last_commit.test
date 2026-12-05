@@ -20,6 +20,8 @@ error_message	VARCHAR
 error_detail	VARCHAR
 transform_status	VARCHAR
 ire_result	JSON
+target_table	VARCHAR
+target_sys_id	VARCHAR
 
 query I
 SELECT count(*) FROM servicenow_last_commit();

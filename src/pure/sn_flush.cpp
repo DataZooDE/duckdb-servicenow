@@ -64,6 +64,12 @@ std::string Str(yyjson_val *v) {
 
 //! The path of a sub-request: the table, the record, the fields to echo.
 std::string Url(const Change &c) {
+	if (c.route == Route::IMPORT_SET) {
+		return "/api/now/import/" + c.table;
+	}
+	if (c.route == Route::IRE) {
+		return "/api/now/identifyreconcile?sysparm_data_source=" + c.data_source;
+	}
 	std::string url = "/api/now/table/" + c.table;
 	if (c.op != ChangeOp::INSERT) {
 		url += "/" + c.sys_id;
@@ -82,19 +88,24 @@ std::string Body(const Change &c) {
 	if (c.op == ChangeOp::DELETE) {
 		return std::string();
 	}
-	std::string body = "{";
-	if (c.op == ChangeOp::INSERT) {
-		body += "\"sys_id\":\"" + JsonEscaped(c.sys_id) + "\"";
+	std::string values = "{";
+	if ((c.op == ChangeOp::INSERT && c.route == Route::TABLE) || (c.route == Route::IRE && c.op == ChangeOp::UPDATE)) {
+		values += "\"sys_id\":\"" + JsonEscaped(c.sys_id) + "\"";
 	}
 	for (auto &f : c.fields) {
-		body += (body.size() > 1 ? "," : "") + std::string("\"") + JsonEscaped(f.name) + "\":\"" + JsonEscaped(f.value) + "\"";
+		values += (values.size() > 1 ? "," : "") + std::string("\"") + JsonEscaped(f.name) + "\":\"" + JsonEscaped(f.value) + "\"";
 	}
-	return body + "}";
+	values += "}";
+	if (c.route == Route::IRE) {
+		return "{\"items\":[{\"className\":\"" + JsonEscaped(c.table) + "\",\"values\":" + values + "}]}";
+	}
+	return values;
 }
 
 std::string SubRequest(const Change &c, const std::string &id) {
 	auto body = Body(c);
-	return "{\"id\":\"" + id + "\",\"method\":\"" + (c.op == ChangeOp::INSERT ? "POST" : c.op == ChangeOp::UPDATE ? "PATCH" : "DELETE") +
+	return "{\"id\":\"" + id + "\",\"method\":\"" +
+	       (c.op == ChangeOp::INSERT || c.route != Route::TABLE ? "POST" : c.op == ChangeOp::UPDATE ? "PATCH" : "DELETE") +
 	       "\",\"url\":\"" + JsonEscaped(Url(c)) +
 	       "\",\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"},{\"name\":\"Accept\",\"value\":"
 	       "\"application/json\"}],\"body\":\"" +
@@ -155,7 +166,7 @@ std::string Applied(size_t n) {
 
 std::string Name(const Change &c) {
 	return std::string(c.op == ChangeOp::INSERT ? "insert into " : c.op == ChangeOp::UPDATE ? "update of " : "delete of ") + c.table +
-	       " " + c.sys_id;
+	       (c.sys_id.empty() ? std::string() : " " + c.sys_id);
 }
 
 //! "a, b and c" of the counts that are not zero.
@@ -251,7 +262,7 @@ void Flush::Settle(size_t i, Outcome status, int http_status, std::string messag
 	}
 	c.error_message = Redacted(message);
 	c.error_detail = Redacted(detail);
-	if (status != Outcome::APPLIED) {
+	if (status != Outcome::APPLIED && !c.sys_id.empty()) {
 		broken.insert(c.sys_id);
 	}
 }
@@ -293,6 +304,10 @@ bool Flush::Next(std::vector<size_t> &batch, std::string &request_json) {
 		for (auto &to : c.points_to) {
 			child = child || created_here.count(to);
 		}
+		// a transform map's coalesce and IRE's identification are unknown here: such a change goes alone
+		if (c.route != Route::TABLE && !batch.empty()) {
+			break;
+		}
 		auto sub = SubRequest(c, std::to_string(i + 1));
 		if (kEnvelope + sub.size() > limits.max_bytes) {
 			queue.pop_front();
@@ -305,12 +320,17 @@ bool Flush::Next(std::vector<size_t> &batch, std::string &request_json) {
 		}
 		queue.pop_front();
 		batch.push_back(i);
-		in_batch.insert(c.sys_id);
-		if (c.op == ChangeOp::INSERT) {
+		if (!c.sys_id.empty()) {
+			in_batch.insert(c.sys_id);
+		}
+		if (c.op == ChangeOp::INSERT && !c.sys_id.empty()) {
 			created_here.insert(c.sys_id);
 		}
 		bytes += (subs.empty() ? 0 : 1) + sub.size();
 		subs += (subs.empty() ? "" : ",") + sub;
+		if (c.route != Route::TABLE) {
+			break;
+		}
 	}
 	if (batch.empty()) {
 		return false;
@@ -434,6 +454,14 @@ void Flush::Answered(const std::vector<size_t> &batch, const std::string &respon
 			       e.detail);
 			continue;
 		}
+		if (c.route == Route::IMPORT_SET) {
+			DecodeImport(i, status, body);
+			continue;
+		}
+		if (c.route == Route::IRE) {
+			DecodeIre(i, status, body);
+			continue;
+		}
 		if (c.op == ChangeOp::DELETE) {
 			Settle(i, Outcome::APPLIED, status, "");
 			continue;
@@ -450,11 +478,104 @@ void Flush::Answered(const std::vector<size_t> &batch, const std::string &respon
 	}
 	yyjson_doc_free(doc);
 	Requeue(std::move(again));
+	for (auto i : batch) { // what a transform map or IRE did is not known: nothing more is sent after it
+		if (changes[i].route != Route::TABLE && changes[i].status == Outcome::UNKNOWN) {
+			Stop("the flush stopped");
+			break;
+		}
+	}
+}
+
+void Flush::DecodeImport(size_t i, int status, const std::string &body) {
+	auto &c = changes[i];
+	auto doc = yyjson_read(body.data(), body.size(), 0);
+	auto results = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "result") : nullptr;
+	if (!yyjson_is_arr(results) || yyjson_arr_size(results) == 0) {
+		yyjson_doc_free(doc);
+		Settle(i, Outcome::UNKNOWN, status, "the answer did not show what the transform map did; check by the coalesce field before "
+		                                    "running it again");
+		return;
+	}
+	std::string statuses, errors;
+	size_t idx, max;
+	yyjson_val *r;
+	yyjson_arr_foreach(results, idx, max, r) {
+		auto st = Str(yyjson_obj_get(r, "status"));
+		statuses += (statuses.empty() ? "" : ",") + st;
+		if (st == "error") {
+			auto msg = Str(yyjson_obj_get(r, "error_message"));
+			if (msg.empty()) {
+				msg = Str(yyjson_obj_get(r, "status_message"));
+			}
+			errors += (errors.empty() ? "" : "; ") + std::string("the transform map ") + Str(yyjson_obj_get(r, "transform_map")) + ": " + msg;
+		} else if (c.target_sys_id.empty() && (st == "inserted" || st == "updated")) {
+			c.target_table = Str(yyjson_obj_get(r, "table"));
+			c.target_sys_id = Str(yyjson_obj_get(r, "sys_id"));
+		}
+	}
+	yyjson_doc_free(doc);
+	c.transform_status = statuses;
+	if (!errors.empty()) {
+		Settle(i, Outcome::REJECTED, status, errors);
+		return;
+	}
+	Settle(i, Outcome::APPLIED, status, "");
+	c.verification = Verification::UNVERIFIABLE;
+}
+
+void Flush::DecodeIre(size_t i, int status, const std::string &body) {
+	auto &c = changes[i];
+	auto doc = yyjson_read(body.data(), body.size(), 0);
+	auto items = doc ? yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc), "result"), "items") : nullptr;
+	auto item = yyjson_is_arr(items) && yyjson_arr_size(items) == 1 ? yyjson_arr_get(items, 0) : nullptr;
+	if (!item) {
+		yyjson_doc_free(doc);
+		Settle(i, Outcome::UNKNOWN, status, "the answer did not show what IRE did; check by the identifying fields before running it "
+		                                    "again");
+		return;
+	}
+	size_t len = 0;
+	auto text = yyjson_val_write(item, 0, &len);
+	c.ire_result = Redacted(std::string(text ? text : "", len));
+	free(text);
+	if (c.ire_result.size() > 4000) {
+		c.ire_result = c.ire_result.substr(0, 4000);
+	}
+	const auto operation = Str(yyjson_obj_get(item, "operation")), sys_id = Str(yyjson_obj_get(item, "sysId"));
+	std::string errors;
+	auto list = yyjson_obj_get(item, "errors");
+	size_t idx, max;
+	yyjson_val *e;
+	if (yyjson_is_arr(list)) {
+		yyjson_arr_foreach(list, idx, max, e) {
+			errors += (errors.empty() ? "" : "; ") + Str(yyjson_obj_get(e, "error")) + ": " + Str(yyjson_obj_get(e, "message"));
+		}
+	}
+	yyjson_doc_free(doc);
+	if (!errors.empty()) {
+		Settle(i, Outcome::REJECTED, status, "IRE: " + errors);
+		return;
+	}
+	if (operation != "INSERT" && operation != "UPDATE" && operation != "NO_CHANGE") {
+		Settle(i, Outcome::UNKNOWN, status, "IRE answered '" + operation + "'; check by the identifying fields before running it again");
+		return;
+	}
+	if (c.op == ChangeOp::UPDATE && (operation == "INSERT" || sys_id != c.sys_id)) {
+		Settle(i, Outcome::UNKNOWN, status, "IRE answered " + operation + " of " + sys_id + " for an update of " + c.sys_id +
+		                                    ": possibly a duplicate CI; check it before running anything again");
+		return;
+	}
+	c.target_table = c.table;
+	c.target_sys_id = sys_id;
+	c.transform_status = operation;
+	Settle(i, Outcome::APPLIED, status, "");
+	c.verification = Verification::UNVERIFIABLE;
 }
 
 void Flush::Lost(const std::vector<size_t> &batch, const std::string &cause) {
 	for (auto i : batch) {
-		Settle(i, Outcome::UNKNOWN, 0, cause);
+		Settle(i, Outcome::UNKNOWN, 0,
+		       changes[i].route == Route::TABLE ? cause : cause + "; check by the coalesce or identifying fields before running it again");
 	}
 	if (unknown_cause.empty()) {
 		unknown_cause = Redacted(cause);
@@ -483,7 +604,7 @@ void Flush::Cancel() {
 std::vector<size_t> Flush::Unsettled() const {
 	std::vector<size_t> out;
 	for (size_t i = 0; i < changes.size(); i++) {
-		if (changes[i].status == Outcome::UNKNOWN && changes[i].op != ChangeOp::UPDATE) {
+		if (changes[i].status == Outcome::UNKNOWN && changes[i].op != ChangeOp::UPDATE && changes[i].route == Route::TABLE) {
 			out.push_back(i);
 		}
 	}
@@ -586,6 +707,15 @@ std::string Flush::ErrorText(bool strict) const {
 		const std::string rest = applied ? Applied(applied) + " (ServiceNow has no rollback)" : std::string("none was applied");
 		return std::to_string(skipped) + " of " + Counted(total) + (skipped == 1 ? " was" : " were") + " skipped (not sent); " + rest +
 		       "." + first("skipped", *first_skipped) + see;
+	}
+	size_t ignored = 0;
+	for (auto &c : changes) {
+		ignored += c.status == Outcome::APPLIED && (c.transform_status.find("ignored") != std::string::npos ||
+		                                            c.transform_status.find("skipped") != std::string::npos);
+	}
+	if (strict && ignored) {
+		return "The transform map ignored or skipped " + std::to_string(ignored) + " of " + std::to_string(total) +
+		       (total == 1 ? " row" : " rows") + "; nothing was written for " + (ignored == 1 ? "it" : "them") + "." + see;
 	}
 	if (strict && different) {
 		if (total == 1) {

@@ -12,6 +12,8 @@ namespace duckdb {
 namespace servicenow {
 
 enum class ChangeOp { INSERT, UPDATE, DELETE };
+//! How a change is sent: the Table API, a staging table's Import Set API (its transform map decides), or IRE.
+enum class Route { TABLE, IMPORT_SET, IRE };
 enum class Outcome { PENDING, APPLIED, REJECTED, UNKNOWN, SKIPPED };
 //! How the stored value of a written field is compared with the one sent.
 enum class Check { NONE, EXACT, NUMBER, INTEGER };
@@ -34,12 +36,18 @@ struct Change {
 	std::vector<WrittenField> fields;
 	std::vector<std::string> points_to; // sys_ids in its reference and list values
 	bool own_sys_id = false;              // INSERT: the user gave the sys_id (a record with it may have existed before)
+	Route route = Route::TABLE;
+	std::string data_source; // IRE
 
 	Outcome status = Outcome::PENDING;
 	Verification verification = Verification::NONE;
 	int http_status = 0;
 	std::string error_message;
 	std::string error_detail;
+	std::string target_table;     // import set, IRE: the record the transform map or IRE wrote
+	std::string target_sys_id;
+	std::string transform_status; // import set: inserted, updated, ignored, skipped, error (several: comma-separated)
+	std::string ire_result;       // IRE: the item's answer, at most 4 KB
 };
 
 struct FlushLimits {
@@ -81,6 +89,8 @@ private:
 	void Requeue(std::vector<size_t> again);
 	void Stop(const std::string &why);
 	void Verify(Change &c, const void *result);
+	void DecodeImport(size_t change, int http_status, const std::string &body);
+	void DecodeIre(size_t change, int http_status, const std::string &body);
 	std::string Redacted(const std::string &text) const;
 
 	std::vector<Change> changes;

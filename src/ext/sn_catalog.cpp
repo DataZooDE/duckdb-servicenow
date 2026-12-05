@@ -122,6 +122,31 @@ vector<std::pair<string, string>> Routes(const Value &routes) {
 	return out;
 }
 
+//! A member of the first entry that matches the table (for example its data_source); "" if none.
+string RouteMemberOf(const Value &routes, const string &table, const string &member) {
+	if (routes.IsNull() || routes.type().id() != LogicalTypeId::STRUCT) {
+		return "";
+	}
+	auto &names = StructType::GetChildTypes(routes.type());
+	for (idx_t i = 0; i < names.size(); i++) {
+		if (!MatchGlob(StringUtil::Lower(duckdb_compat::Str(names[i].first)), table)) {
+			continue;
+		}
+		auto &entry = StructValue::GetChildren(routes)[i];
+		if (entry.type().id() != LogicalTypeId::STRUCT) {
+			return "";
+		}
+		auto &keys = StructType::GetChildTypes(entry.type());
+		for (idx_t k = 0; k < keys.size(); k++) {
+			if (StringUtil::Lower(duckdb_compat::Str(keys[k].first)) == member && !StructValue::GetChildren(entry)[k].IsNull()) {
+				return StructValue::GetChildren(entry)[k].ToString();
+			}
+		}
+		return "";
+	}
+	return "";
+}
+
 //! The route of the first pattern that matches the table; 'table' if none does.
 string RouteOf(const Value &routes, const string &table) {
 	for (auto &r : Routes(routes)) {
@@ -616,6 +641,7 @@ public:
 		target->writable = config.writable;
 		target->allow_delete = config.allow_delete;
 		target->route = RouteOf(config.write_routes, target->schema.name);
+		target->data_source = RouteMemberOf(config.write_routes, target->schema.name, "data_source");
 		return target;
 	}
 

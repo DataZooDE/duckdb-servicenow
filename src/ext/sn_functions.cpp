@@ -452,9 +452,10 @@ unique_ptr<FunctionData> LastCommitBind(ClientContext &, TableFunctionBindInput 
                                         duckdb_compat::BindNames &names) {
 	types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
-	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::JSON()};
+	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::JSON(), LogicalType::VARCHAR, LogicalType::VARCHAR};
 	duckdb_compat::AssignBindNames(names, {"seq", "instance", "table_name", "op", "route", "sys_id", "status", "verification",
-	                                       "http_status", "error_message", "error_detail", "transform_status", "ire_result"});
+	                                       "http_status", "error_message", "error_detail", "transform_status", "ire_result",
+	                                       "target_table", "target_sys_id"});
 	return make_uniq<TableFunctionData>();
 }
 
@@ -478,15 +479,17 @@ void LastCommitScan(ClientContext &, TableFunctionInput &input, DataChunk &outpu
 		output.SetValue(1, n, data.instance.empty() ? Value() : Value(data.instance));
 		output.SetValue(2, n, Value(c.table));
 		output.SetValue(3, n, Value(OpName(c.op)));
-		output.SetValue(4, n, Value("table"));
-		output.SetValue(5, n, Value(c.sys_id));
+		output.SetValue(4, n, Value(c.route == Route::IMPORT_SET ? "import_set" : c.route == Route::IRE ? "ire" : "table"));
+		output.SetValue(5, n, text(c.sys_id));
 		output.SetValue(6, n, text(OutcomeName(c.status)));
 		output.SetValue(7, n, text(VerificationName(c.verification)));
 		output.SetValue(8, n, c.http_status ? Value::INTEGER(c.http_status) : Value(LogicalType::INTEGER));
 		output.SetValue(9, n, text(c.error_message));
 		output.SetValue(10, n, text(c.error_detail));
-		output.SetValue(11, n, Value());
-		output.SetValue(12, n, Value(LogicalType::JSON()));
+		output.SetValue(11, n, text(c.transform_status));
+		output.SetValue(12, n, c.ire_result.empty() ? Value(LogicalType::JSON()) : Value(c.ire_result).DefaultCastAs(LogicalType::JSON()));
+		output.SetValue(13, n, text(c.target_table));
+		output.SetValue(14, n, text(c.target_sys_id));
 	}
 	duckdb_compat::SetChildCardinality(output, n);
 }

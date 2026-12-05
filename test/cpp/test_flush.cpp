@@ -603,3 +603,145 @@ TEST_CASE("an answer that is not JSON is a lost batch", "[flush]") {
 	REQUIRE(flush.ErrorText(false) == "The outcome of 1 change is unknown (the answer to the batch request was not JSON): check the "
 	                                  "record before retrying. See servicenow_last_commit().");
 }
+
+namespace {
+
+Change Staged(int n, std::string correlation) {
+	Change c;
+	c.table = "u_imp_duckdb_incident";
+	c.op = ChangeOp::INSERT;
+	c.route = Route::IMPORT_SET;
+	c.fields = {{"u_correlation_id", correlation, Check::NONE}, {"u_short_description", "from SAP " + std::to_string(n), Check::NONE}};
+	return c;
+}
+
+Change Ci(const std::string &name, ChangeOp op = ChangeOp::INSERT, const std::string &sys_id = "") {
+	Change c;
+	c.table = "cmdb_ci_computer";
+	c.op = op;
+	c.route = Route::IRE;
+	c.data_source = "DuckDB";
+	c.sys_id = sys_id;
+	c.fields = {{"name", name, Check::NONE}, {"ram", "8192", Check::NONE}};
+	return c;
+}
+
+std::string Imported(const std::string &status, const std::string &sys_id, const std::string &extra = "") {
+	return R"({"import_set":"ISET0010001","staging_table":"u_imp_duckdb_incident","result":[{"transform_map":"DuckDB incident","table":"incident","display_name":"number","display_value":"INC0010099","status":")" +
+	       status + R"(","sys_id":")" + sys_id + "\"" + extra + "}]}";
+}
+
+std::string Reconciled(const std::string &operation, const std::string &sys_id, const std::string &errors = "") {
+	return R"({"result":{"items":[{"className":"cmdb_ci_computer","operation":")" + operation + R"(","sysId":")" + sys_id +
+	       R"(","errorCount":)" + (errors.empty() ? "0" : "1") + (errors.empty() ? "" : R"(,"errors":)" + errors) + "}]}}";
+}
+
+} // namespace
+
+TEST_CASE("import-set and IRE changes: their own requests, one per batch", "[flush][governed]") {
+	std::vector<Change> changes = {Staged(1, "PO-1"), Staged(2, "PO-2"), Ci("duckdb-sn-test-pc1"), Update(5)};
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {0});
+	auto subs = Parse(request);
+	REQUIRE(subs[0].method == "POST");
+	REQUIRE(subs[0].url == "/api/now/import/u_imp_duckdb_incident");
+	REQUIRE(subs[0].body == R"({"u_correlation_id":"PO-1","u_short_description":"from SAP 1"})");
+	flush.Answered(batch, Answer({{subs[0].id, {201, Imported("inserted", Id(91))}}}));
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {1});
+	flush.Answered(batch, Answer({{Parse(request)[0].id, {201, Imported("updated", Id(91))}}}));
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {2});
+	subs = Parse(request);
+	REQUIRE(subs[0].url == "/api/now/identifyreconcile?sysparm_data_source=DuckDB");
+	REQUIRE(subs[0].body == R"({"items":[{"className":"cmdb_ci_computer","values":{"name":"duckdb-sn-test-pc1","ram":"8192"}}]})");
+	flush.Answered(batch, Answer({{subs[0].id, {200, Reconciled("INSERT", Id(92))}}}));
+	REQUIRE(flush.Next(batch, request));
+	REQUIRE(batch == std::vector<size_t> {3});
+	flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+	auto &c = flush.Changes();
+	REQUIRE(c[0].status == Outcome::APPLIED);
+	REQUIRE(c[0].transform_status == "inserted");
+	REQUIRE(c[0].target_table == "incident");
+	REQUIRE(c[0].target_sys_id == Id(91));
+	REQUIRE(c[0].verification == Verification::UNVERIFIABLE);
+	REQUIRE(c[1].transform_status == "updated");
+	REQUIRE(c[2].status == Outcome::APPLIED);
+	REQUIRE(c[2].target_sys_id == Id(92));
+	REQUIRE(c[2].ire_result.find("\"operation\":\"INSERT\"") != std::string::npos);
+	REQUIRE(flush.ErrorText(true).empty());
+}
+
+TEST_CASE("governed outcomes: errors, ignored rows, an IRE update that hits another CI", "[flush][governed]") {
+	SECTION("a transform error is a rejection; an ignored row counts") {
+		std::vector<Change> changes = {Staged(1, "PO-1"), Staged(2, "PO-2")};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {201, Imported("error", "", R"(,"error_message":"Caller is mandatory")")}}}));
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {201, Imported("ignored", "", R"(,"status_message":"No field values changed")")}}}));
+		auto &c = flush.Changes();
+		REQUIRE(c[0].status == Outcome::REJECTED);
+		REQUIRE(c[0].error_message == "the transform map DuckDB incident: Caller is mandatory");
+		REQUIRE(c[1].status == Outcome::APPLIED);
+		REQUIRE(c[1].transform_status == "ignored");
+		REQUIRE(flush.ErrorText(false) == "ServiceNow rejected 1 of 2 changes; 1 was applied and stays applied (ServiceNow has no "
+		                                  "rollback). First rejected: insert into u_imp_duckdb_incident: the transform map DuckDB "
+		                                  "incident: Caller is mandatory. See servicenow_last_commit().");
+	}
+	SECTION("ignored rows fail COMMIT only when strict") {
+		std::vector<Change> changes = {Staged(1, "PO-1")};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {201, Imported("skipped", "")}}}));
+		REQUIRE(flush.ErrorText(false).empty());
+		REQUIRE(flush.ErrorText(true) == "The transform map ignored or skipped 1 of 1 row; nothing was written for it. See "
+		                                 "servicenow_last_commit().");
+	}
+	SECTION("IRE errors") {
+		std::vector<Change> changes = {Ci("x")};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {200, Reconciled("NO_CHANGE", "Unknown",
+		    R"([{"error":"MISSING_MATCHING_ATTRIBUTES","message":"In payload no values for any identifier entry"},{"error":"ABANDONED","message":"Abandoning"}])")}}}));
+		REQUIRE(flush.Changes()[0].status == Outcome::REJECTED);
+		REQUIRE(flush.Changes()[0].error_message == "IRE: MISSING_MATCHING_ATTRIBUTES: In payload no values for any identifier entry; "
+		                                            "ABANDONED: Abandoning");
+	}
+	SECTION("an IRE update that created a CI or found another one is unknown, and stops the flush") {
+		std::vector<Change> changes = {Ci("pc", ChangeOp::UPDATE, Id(7)), Ci("pc2", ChangeOp::UPDATE, Id(8))};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		REQUIRE(Parse(request)[0].body ==
+		        R"({"items":[{"className":"cmdb_ci_computer","values":{"sys_id":")" + Id(7) + R"(","name":"pc","ram":"8192"}}]})");
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {200, Reconciled("INSERT", Id(70))}}}));
+		REQUIRE_FALSE(flush.Next(batch, request));
+		auto &c = flush.Changes();
+		REQUIRE(c[0].status == Outcome::UNKNOWN);
+		REQUIRE(c[0].error_message == "IRE answered INSERT of " + Id(70) + " for an update of " + Id(7) +
+		                              ": possibly a duplicate CI; check it before running anything again");
+		REQUIRE(c[1].status == Outcome::SKIPPED);
+	}
+	SECTION("a lost answer is not read back") {
+		std::vector<Change> changes = {Staged(1, "PO-1")};
+		Flush flush(changes, FlushLimits());
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Lost(batch, "connection lost during flush");
+		REQUIRE(flush.Unsettled().empty());
+		REQUIRE(flush.Changes()[0].error_message == "connection lost during flush; check by the coalesce or identifying fields before "
+		                                            "running it again");
+	}
+}

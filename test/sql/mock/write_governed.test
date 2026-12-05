@@ -1,0 +1,161 @@
+# name: test/sql/mock/write_governed.test
+# description: governed writes: rows of a staging table go through its transform map (import_set), CIs through IRE (ire), each as WRITE_ROUTES says
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false,
+  WRITE_ROUTES {'u_imp_*': {'route': 'import_set'}, 'cmdb_ci*': {'route': 'ire', 'data_source': 'DuckDB'}});
+
+statement ok
+CREATE MACRO calls(prefix) AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE starts_with(e->>'$.path', prefix));
+
+# --- import set: the transform map decides what becomes of a row
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, u_short_description, u_caller, u_urgency)
+VALUES ('PO-4500012345', 'Delivery delayed by the supplier', 'Anna Schmidt', '2'), ('PO-4500012346', 'Partial delivery', 'Ben Müller', '3');
+
+# each row on its own: the coalesce key is the transform map's business
+query II
+SELECT calls('/api/now/v1/batch'), calls('/api/now/import/u_imp_duckdb_incident');
+----
+2	2
+
+query IIIIIII
+SELECT op, route, status, transform_status, target_table, target_sys_id = (SELECT sys_id FROM sn.incident WHERE correlation_id = 'PO-4500012345'), verification
+FROM servicenow_last_commit() ORDER BY seq LIMIT 1;
+----
+insert	import_set	applied	inserted	incident	true	unverifiable
+
+query III
+SELECT short_description, caller_id.display, urgency.value FROM sn.incident WHERE correlation_id = 'PO-4500012345';
+----
+Delivery delayed by the supplier	Anna Schmidt	2
+
+# the same key again: the transform map updates the incident it finds
+statement ok
+INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, u_short_description) VALUES ('PO-4500012345', 'Delivered');
+
+query II
+SELECT transform_status, (SELECT short_description FROM sn.incident WHERE correlation_id = 'PO-4500012345') FROM servicenow_last_commit();
+----
+updated	Delivered
+
+# a business rule refuses the record: COMMIT says which transform map and why
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/rules', '[{"table": "incident", "operations": ["insert"],
+  "condition": "short_descriptionLIKEforbidden", "message": "Forbidden word"}]');
+
+statement error
+INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, u_short_description) VALUES ('PO-9', 'forbidden');
+----
+<REGEX>:.*Failed to commit: ServiceNow rejected 1 of 1 change; none was applied\. First rejected: insert into u_imp_duckdb_incident: the transform map DuckDB incident: .*Forbidden word.*
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/rules', '[]');
+
+# staging rows are only inserted
+statement error
+UPDATE snw.u_imp_duckdb_incident SET u_short_description = 'x' WHERE u_correlation_id = 'PO-4500012345';
+----
+<REGEX>:.*UPDATE u_imp_duckdb_incident: import set rows are only inserted; the transform map decides whether a record is created or updated.*
+
+statement error
+INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, sys_import_state) VALUES ('PO-1', 'processed');
+----
+<REGEX>:.*INSERT INTO u_imp_duckdb_incident: sys_import_state is read-only in ServiceNow; leave it out.*
+
+# the route needs a staging table
+statement ok
+ATTACH '' AS snx (TYPE servicenow, SECRET sn, READ_ONLY false, WRITE_ROUTES {'incident': {'route': 'import_set'}});
+
+statement error
+INSERT INTO snx.incident (short_description) VALUES ('x');
+----
+<REGEX>:.*INSERT INTO incident: WRITE_ROUTES sends it as an import set, but incident is not a staging table \(it does not extend sys_import_set_row\); write the staging table, for example INSERT INTO snx\.u_imp_\.\.\..*
+
+# --- IRE: identification decides whether a CI is created or updated
+statement ok
+INSERT INTO snw.cmdb_ci_computer (name, serial_number, ram) VALUES ('duckdb-sn-test-pc1', 'SN-PC1', 8192);
+
+query IIII
+SELECT route, status, transform_status, target_sys_id = (SELECT sys_id FROM sn.cmdb_ci_computer WHERE name = 'duckdb-sn-test-pc1') FROM servicenow_last_commit();
+----
+ire	applied	INSERT	true
+
+query I
+SELECT ire_result->>'$.operation' FROM servicenow_last_commit();
+----
+INSERT
+
+statement ok
+INSERT INTO snw.cmdb_ci_computer (name, serial_number, ram) VALUES ('duckdb-sn-test-pc1', 'SN-PC1', 8192);
+
+query I
+SELECT transform_status FROM servicenow_last_commit();
+----
+NO_CHANGE
+
+query I
+UPDATE snw.cmdb_ci_computer SET ram = 16384 WHERE name = 'duckdb-sn-test-pc1';
+----
+1
+
+query II
+SELECT transform_status, (SELECT ram FROM sn.cmdb_ci_computer WHERE name = 'duckdb-sn-test-pc1') FROM servicenow_last_commit();
+----
+UPDATE	16384
+
+statement error
+INSERT INTO snw.cmdb_ci_computer (ram) VALUES (1);
+----
+<REGEX>:.*Failed to commit: ServiceNow rejected 1 of 1 change; none was applied\. First rejected: insert into cmdb_ci_computer: IRE: MISSING_MATCHING_ATTRIBUTES: .*
+
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true, WRITE_ROUTES {'cmdb_ci*': {'route': 'ire', 'data_source': 'DuckDB'}});
+
+statement error
+DELETE FROM snd.cmdb_ci_computer WHERE name = 'duckdb-sn-test-pc1';
+----
+<REGEX>:.*DELETE on cmdb_ci_computer: IRE does not delete; retire the CI instead: UPDATE \.\.\. SET install_status = \{'value': '7'\}.*
+
+statement ok
+ATTACH '' AS sny (TYPE servicenow, SECRET sn, READ_ONLY false, WRITE_ROUTES {'cmdb_ci*': {'route': 'ire'}});
+
+statement error
+INSERT INTO sny.cmdb_ci_computer (name) VALUES ('x');
+----
+<REGEX>:.*INSERT INTO cmdb_ci_computer: the WRITE_ROUTES entry for IRE needs a data source: \{'route': 'ire', 'data_source': '<a choice of cmdb_ci\.discovery_source>'\}.*
+
+# without a route, a staging table is written with the Table API as before
+statement ok
+ATTACH '' AS snt (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+INSERT INTO snt.u_imp_duckdb_incident (u_correlation_id) VALUES ('PO-TABLE');
+
+query II
+SELECT route, status FROM servicenow_last_commit();
+----
+table	applied

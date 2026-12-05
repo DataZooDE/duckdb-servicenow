@@ -180,6 +180,8 @@ public:
 			}
 			Change change;
 			change.table = target->schema.name;
+			change.route = target->route == "import_set" ? Route::IMPORT_SET : target->route == "ire" ? Route::IRE : Route::TABLE;
+			change.data_source = target->data_source;
 			if (kind == WriteKind::DELETE) {
 				change.op = ChangeOp::DELETE;
 				change.sys_id = chunk.GetValue(row_id, r).ToString();
@@ -215,7 +217,7 @@ public:
 					}
 					Encode(client, state, c, v, change);
 				}
-				if (change.sys_id.empty()) {
+				if (change.sys_id.empty() && change.route == Route::TABLE) {
 					change.sys_id = NewSysId();
 				}
 			}
@@ -478,15 +480,38 @@ private:
 	idx_t row_id;                              // DELETE: the child's column with the row id
 };
 
+bool IsStaging(const TableSchema &schema) {
+	return std::find(schema.chain.begin(), schema.chain.end(), "sys_import_set_row") != schema.chain.end();
+}
+
 //! The checks every write makes before a row is read.
 void CheckWritable(const WriteTarget &t, const char *statement, bool returning) {
 	if (!t.writable) {
 		throw InvalidInputException(ReadOnlyText(t.catalog, t.creds.secret_name));
 	}
-	if (t.route != "table") {
-		throw NotImplementedException("%s on %s: WRITE_ROUTES sends it by the route '%s', which is not implemented in this release; "
-		                              "only the Table API route ('table') is",
-		                              statement, t.schema.name, t.route);
+	const string kind = statement;
+	if (t.route == "import_set") {
+		if (!IsStaging(t.schema)) {
+			throw InvalidInputException("%s %s: WRITE_ROUTES sends it as an import set, but %s is not a staging table (it does not extend "
+			                            "sys_import_set_row); write the staging table, for example INSERT INTO %s.u_imp_...",
+			                            kind == "INSERT" ? "INSERT INTO" : kind, t.schema.name, t.schema.name, t.catalog);
+		}
+		if (kind != "INSERT") {
+			throw InvalidInputException("%s %s: import set rows are only inserted; the transform map decides whether a record is created "
+			                            "or updated",
+			                            kind, t.schema.name);
+		}
+	} else if (t.route == "ire") {
+		if (kind == "DELETE") {
+			throw InvalidInputException("DELETE on %s: IRE does not delete; retire the CI instead: UPDATE ... SET install_status = "
+			                            "{'value': '7'} (through an ATTACH without the route, if IRE should not decide)",
+			                            t.schema.name);
+		}
+		if (t.data_source.empty()) {
+			throw InvalidInputException("%s %s: the WRITE_ROUTES entry for IRE needs a data source: {'route': 'ire', 'data_source': '<a "
+			                            "choice of cmdb_ci.discovery_source>'}",
+			                            kind == "INSERT" ? "INSERT INTO" : kind, t.schema.name);
+		}
 	}
 	if (returning) {
 		throw NotImplementedException("%s ... RETURNING is not supported on ServiceNow: the changes are sent at COMMIT, so their outcome "
@@ -496,6 +521,13 @@ void CheckWritable(const WriteTarget &t, const char *statement, bool returning) 
 }
 
 void CheckColumn(const WriteTarget &t, const ColumnSpec &c, bool inserting, const char *statement) {
+	if (t.route != "table" && c.name == "sys_id" && inserting) {
+		throw InvalidInputException("%s %s: sys_id is chosen by %s; leave it out", statement, t.schema.name,
+		                            t.route == "ire" ? "IRE" : "the transform map");
+	}
+	if (t.route == "import_set" && StringUtil::StartsWith(c.name, "sys_")) {
+		throw InvalidInputException("%s %s: %s is read-only in ServiceNow; leave it out", statement, t.schema.name, c.name);
+	}
 	if (c.name == "sys_id") {
 		if (!inserting) {
 			throw InvalidInputException("UPDATE %s: sys_id cannot be changed", t.schema.name);
