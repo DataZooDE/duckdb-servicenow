@@ -1,0 +1,58 @@
+# name: test/sql/mock/write_concurrent.test
+# description: several connections stage and commit at the same time; each COMMIT sends its own changes and keeps its own log
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn_conc (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn_conc, READ_ONLY false);
+
+statement ok
+SET GLOBAL servicenow_allow_insecure_loopback = true;
+
+concurrentloop i 0 6
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) SELECT 'concurrent ${i} ' || r, 'write_concurrent' FROM range(5) t(r);
+
+statement ok
+UPDATE snw.incident SET short_description = 'touched by ${i}' WHERE number = 'INC00100${i}1';
+
+statement ok
+COMMIT;
+
+query II
+SELECT count(*), bool_and(status = 'applied') FROM servicenow_last_commit();
+----
+6	true
+
+endloop
+
+query I
+SELECT count(*) FROM snw.incident WHERE correlation_id = 'write_concurrent';
+----
+30
+
+query I
+SELECT count(*) FROM snw.incident WHERE short_description LIKE 'touched by %';
+----
+6
+
+statement ok
+DROP SECRET sn_conc;

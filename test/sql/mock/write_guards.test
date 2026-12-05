@@ -26,7 +26,7 @@ ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
 statement ok
 CREATE MACRO writes() AS TABLE SELECT e->>'$.method' AS method
 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
-WHERE e->>'$.method' IN ('POST', 'PATCH', 'DELETE') AND e->>'$.path' LIKE '/api/now/%';
+WHERE (e->>'$.method') IN ('POST', 'PATCH', 'DELETE') AND (e->>'$.path') LIKE '/api/now/%';
 
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');

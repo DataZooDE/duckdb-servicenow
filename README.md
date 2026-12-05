@@ -3,8 +3,8 @@
 A DuckDB extension that attaches a ServiceNow instance as a SQL catalog: every table your user may read
 becomes a SQL table, and filters run on the instance where possible.
 
-**Status:** SQL reads only; `servicenow_request` can also write through the REST API. Tested on DuckDB 2.0.1 and 1.5.6 against a
-mock ServiceNow, and on 2.0.1 against a real instance (a developer instance). `INSERT`, `UPDATE` and `DELETE` are in development.
+**Status:** reads, and `INSERT`, `UPDATE` and `DELETE` on the Table API (sent at `COMMIT`). Tested on DuckDB 2.0.1 and 1.5.6
+against a mock ServiceNow, and on 2.0.1 against a real instance (a developer instance).
 
 ## Load it
 
@@ -35,8 +35,8 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 | `PROVIDER oauth_client_credentials` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, optional `OAUTH_SCOPE` |
 
 - **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`).
-- **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. Today that only lets
-  [`servicenow_request`](#encoded-queries-choice-lists-and-the-rest-api) send `POST`, `PUT`, `PATCH` and `DELETE`.
+- **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. See
+  [Change records](#change-records).
 - **`CREATE SECRET` does not check the login.** `servicenow_ping` does, with the same request `ATTACH` makes.
 - **In a script,** take the password from the environment (DuckDB CLI): `PASSWORD getenv('SN_PASSWORD')`.
 - **Behind a proxy,** set `HTTPS_PROXY` (and `NO_PROXY`) before you start DuckDB. For a private CA:
@@ -152,6 +152,57 @@ a condition on it is an error (`may not filter`).
 
 ```sql
 EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
+```
+
+## Change records
+
+```sql
+ATTACH '' AS snw (TYPE servicenow, SECRET acme_login, READ_ONLY false);
+
+BEGIN;
+INSERT INTO snw.incident (short_description, urgency, caller_id, correlation_id)
+VALUES ('Printer in hall 3 jams', {'display': '2 - Medium'},
+        {'value': (SELECT sys_id FROM snw.sys_user WHERE user_name = 'admin')}, 'readme');
+UPDATE snw.incident SET work_notes = 'The vendor is on the way' WHERE number = 'INC0010001';
+COMMIT;
+
+SELECT op, sys_id, status, verification, error_message FROM servicenow_last_commit();
+```
+
+- **Nothing is sent before `COMMIT`** (without `BEGIN`: the end of the statement), then in statement order with the Batch API,
+  up to `servicenow_batch_size` (50) changes per call. `ROLLBACK`, a statement that fails and a closed connection send nothing of
+  theirs. A transaction does not see its own changes: reads go to the instance.
+- **Only the columns you name are sent.** ServiceNow's defaults and business rules decide the others; `NULL` clears a field.
+  `work_notes` and `comments` add a journal entry. Date-times are sent in UTC, in whole seconds. Currency fields cannot be
+  written yet.
+- **References, choices and lists are structs** here too: `{'value': '<sys_id>'}`, `{'value': '2'}`,
+  `{'value': ['<sys_id>', ...]}`, or what a form shows: `{'display': 'Beth Anglin'}`, `{'display': '2 - Medium'}`. A name is
+  looked up before anything is sent, ignoring case; none or several matches are an error. A plain string such as `'46d44a...'`
+  fails in DuckDB's cast ("can't be cast to the destination type STRUCT").
+- **A new record gets its `sys_id` from the extension**, or from you (32 lowercase hex digits). Give it yourself to point to the
+  record later in the same transaction, for example from incidents to a new problem:
+  `SET VARIABLE prb = replace(uuid()::VARCHAR, '-', '');` then insert the problem with `sys_id = getvariable('prb')` and the
+  incidents with `problem_id = {'value': getvariable('prb')}`. A record created earlier in the same transaction cannot be found by
+  its name.
+- **ServiceNow has no rollback.** If it rejects some changes, the others stay applied and `COMMIT` fails, for example:
+  `ServiceNow rejected 13 of 50 changes; 37 were applied and stay applied (ServiceNow has no rollback). First rejected: ...`.
+  `servicenow_last_commit()` has a row per change: `applied`, `rejected` (with ServiceNow's message), `skipped` (not sent, for
+  example because an earlier change of the same record failed), or `unknown` when the answer was lost; created and deleted records are
+  then read back, so `unknown` remains only for updates: check those before you run them again.
+- **`verification`** says whether ServiceNow stored what was sent: `different` when a business rule or a calculated field (on
+  `incident`, `priority` follows impact and urgency) changed it, or a field ACL ignored it, which ServiceNow does without an error.
+  `SET servicenow_strict_writes = true` makes `COMMIT` fail then (the changes stay applied).
+- **Refused before anything is sent:** `DELETE` without `ALLOW_DELETE true` or without `WHERE` (write `WHERE true` if you mean
+  it), more than `servicenow_max_delete_rows` (1,000) deletes or `servicenow_max_write_rows` (10,000) changes per transaction,
+  read-only columns, `RETURNING`, `MERGE` and `ON CONFLICT`, and `WRITE_ROUTES` other than `'table'` (import sets and IRE are not
+  implemented yet).
+- **One transaction writes to one database** (a DuckDB rule). Keep the outcome locally after the `COMMIT`:
+
+```sql
+CREATE TABLE commit_log AS SELECT * FROM servicenow_last_commit();   -- in your own database
+
+ATTACH '' AS snd (TYPE servicenow, SECRET acme_login, READ_ONLY false, ALLOW_DELETE true);
+DELETE FROM snd.incident WHERE correlation_id = 'readme';
 ```
 
 ## Encoded queries, choice lists and the REST API
