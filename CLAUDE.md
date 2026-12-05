@@ -41,6 +41,8 @@
 - Every error a user can trigger in a story is asserted with its full text. README examples run as
   tests.
 - Any bug found by the PDI, a sanitizer, fuzzing or a review gets a red test first.
+- Sanitizers (`make sanitize`, `make tsan`) run locally at every phase end, never in CI: CI minutes cost money
+  (decided by the user, 2026-12-05).
 
 ## Crew reviews
 - `agent-crew` (review mode) before Phases 6, 7 and 9 (design) and at each phase end (code quality,
