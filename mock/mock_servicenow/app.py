@@ -496,18 +496,24 @@ def create_app() -> Flask:
             cls = item.get("className", "")
             vals = {k: v for k, v in (item.get("values") or {}).items()}
             out: dict[str, Any] = {"className": cls, "operation": "NO_CHANGE", "sysId": "Unknown", "identifierEntrySysId": "Unknown",
-                                   "identificationAttempts": [], "errors": []}
+                                   "identificationAttempts": [], "errors": [], "errorCount": 0, "warningCount": 0, "info": [],
+                                   "inputIndices": [len(items)], "markers": [], "mergedPayloadIds": []}
             if registry.get(cls) is None or "cmdb_ci" not in registry.ancestors(cls):
                 out["errors"].append({"error": "INVALID_INPUT_DATA", "message": f"Invalid className {cls}"})
+                out["errorCount"] = 1
                 items.append(out)
                 continue
-            keys = [k for k in ("serial_number", "name") if vals.get(k)]
+            # an instance identifies by a given sys_id first (measured), then by the class's rules
+            keys = [k for k in ("sys_id", "serial_number", "name") if vals.get(k)]
             if not keys:
-                out["errors"].append({"error": "MISSING_MATCHING_ATTRIBUTES",
-                                      "message": f"In payload no values for any identifier entry of {cls}"})
+                out["errors"] += [{"error": "MISSING_MATCHING_ATTRIBUTES", "message": f"In payload no values for any identifier entry of {cls}"},
+                                  {"error": "ABANDONED", "message": "Abandoning processing the payload"}]
+                out["errorCount"] = len(out["errors"])
                 items.append(out)
                 continue
-            converted, _ = writes.prepare(store, cls, vals, inserting=True, input_display=False)
+            vals.pop("sys_id", None) if keys[0] != "sys_id" else None
+            converted, _ = writes.prepare(store, cls, {k: v for k, v in vals.items() if k != "sys_id"}, inserting=True,
+                                          input_display=False)
             hits = store.select("cmdb_ci", f'"{keys[0]}" = ?', [vals[keys[0]]], limit=1)
             with store.txn():
                 if hits:
@@ -521,6 +527,8 @@ def create_app() -> Flask:
                     out["sysId"] = store.insert(cls, converted | {"discovery_source": source}, user=g.user)
                     out["operation"] = "INSERT"
             out["identifierEntrySysId"] = "mock-identifier-" + keys[0]
+            if not out["errors"]:
+                del out["errors"]  # an instance leaves the key out when there are none
             items.append(out)
         return jsonify({"result": {"items": items, "relations": [], "additionalCommittedItems": []}})
 

@@ -63,7 +63,7 @@ def test_ire_inserts_identifies_and_reports_no_change(client):
 def test_ire_errors(client):
     [res] = client.post("/api/now/identifyreconcile", params={"sysparm_data_source": "ServiceNow"},
                         json={"items": [{"className": "cmdb_ci_computer", "values": {"ram": "1"}}]}).json()["result"]["items"]
-    assert res["sysId"] == "Unknown" and res["errors"][0]["error"] == "MISSING_MATCHING_ATTRIBUTES"
+    assert res["sysId"] == "Unknown" and [e["error"] for e in res["errors"]] == ["MISSING_MATCHING_ATTRIBUTES", "ABANDONED"]
     r = client.post("/api/now/identifyreconcile", params={"sysparm_data_source": "NoSuchSource"},
                     json={"items": [{"className": "cmdb_ci_computer", "values": {"name": "x"}}]})
     assert r.status_code == 400 and "data source" in r.json()["error"]["message"].lower()

@@ -29,6 +29,43 @@
   "A-14.avg_decimals": 4,
   "A-14.min_of_a_reference_is_the_name": true,
   "A-16.duplicate_sys_id.status": 403,
+  "A-17.batch.status": 201,
+  "A-17.import.keys": [
+    "import_set",
+    "result",
+    "staging_table"
+  ],
+  "A-17.import.result_keys": [
+    "display_name",
+    "display_value",
+    "status",
+    "sys_id",
+    "table",
+    "transform_map"
+  ],
+  "A-18.batch.status": 200,
+  "A-18.item_keys": [
+    "className",
+    "errorCount",
+    "identificationAttempts",
+    "identifierEntrySysId",
+    "info",
+    "inputIndices",
+    "markers",
+    "mergedPayloadIds",
+    "operation",
+    "sysId",
+    "warningCount"
+  ],
+  "A-18.missing_identifiers": [
+    "MISSING_MATCHING_ATTRIBUTES",
+    "ABANDONED"
+  ],
+  "A-18.update_by_sys_id": {
+    "errors": [],
+    "operation": "UPDATE",
+    "same": true
+  },
   "A-2.case_is_merged": true,
   "A-2.group_by_impact_active_comes_as": [
     "active",

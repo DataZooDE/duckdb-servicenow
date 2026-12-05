@@ -39,4 +39,6 @@ with it on every run.
 | A-15, A-16, A-19, A-20 | Writes: no If-Match, client `sys_id`, journals, delete audit | `test_no_conditional_patch` … | pass | pass; the delete audit is not readable without admin |
 | A-24 (Phase 9) | A write the instance does not store is answered 2xx (the echo shows what is stored); DELETE of a missing record is 404; a batch answer names every sub-request once | `test_write_outcomes.py` | pass | pass (2026-12-05) |
 | A-21, A-23 | OAuth client credentials, 429 with Retry-After | mock only | pass | not provokable |
-| A-13, A-17, A-18, A-22 | Quotas, import sets, IRE, JWT bearer | listed as skipped | – | not verifiable here |
+| A-17 (Phase 10) | Import Set API transforms at once and answers per transform map (`status`, target `sys_id`); coalesce updates; the Batch API accepts it | `test_governed_routes.py` | pass | pass (2026-12-05, staging table `u_imp_duckdb_incident` set up for the tests) |
+| A-18 (Phase 10) | IRE answers per item (`operation`, `sysId`, `errors` only when there are some); missing identifiers: `MISSING_MATCHING_ATTRIBUTES` + `ABANDONED`; a given `sys_id` updates exactly that CI; the Batch API accepts it | `test_governed_routes.py` | pass | pass (2026-12-05) |
+| A-13, A-22 | Quotas, JWT bearer | listed as skipped | – | not verifiable here |
