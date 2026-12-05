@@ -215,6 +215,55 @@ ATTACH '' AS snd (TYPE servicenow, SECRET acme_login, READ_ONLY false, ALLOW_DEL
 DELETE FROM snd.incident WHERE correlation_id = 'readme';
 ```
 
+## Write through import sets and IRE
+
+Where the platform team wants its transform maps or the CMDB's identification rules to decide, `WRITE_ROUTES` sends writes there:
+
+```sql
+ATTACH '' AS sng (TYPE servicenow, SECRET acme_login, READ_ONLY false,
+  WRITE_ROUTES {'u_imp_duckdb_incident': {'route': 'import_set'},
+                'cmdb_ci_computer': {'route': 'ire', 'data_source': 'DuckDB'}});
+
+INSERT INTO sng.u_imp_duckdb_incident (u_correlation_id, u_short_description)
+VALUES ('PO-4500012345', 'SAP: delivery is late');
+SELECT route, status, transform_status, target_table, target_sys_id FROM servicenow_last_commit();
+
+INSERT INTO sng.cmdb_ci_computer (name, serial_number, ram) VALUES ('lnx-sap-01', 'VMW-4711', 16384);
+SELECT transform_status, target_sys_id, ire_result->>'$.operation' FROM servicenow_last_commit();
+```
+
+- **Import sets:** you insert into the **staging table**; its transform map decides whether a record is created or updated
+  (coalesce) and how fields map. `transform_status` says `inserted`, `updated`, `ignored`, `skipped` or `error`; `target_table`
+  and `target_sys_id` name the record written. Staging rows are only inserted. Rows the map ignored fail `COMMIT` under
+  `servicenow_strict_writes`. The user needs the roles `import_set_loader` and `import_transformer`.
+- **IRE:** `INSERT` gives the CI's class and identifying fields (name, serial number, ...), and IRE finds or creates the CI
+  (`INSERT`, `UPDATE` or `NO_CHANGE`); `UPDATE ... WHERE` updates the CIs it matches by their `sys_id`. IRE does not delete:
+  retire with `install_status`. The data source must be a choice of `cmdb_ci.discovery_source`.
+- Each of these changes is one call, in statement order. When an answer is lost, the change is `unknown`, nothing after it is
+  sent, and nothing is repeated: check by the coalesce or identifying fields first.
+- Without a route, a staging table is written with the Table API like any table.
+
+## Mirror a table into a local database
+
+```sql
+ATTACH ':memory:' AS lake;   -- in practice a database file, DuckLake or MotherDuck
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'active=true',
+                     fields := ['number', 'short_description', 'state', 'assigned_to']);
+SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.sync_runs ORDER BY started;
+```
+
+- **The first run loads everything; later runs read what changed** since the last one (`sys_updated_on`, minus an overlap of
+  one hour by default, `overlap := INTERVAL ...`), and replace those records by `sys_id`. A run is one transaction on the target
+  (DuckLake: one snapshot) and **commits on its own**, so it is refused inside `BEGIN ... COMMIT`. One run per target at a time.
+- **Deleted records** (`deletes := 'auto'`): from `sys_audit_delete` where the user may read it, otherwise by comparing the
+  `sys_id`s of the mirror with the instance (`note` says so; reading `sys_audit_delete` makes runs cheaper). A comparison also
+  removes records the user can no longer see, and fetches records missing from the mirror. A run that would remove more than
+  5 % of the mirror (at least 100 records) is refused; `max_delete := <n>` allows it. Records that leave `query` (closed under
+  `active=true`) are removed. `deletes := 'audit' | 'reconcile' | 'none'` choose explicitly.
+- **Schema changes:** a field added in ServiceNow becomes a column, filled for every record in that run; a changed type stops the
+  run (`full := true` loads anew); a field that is gone keeps its column. The same target only takes the same table, query and fields.
+- **State** is kept in the target database: `_servicenow.sync_state` and `_servicenow.sync_runs` (also failed runs).
+
 ## Encoded queries, choice lists and the REST API
 
 **`servicenow_query(catalog, table, encoded_query)`** reads the records of an encoded query, with the columns of the table. Paste a

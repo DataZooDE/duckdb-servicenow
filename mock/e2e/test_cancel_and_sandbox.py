@@ -183,3 +183,26 @@ def test_pages_have_a_byte_limit(server, run):
     rc, _, err = run("ATTACH '' AS sn (TYPE servicenow, SECRET sn); SELECT u_name FROM sn.u_synth_big;",
                      server.url, env={"SERVICENOW_MAX_PAGE_BYTES": "500"})
     assert rc != 0 and "longer than 500 bytes" in err and "fewer columns" in err
+
+
+def test_ctrl_c_ends_a_mirror_run_and_leaves_its_target(server, run, tmp_path):
+    lake = tmp_path / "lake.duckdb"
+    setup = f"ATTACH '' AS sn (TYPE servicenow, SECRET sn); ATTACH '{lake}' AS lake; "
+    rc, _, err = run(setup + "CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', deletes := 'none');", server.url)
+    assert rc == 0, err
+    server.faults({"path": INC, "status": 429, "headers": {"Retry-After": "30"}, "times": 1000})
+    before = incident_requests(server)
+    p = popen(setup + "CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', deletes := 'none', full := true);",
+              server.url)
+    wait_for(lambda: incident_requests(server) > before)
+    t0 = time.monotonic()
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=40)
+    assert time.monotonic() - t0 < 3.0
+    assert p.returncode != 0
+    server.faults()
+    rc, out, err = run(f"ATTACH '{lake}' AS lake; SELECT (SELECT count(*) FROM lake.main.incident) || ' ' || "
+                       "(SELECT committed FROM lake._servicenow.sync_runs ORDER BY started DESC LIMIT 1) || ' ' || "
+                       "(SELECT running_since IS NULL FROM lake._servicenow.sync_state);", server.url)
+    assert rc == 0, err
+    assert out.strip().endswith("60 false true")  # unchanged, logged as not committed, the target free again

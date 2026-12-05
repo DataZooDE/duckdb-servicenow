@@ -1,0 +1,155 @@
+# name: test/sql/stories/integrator_governed.test
+# description: STORY: an integrator feeds SAP order status into ServiceNow through the customer's import set, mirrors the incidents into a local database run after run, and registers a computer through IRE
+# group: [servicenow_stories]
+# Touches only records it creates (correlation ids and CI names with a per-run tag) and deletes them at the end. Needs the staging
+# table u_imp_duckdb_incident with its transform map and the data source DuckDB (docs/design/phase-10-mirror-governed-writes.md §5).
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+# the platform team routes the staging table through its transform map, and computers through IRE
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false,
+  WRITE_ROUTES {'u_imp_duckdb_incident': {'route': 'import_set'}, 'cmdb_ci_computer': {'route': 'ire', 'data_source': 'DuckDB'}});
+
+statement ok
+ATTACH ':memory:' AS local;
+
+statement ok
+SET VARIABLE tag = 'duckdb-sn-test:gov-' || left(replace(uuid()::VARCHAR, '-', ''), 8);
+
+statement ok
+SET VARIABLE caller = (SELECT name FROM sn.sys_user WHERE active AND name <> '' GROUP BY name HAVING count(*) = 1 ORDER BY name LIMIT 1);
+
+# --- SAP delivery problems become incidents: the transform map decides how
+statement ok
+INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, u_short_description, u_caller)
+SELECT getvariable('tag') || ':' || po, 'SAP: delivery of ' || po || ' is late', getvariable('caller')
+FROM (VALUES ('4500012345'), ('4500012346'), ('4500012347')) t(po);
+
+query III
+SELECT count(*), bool_and(route = 'import_set' AND status = 'applied'), bool_and(transform_status = 'inserted') FROM servicenow_last_commit();
+----
+3	true	true
+
+query II
+SELECT count(*), bool_and(caller_id.display = getvariable('caller')) FROM sn.incident WHERE starts_with(correlation_id, getvariable('tag'));
+----
+3	true
+
+# --- the mirror: a local copy of exactly these incidents
+statement ok
+SET VARIABLE query = 'correlation_idSTARTSWITH' || getvariable('tag');
+
+query II
+SELECT mode, inserted FROM servicenow_sync('sn', 'incident', target := 'local.main.late_deliveries', query := getvariable('query'),
+  fields := ['number', 'short_description', 'correlation_id', 'caller_id']);
+----
+full	3
+
+# SAP reports a delivery: the same order again, so the transform map updates its incident
+statement ok
+INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, u_short_description) VALUES (getvariable('tag') || ':4500012345', 'SAP: delivered');
+
+query I
+SELECT transform_status FROM servicenow_last_commit();
+----
+updated
+
+query I
+SELECT updated FROM servicenow_sync('sn', 'incident', target := 'local.main.late_deliveries', query := getvariable('query'),
+  fields := ['number', 'short_description', 'correlation_id', 'caller_id']);
+----
+1
+
+# one incident is deleted in ServiceNow; the next run removes it (from the audit, or by comparing where the audit is hidden)
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+DELETE FROM snd.incident WHERE correlation_id = getvariable('tag') || ':4500012347';
+
+query I
+SELECT deleted FROM servicenow_sync('sn', 'incident', target := 'local.main.late_deliveries', query := getvariable('query'),
+  fields := ['number', 'short_description', 'correlation_id', 'caller_id']);
+----
+1
+
+# the mirror equals the instance, row by row
+query I
+SELECT count(*) FROM (
+  (SELECT sys_id, number, short_description FROM sn.incident WHERE starts_with(correlation_id, getvariable('tag'))
+   EXCEPT SELECT sys_id, number, short_description FROM local.main.late_deliveries)
+  UNION ALL
+  (SELECT sys_id, number, short_description FROM local.main.late_deliveries
+   EXCEPT SELECT sys_id, number, short_description FROM sn.incident WHERE starts_with(correlation_id, getvariable('tag'))));
+----
+0
+
+query II
+SELECT count(*), bool_and(committed) FROM local._servicenow.sync_runs;
+----
+3	true
+
+# --- a computer from the SAP asset register, through IRE
+statement ok
+SET VARIABLE pc = 'duckdb-sn-test-' || right(getvariable('tag'), 8);
+
+statement ok
+INSERT INTO snw.cmdb_ci_computer (name, serial_number, ram) VALUES (getvariable('pc'), upper(getvariable('pc')), 8192);
+
+query II
+SELECT route, transform_status FROM servicenow_last_commit();
+----
+ire	INSERT
+
+# the same CI again: IRE finds it
+statement ok
+INSERT INTO snw.cmdb_ci_computer (name, serial_number, ram) VALUES (getvariable('pc'), upper(getvariable('pc')), 8192);
+
+query I
+SELECT transform_status IN ('NO_CHANGE', 'UPDATE') FROM servicenow_last_commit();
+----
+true
+
+query I
+UPDATE snw.cmdb_ci_computer SET ram = 16384 WHERE name = getvariable('pc');
+----
+1
+
+query II
+SELECT transform_status, (SELECT ram FROM sn.cmdb_ci_computer WHERE name = getvariable('pc')) FROM servicenow_last_commit();
+----
+UPDATE	16384
+
+# --- cleaning up what the story created
+statement ok
+DELETE FROM snd.incident WHERE starts_with(correlation_id, getvariable('tag'));
+
+statement ok
+DELETE FROM snd.cmdb_ci_computer WHERE name = getvariable('pc');
+
+statement ok
+DELETE FROM snd.u_imp_duckdb_incident WHERE starts_with(u_correlation_id, getvariable('tag'));
+
+query III
+SELECT (SELECT count(*) FROM sn.incident WHERE starts_with(correlation_id, getvariable('tag'))), (SELECT count(*) FROM sn.cmdb_ci_computer WHERE name = getvariable('pc')),
+  (SELECT count(*) FROM sn.u_imp_duckdb_incident WHERE starts_with(u_correlation_id, getvariable('tag')));
+----
+0	0	0

@@ -72,7 +72,15 @@ public:
 		}
 	}
 	using Rows = std::vector<std::vector<Value>>;
-	Rows Run(const string &sql) {
+	//! `forward_interrupt` false: cleanup after a failure, which must run although the caller was cancelled.
+	Rows Run(const string &sql, bool forward_interrupt = true) {
+		if (!forward_interrupt) {
+			auto result = con.Query(sql);
+			if (result->HasError()) {
+				result->ThrowError();
+			}
+			return duckdb_compat::FetchRows(*result);
+		}
 		std::atomic<bool> finished {false};
 		std::mutex m;
 		std::condition_variable cv;
@@ -414,7 +422,8 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		auto running = sql.Run("SELECT running_since, run_id FROM " + meta + ".sync_state WHERE target = " + Literal(b.target_text));
 		if (!running.empty() && !running[0][0].IsNull() && running[0][0] > Minus(started_at, interval_t {0, 0, 6LL * 3600 * 1000000})) {
 			SyncError("another run on " + b.target_text + " is in progress (run " + running[0][1].ToString() + ", since " +
-			          running[0][0].ToString() + "); try again when it ends");
+			          running[0][0].ToString() + "); try again when it ends. If that run was killed: UPDATE " + b.target_db +
+			          "._servicenow.sync_state SET running_since = NULL WHERE target = '" + b.target_text + "'");
 		}
 		if (running.empty()) {
 			placeholder = true;
@@ -557,23 +566,26 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	} catch (std::exception &e) {
 		const string error = ErrorData(e).RawMessage();
 		try {
-			sql.Run("ROLLBACK");
+			sql.Run("ROLLBACK", false);
 		} catch (...) {
 		}
-		try { // the target and its state stay as they were; the claim is released and the failure logged
-			sql.Run("BEGIN");
+		try { // the target and its state stay as they were; the claim is released and the failure logged, also after Ctrl-C
+			sql.Run("BEGIN", false);
 			if (placeholder) {
 				sql.Run("DELETE FROM " + meta + ".sync_state WHERE target = " + Literal(b.target_text) + " AND run_id = " +
-				        Literal(out.run_id));
+				            Literal(out.run_id),
+				        false);
 			} else {
 				sql.Run("UPDATE " + meta + ".sync_state SET running_since = NULL, run_id = NULL WHERE target = " +
-				        Literal(b.target_text) + " AND run_id = " + Literal(out.run_id));
+				            Literal(b.target_text) + " AND run_id = " + Literal(out.run_id),
+				        false);
 			}
 			const auto finished_at = Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::GetCurrentTimestamp()));
 			sql.Run("INSERT INTO " + meta + ".sync_runs (run_id, target, started, finished, mode, committed, error) VALUES (" +
-			        Literal(out.run_id) + ", " + Literal(b.target_text) + ", " + started_at.ToSQLString() + ", " +
-			        finished_at.ToSQLString() + ", " + Literal(out.mode) + ", false, " + Literal(error) + ")");
-			sql.Run("COMMIT");
+			            Literal(out.run_id) + ", " + Literal(b.target_text) + ", " + started_at.ToSQLString() + ", " +
+			            finished_at.ToSQLString() + ", " + Literal(out.mode) + ", false, " + Literal(error) + ")",
+			        false);
+			sql.Run("COMMIT", false);
 		} catch (...) {
 		}
 		throw;

@@ -26,9 +26,10 @@ def staging(client):
         pytest.skip("the staging table u_imp_duckdb_incident is not set up on this instance (design §5)")
     tag = TAG + secrets.token_hex(4)
     yield tag
-    r = client.get("/api/now/table/incident", params={"sysparm_query": f"correlation_id={tag}", "sysparm_fields": "sys_id"})
-    for row in r.json().get("result", []):
-        client.delete(f"/api/now/table/incident/{row['sys_id']}")
+    for table, field in (("incident", "correlation_id"), ("u_imp_duckdb_incident", "u_correlation_id")):
+        r = client.get(f"/api/now/table/{table}", params={"sysparm_query": f"{field}={tag}", "sysparm_fields": "sys_id"})
+        for row in r.json().get("result", []):
+            client.delete(f"/api/now/table/{table}/{row['sys_id']}")
 
 
 @pytest.fixture
