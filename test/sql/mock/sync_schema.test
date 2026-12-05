@@ -1,0 +1,114 @@
+# name: test/sql/mock/sync_schema.test
+# description: servicenow_sync follows schema changes by name, loads anew with full := true, and refuses a second run on the same target
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+statement ok
+CALL servicenow_sync('sn', 'problem', target := 'lake.main.problem', deletes := 'none');
+
+# a field added in ServiceNow: the target gets the column, and every record its value, in the same run
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "task", "name": "u_plant", "internal_type": "string"}');
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn', 'problem');
+
+statement ok
+UPDATE snw.problem SET u_plant = 'Hall ' || right(number, 1) WHERE true;
+
+query II
+SELECT inserted, note LIKE '%added u_plant%' FROM servicenow_sync('sn', 'problem', target := 'lake.main.problem', deletes := 'none');
+----
+0	true
+
+query II
+SELECT count(*), count(*) FILTER (WHERE u_plant = 'Hall ' || right(number, 1)) FROM lake.main.problem;
+----
+10	10
+
+# the columns are matched by name, not by position
+query I
+SELECT count(*) FROM (SELECT sys_id, number, u_plant FROM sn.problem EXCEPT SELECT sys_id, number, u_plant FROM lake.main.problem);
+----
+0
+
+# a target that somebody emptied is loaded in full again
+statement ok
+DELETE FROM lake.main.problem;
+
+query II
+SELECT mode, inserted FROM servicenow_sync('sn', 'problem', target := 'lake.main.problem', deletes := 'none');
+----
+full	10
+
+# full := true starts over, also with another field list
+query II
+SELECT mode, inserted FROM servicenow_sync('sn', 'problem', target := 'lake.main.problem', fields := ['number'], deletes := 'none', full := true);
+----
+full	10
+
+query I
+SELECT generation FROM lake._servicenow.sync_state WHERE target = 'lake.main.problem';
+----
+2
+
+query I
+SELECT count(*) FROM (DESCRIBE lake.main.problem);
+----
+3
+
+# a second run on the same target while one is running is refused, not mixed
+statement ok
+UPDATE lake._servicenow.sync_state SET running_since = now(), run_id = 'another' WHERE target = 'lake.main.problem';
+
+statement error
+CALL servicenow_sync('sn', 'problem', target := 'lake.main.problem', fields := ['number'], deletes := 'none');
+----
+<REGEX>:.*servicenow_sync: another run on lake\.main\.problem is in progress \(run another, since .*\); try again when it ends.*
+
+statement ok
+UPDATE lake._servicenow.sync_state SET running_since = NULL, run_id = NULL WHERE target = 'lake.main.problem';
+
+statement ok
+CALL servicenow_sync('sn', 'problem', target := 'lake.main.problem', fields := ['number'], deletes := 'none');
+
+# a failed run leaves the target and its state as they were, and is logged
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/problem", "status": 500, "message": "Internal error", "times": 20}]');
+
+statement ok
+UPDATE lake._servicenow.sync_state SET watermark = NULL WHERE target = 'lake.main.problem';
+
+statement error
+CALL servicenow_sync('sn', 'problem', target := 'lake.main.problem', fields := ['number'], deletes := 'none');
+----
+<REGEX>:.*Internal error.*
+
+query III
+SELECT count(*), (SELECT running_since IS NULL FROM lake._servicenow.sync_state WHERE target = 'lake.main.problem'),
+  (SELECT committed FROM lake._servicenow.sync_runs ORDER BY started DESC LIMIT 1) FROM lake.main.problem;
+----
+10	true	false

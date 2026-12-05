@@ -352,8 +352,9 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	        "rows_read BIGINT, inserted BIGINT, updated BIGINT, unchanged BIGINT, left_query BIGINT, deleted BIGINT, restored BIGINT, "
 	        "deletes_by VARCHAR, watermark TIMESTAMPTZ, error VARCHAR, note VARCHAR)");
 
-	// the columns: sys_id, sys_updated_on and the requested ones, with the live table's types
+	// the columns: sys_id, sys_updated_on and the requested ones, with the live table's types as the instance has them now
 	const string source_table = Quote(b.catalog) + ".main." + Quote(b.table);
+	sql.Run("SELECT * FROM servicenow_refresh_metadata(" + Literal(b.catalog) + ", " + Literal(b.table) + ")");
 	auto described = sql.Run("SELECT column_name, column_type FROM (DESCRIBE " + source_table + ")");
 	vector<string> columns, types;
 	std::map<string, string> available;
@@ -378,6 +379,7 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		columns.push_back(w);
 		types.push_back(available[w]);
 	}
+	vector<string> dropped; // in the target, gone from ServiceNow: kept, NULL from now on
 	string fields_text = "[" + Join(b.fields, ", ") + "]";
 
 	// state: one row per target, for one table, query and field list
@@ -405,6 +407,31 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	}
 
 	const auto started_at = Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::GetCurrentTimestamp()));
+	// claim the target in a short transaction of its own: a second run fails instead of mixing two
+	sql.Run("BEGIN");
+	bool placeholder = false;
+	try {
+		auto running = sql.Run("SELECT running_since, run_id FROM " + meta + ".sync_state WHERE target = " + Literal(b.target_text));
+		if (!running.empty() && !running[0][0].IsNull() && running[0][0] > Minus(started_at, interval_t {0, 0, 6LL * 3600 * 1000000})) {
+			SyncError("another run on " + b.target_text + " is in progress (run " + running[0][1].ToString() + ", since " +
+			          running[0][0].ToString() + "); try again when it ends");
+		}
+		if (running.empty()) {
+			placeholder = true;
+			sql.Run("INSERT INTO " + meta + ".sync_state (target, \"table\", query, fields, generation) VALUES (" +
+			        Literal(b.target_text) + ", " + Literal(b.table) + ", " + Literal(b.query) + ", " + Literal(fields_text) + ", " +
+			        std::to_string(generation) + ")");
+		}
+		sql.Run("UPDATE " + meta + ".sync_state SET running_since = " + started_at.ToSQLString() + ", run_id = " + Literal(out.run_id) +
+		        " WHERE target = " + Literal(b.target_text));
+		sql.Run("COMMIT");
+	} catch (...) {
+		try {
+			sql.Run("ROLLBACK");
+		} catch (...) {
+		}
+		throw;
+	}
 	sql.Run("BEGIN");
 	try {
 		if (b.full) {
@@ -420,6 +447,30 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 				ddl += (i ? ", " : "") + Quote(columns[i]) + " " + types[i];
 			}
 			sql.Run("CREATE TABLE " + target + " (" + ddl + ")");
+		}
+		vector<string> added;
+		if (exists) { // compared by name: a field added in ServiceNow is added here, a changed type is an error
+			std::map<string, string> have;
+			for (auto &row : sql.Run("SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = " + Literal(b.target_db) +
+			                         " AND schema_name = " + Literal(b.target_schema) + " AND table_name = " +
+			                         Literal(b.target_table))) {
+				have[row[0].ToString()] = row[1].ToString();
+			}
+			for (idx_t i = 0; i < columns.size(); i++) {
+				auto it = have.find(columns[i]);
+				if (it == have.end()) {
+					sql.Run("ALTER TABLE " + target + " ADD COLUMN " + Quote(columns[i]) + " " + types[i]);
+					added.push_back(columns[i]);
+				} else if (it->second != types[i]) {
+					SyncError(b.table + "." + columns[i] + " is " + types[i] + " in ServiceNow now, " + it->second + " in " +
+					          b.target_text + "; re-create the target with full := true");
+				}
+			}
+			for (auto &h : have) {
+				if (std::find(columns.begin(), columns.end(), h.first) == columns.end() && b.fields.empty()) {
+					dropped.push_back(h.first);
+				}
+			}
 		}
 		if (!exists || sql.One("SELECT count(*) FROM " + target).GetValue<int64_t>() == 0) {
 			watermark = Value(LogicalType::TIMESTAMP_TZ); // a missing or empty target is loaded in full
@@ -455,6 +506,21 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		sql.Run("DELETE FROM " + target + " USING _sn_delta WHERE " + target + ".sys_id = _sn_delta.sys_id");
 		sql.Run("INSERT INTO " + target + " BY NAME SELECT " + list + " FROM _sn_delta");
 
+		if (!added.empty() && out.mode == "incremental") { // every record gets the new columns, not only those updated later
+			string cols = "sys_id";
+			string set;
+			for (auto &a : added) {
+				cols += ", " + Quote(a);
+				set += (set.empty() ? "" : ", ") + Quote(a) + " = _sn_fill." + Quote(a);
+			}
+			sql.Run("CREATE OR REPLACE TEMP TABLE _sn_fill AS SELECT " + cols + " FROM " + source);
+			sql.Run("UPDATE " + target + " SET " + set + " FROM _sn_fill WHERE " + target + ".sys_id = _sn_fill.sys_id");
+			out.note += string(out.note.empty() ? "" : "; ") + "added " + Join(added, ", ") + " and filled them for every record";
+		}
+		if (!dropped.empty()) {
+			out.note += string(out.note.empty() ? "" : "; ") + Join(dropped, ", ") +
+			            " no longer in ServiceNow: the columns stay, NULL for records read from now on";
+		}
 		if (out.mode == "incremental") {
 			// records updated in the window that the query no longer matches
 			if (!b.query.empty()) {
@@ -488,9 +554,26 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		        std::to_string(out.restored) + ", " + Literal(out.deletes_by) + ", " + watermark.ToSQLString() + ", NULL, " +
 		        Literal(out.note) + ")");
 		sql.Run("COMMIT");
-	} catch (...) {
+	} catch (std::exception &e) {
+		const string error = ErrorData(e).RawMessage();
 		try {
 			sql.Run("ROLLBACK");
+		} catch (...) {
+		}
+		try { // the target and its state stay as they were; the claim is released and the failure logged
+			sql.Run("BEGIN");
+			if (placeholder) {
+				sql.Run("DELETE FROM " + meta + ".sync_state WHERE target = " + Literal(b.target_text) + " AND run_id = " +
+				        Literal(out.run_id));
+			} else {
+				sql.Run("UPDATE " + meta + ".sync_state SET running_since = NULL, run_id = NULL WHERE target = " +
+				        Literal(b.target_text) + " AND run_id = " + Literal(out.run_id));
+			}
+			const auto finished_at = Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::GetCurrentTimestamp()));
+			sql.Run("INSERT INTO " + meta + ".sync_runs (run_id, target, started, finished, mode, committed, error) VALUES (" +
+			        Literal(out.run_id) + ", " + Literal(b.target_text) + ", " + started_at.ToSQLString() + ", " +
+			        finished_at.ToSQLString() + ", " + Literal(out.mode) + ", false, " + Literal(error) + ")");
+			sql.Run("COMMIT");
 		} catch (...) {
 		}
 		throw;
