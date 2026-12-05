@@ -78,7 +78,7 @@ PREPARE wipe AS DELETE FROM snd.incident USING (SELECT 1 WHERE true) AS u;
 
 # the guard does not depend on DuckDB's optimizer
 statement ok
-SET enable_optimizer = false;
+PRAGMA disable_optimizer;
 
 statement error
 DELETE FROM snd.incident USING (SELECT * FROM memory.main.staging WHERE batch = 3) AS s;
@@ -96,7 +96,7 @@ DELETE FROM snd.incident USING (SELECT 1 AS one) AS x;
 <REGEX>:.*DELETE without WHERE would remove every incident record you can see.*
 
 statement ok
-RESET enable_optimizer;
+PRAGMA enable_optimizer;
 
 # WHERE true is taken as meant (the delete cap still applies)
 statement ok
@@ -108,7 +108,7 @@ DELETE FROM snd.incident WHERE true;
 <REGEX>:.*This transaction would delete 60 records in ServiceNow; servicenow_max_delete_rows allows 3.*
 
 statement ok
-SET enable_optimizer = false;
+PRAGMA disable_optimizer;
 
 statement error
 DELETE FROM snd.incident WHERE true;
@@ -116,7 +116,7 @@ DELETE FROM snd.incident WHERE true;
 <REGEX>:.*This transaction would delete 60 records in ServiceNow; servicenow_max_delete_rows allows 3.*
 
 statement ok
-RESET enable_optimizer;
+PRAGMA enable_optimizer;
 
 statement error
 DELETE FROM snd.incident WHERE number IN ('INC0010001', 'INC0010002', 'INC0010003', 'INC0010004');

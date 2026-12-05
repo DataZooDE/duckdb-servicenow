@@ -20,6 +20,7 @@
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -748,6 +749,17 @@ bool HasWhere(PhysicalOperator &delete_child) {
 	return op->type == PhysicalOperatorType::FILTER;
 }
 
+//! PRAGMA disable_optimizer: a field of the client config on 1.5, the setting enable_optimizer on 2.0.
+template <class C>
+auto OptimizerOn(const C &config, ClientContext &, int) -> decltype(bool(config.enable_optimizer)) {
+	return config.enable_optimizer;
+}
+template <class C>
+bool OptimizerOn(const C &, ClientContext &context, long) {
+	Value on;
+	return !duckdb_compat::TryGetContextSetting(context, "enable_optimizer", on) || on.IsNull() || BooleanValue::Get(on);
+}
+
 [[noreturn]] void RefuseUnrestrictedDelete(TableCatalogEntry &table) {
 	throw InvalidInputException("DELETE without WHERE would remove every %s record you can see; write WHERE true if you mean that",
 	                            duckdb_compat::Str(table.name));
@@ -828,9 +840,7 @@ PhysicalOperator &PlanSnDelete(ClientContext &context, PhysicalPlanGenerator &pl
 		throw InvalidInputException(NoDeleteText(target->catalog, target->creds.secret_name));
 	}
 	// without the optimizer, the check before it did not run; the plan then still holds every filter, also WHERE true
-	Value optimizer;
-	if (duckdb_compat::TryGetContextSetting(context, "enable_optimizer", optimizer) && !optimizer.IsNull() &&
-	    !BooleanValue::Get(optimizer) && !HasWhere(plan)) {
+	if (!OptimizerOn(ClientConfig::GetConfig(context), context, 0) && !HasWhere(plan)) {
 		RefuseUnrestrictedDelete(table);
 	}
 	auto &ref = op.expressions[0]->Cast<BoundReferenceExpression>();
