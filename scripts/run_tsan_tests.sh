@@ -7,7 +7,7 @@ BUILD="${1:-build/tsan}"
 SUPP="$PWD/scripts/tsan_suppressions.txt"
 export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:suppressions=$SUPP"
 export DATAZOO_DISABLE_TELEMETRY=1
-for t in parallel page_size metadata_robust request_budget limit; do
+for t in parallel page_size metadata_robust request_budget limit topn display_filters aggregate_pushdown; do
 	scripts/run_mock_sql_tests.sh "$BUILD" "test/sql/mock/$t.test"
 done
 echo "thread sanitizer: no findings"
