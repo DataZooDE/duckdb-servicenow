@@ -180,9 +180,9 @@ SELECT op, sys_id, status, verification, error_message FROM servicenow_last_comm
   looked up before anything is sent, compared as ServiceNow compares names; none or several matches are an error. A plain string such as `'46d44a...'`
   fails in DuckDB's cast ("can't be cast to the destination type STRUCT").
 - **A new record gets its `sys_id` from the extension**, or from you (32 lowercase hex digits). Give it yourself to point to the
-  record later in the same transaction, for example from incidents to a new problem:
-  `SET VARIABLE prb = replace(uuid()::VARCHAR, '-', '');` then insert the problem with `sys_id = getvariable('prb')` and the
-  incidents with `problem_id = {'value': getvariable('prb')}`. A record created earlier in the same transaction cannot be found by
+  record later in the same transaction, for example tickets under a new parent incident:
+  `SET VARIABLE parent = replace(uuid()::VARCHAR, '-', '');` then insert the parent with `sys_id = getvariable('parent')` and the
+  tickets with `parent_incident = {'value': getvariable('parent')}`. A record created earlier in the same transaction cannot be found by
   its name.
 - **ServiceNow has no rollback.** If it rejects some changes, the others stay applied and `COMMIT` fails, for example:
   `ServiceNow rejected 13 of 50 changes; 37 were applied and stay applied (ServiceNow has no rollback). First rejected: ...`.

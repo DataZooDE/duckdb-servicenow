@@ -37,6 +37,6 @@ with it on every run.
 | A-11 | No escaping; `NULL` and `javascript:` literals | `test_a_comma_*`, `test_literals_the_instance_interprets` | pass | pass |
 | A-12 | Keyset paging; `rel="next"` without a count | `test_keyset_paging…`, `test_link_header…` | pass | pass |
 | A-15, A-16, A-19, A-20 | Writes: no If-Match, client `sys_id`, journals, delete audit | `test_no_conditional_patch` … | pass | pass; the delete audit is not readable without admin |
-| A-24 (Phase 9) | A write the instance does not store is answered 2xx (the echo shows what is stored); DELETE of a missing record is 404; a batch answer names every sub-request once | `test_write_outcomes.py` | pass | open: the instance refused the login on 2026-12-05 |
+| A-24 (Phase 9) | A write the instance does not store is answered 2xx (the echo shows what is stored); DELETE of a missing record is 404; a batch answer names every sub-request once | `test_write_outcomes.py` | pass | pass (2026-12-05) |
 | A-21, A-23 | OAuth client credentials, 429 with Retry-After | mock only | pass | not provokable |
 | A-13, A-17, A-18, A-22 | Quotas, import sets, IRE, JWT bearer | listed as skipped | – | not verifiable here |
