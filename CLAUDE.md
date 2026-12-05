@@ -41,8 +41,8 @@
 - Every error a user can trigger in a story is asserted with its full text. README examples run as
   tests.
 - Any bug found by the PDI, a sanitizer, fuzzing or a review gets a red test first.
-- Sanitizers (`make sanitize`, `make tsan`) run locally at every phase end. In CI only one nightly job checks for memory errors
-  and leaks (ASan, LeakSanitizer, UBSan); nothing per push, no ThreadSanitizer: CI minutes cost money (the user, 2026-12-05).
+- Sanitizers (`make sanitize`, `make tsan`) and fuzzing (`scripts/run_fuzz.sh`) run locally at every phase end. CI has no
+  scheduled runs and no sanitizers: CI minutes cost money (the user, 2026-12-05).
 
 ## Crew reviews
 - `agent-crew` (review mode) before Phases 6, 7 and 9 (design) and at each phase end (code quality,

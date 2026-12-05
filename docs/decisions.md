@@ -311,6 +311,12 @@ that several items of review 14 were not built as recorded; all findings were fi
   `INSERT` is `unknown`.
 - `reconcile_every` is fixed at 7 days, not a parameter. DuckLake as a target is not tested here (the extension is not installed).
 
+## CI costs (2026-12-05, decided by the user)
+
+No sanitizers and no scheduled runs in CI: ASan, UBSan, LeakSanitizer and ThreadSanitizer (`make sanitize`, `make tsan`) and the
+random-seed fuzzing (`scripts/run_fuzz.sh`) run locally at every phase end. CI keeps the checks on every push; the platform matrix runs
+on demand at phase ends and on tags.
+
 ## Open
 
 

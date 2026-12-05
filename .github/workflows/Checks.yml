@@ -10,8 +10,6 @@ on:
         description: Run the contract and SQL suites against the PDI
         type: boolean
         default: false
-  schedule:
-    - cron: '23 2 * * *' # random-seed fuzzing, and the one memory check (ASan, LeakSanitizer, UBSan)
 
 permissions:
   contents: read
@@ -48,7 +46,6 @@ jobs:
 
   build-1-5:
     name: DuckDB 1.5.6, every offline suite
-    if: github.event_name != 'schedule'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 90
     steps:
@@ -74,27 +71,6 @@ jobs:
       - run: make release
       - run: make test
       - run: make smoke_loadable
-      - name: Fuzz with a random seed
-        if: github.event_name == 'schedule'
-        run: |
-          SN_FUZZ_SEED=random SN_FUZZ_ROUNDS=20 build/release/test/servicenow_unit_tests "[property]"
-          python3 scripts/gen_differential.py --fuzz-seed random --fuzz-cases 2000 --fuzz-out test/sql/mock/nightly_fuzz.test
-          scripts/run_mock_sql_tests.sh build/release "*nightly_fuzz*"
-
-  sanitize:
-    name: Memory errors and leaks (ASan, LeakSanitizer, UBSan), nightly
-    if: github.event_name == 'schedule'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          submodules: recursive
-      - uses: ./.github/actions/native-setup
-        with:
-          cache-key: sanitize
-      - run: make sanitize_build
-      - run: scripts/run_sanitized_tests.sh build/sanitize
 
   pdi:
     name: Contract and SQL against the PDI

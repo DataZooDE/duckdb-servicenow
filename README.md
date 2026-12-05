@@ -379,7 +379,7 @@ git submodule update --init --recursive
 export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake
 GEN=ninja make release       # always through make: a bare ninja stamps the wrong DuckDB version
 make test                    # every offline suite
-make sanitize tsan           # the native suites under ASan and UBSan, the concurrent ones under TSan (locally; CI runs the memory check nightly only)
+make sanitize tsan           # the native suites under ASan and UBSan, the concurrent ones under TSan (locally, not in CI)
 make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 ```
 
