@@ -56,9 +56,34 @@ DELETE FROM snd.incident USING (SELECT 1 AS one) AS x;
 ----
 <REGEX>:.*DELETE without WHERE would remove every incident record you can see; write WHERE true if you mean that.*
 
+# a filter inside USING does not restrict the incidents
+statement ok
+CREATE TABLE memory.main.staging AS SELECT 3 AS batch, 'INC0010001' AS number;
+
+statement error
+DELETE FROM snd.incident USING (SELECT * FROM memory.main.staging WHERE batch = 3) AS s;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see; write WHERE true if you mean that.*
+
+statement error
+WITH s AS (SELECT * FROM memory.main.staging WHERE batch = 3) DELETE FROM snd.incident USING s;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see.*
+
+# a prepared one is refused when prepared
+statement error
+PREPARE wipe AS DELETE FROM snd.incident USING (SELECT 1 WHERE true) AS u;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see.*
+
 # the guard does not depend on DuckDB's optimizer
 statement ok
 SET enable_optimizer = false;
+
+statement error
+DELETE FROM snd.incident USING (SELECT * FROM memory.main.staging WHERE batch = 3) AS s;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see.*
 
 statement error
 DELETE FROM snd.incident;
@@ -120,9 +145,24 @@ statement ok
 SET servicenow_max_write_rows = 5;
 
 statement error
-UPDATE snw.incident SET short_description = 'everything' WHERE active;
+UPDATE snw.incident SET short_description = 'seven' WHERE number IN ('INC0010001', 'INC0010002', 'INC0010003', 'INC0010004', 'INC0010005', 'INC0010006', 'INC0010007');
 ----
-<REGEX>:.*This transaction would send \d+ changes to ServiceNow; servicenow_max_write_rows allows 5\. Narrow the statement, or SET servicenow_max_write_rows = \d+.*
+<REGEX>:.*This transaction would send 7 changes to ServiceNow; servicenow_max_write_rows allows 5\. Narrow the statement, or SET servicenow_max_write_rows = 7.*
+
+# earlier statements of the transaction count too
+statement ok
+BEGIN;
+
+statement ok
+UPDATE snw.incident SET short_description = 'one' WHERE number IN ('INC0010001', 'INC0010002', 'INC0010003');
+
+statement error
+UPDATE snw.incident SET short_description = 'two' WHERE number IN ('INC0010004', 'INC0010005', 'INC0010006');
+----
+<REGEX>:.*This transaction would send 6 changes to ServiceNow; servicenow_max_write_rows allows 5\. Narrow the statement, or SET servicenow_max_write_rows = 6.*
+
+statement ok
+ROLLBACK;
 
 statement ok
 RESET servicenow_max_write_rows;
@@ -161,7 +201,7 @@ UPDATE snw.incident SET business_duration = INTERVAL 1 MONTH WHERE number = 'INC
 statement error
 UPDATE snw.incident SET description = repeat('x', 3200000) WHERE number = 'INC0010001';
 ----
-<REGEX>:.*UPDATE incident: the values of this record are larger than one request can carry \(4 MB\).*
+<REGEX>:.*UPDATE incident: the values of this record are larger than one Batch API request can carry: about 3 MB of values \(they are sent Base64-encoded, at most 4 MB per request\).*
 
 statement error
 UPDATE snw.incident SET short_description = 'x' WHERE number = 'INC0010001' RETURNING sys_id;
@@ -182,7 +222,7 @@ WHEN MATCHED THEN UPDATE SET short_description = 'merged';
 statement error
 INSERT INTO snw.incident (short_description) VALUES ('x') ON CONFLICT DO NOTHING;
 ----
-<REGEX>:.*(MERGE INTO and INSERT \.\.\. ON CONFLICT are not supported on ServiceNow|INSERT \.\.\. ON CONFLICT is not supported on ServiceNow|There are no UNIQUE/PRIMARY KEY constraints).*
+<REGEX>:.*(MERGE INTO and INSERT \.\.\. ON CONFLICT are not supported on ServiceNow: use UPDATE for the records that exist and INSERT for the others|There are no UNIQUE/PRIMARY KEY constraints).*
 
 query I
 SELECT count(*) FROM writes();

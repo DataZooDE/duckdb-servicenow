@@ -33,6 +33,7 @@ struct Change {
 	std::string sys_id;
 	std::vector<WrittenField> fields;
 	std::vector<std::string> points_to; // sys_ids in its reference and list values
+	bool own_sys_id = false;              // INSERT: the user gave the sys_id (a record with it may have existed before)
 
 	Outcome status = Outcome::PENDING;
 	Verification verification = Verification::NONE;

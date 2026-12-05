@@ -112,7 +112,25 @@ SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 statement error
 UPDATE snw.incident SET caller_id = {'value': (SELECT sys_id FROM sn.sys_user WHERE user_name = 'nobody.at.all')} WHERE correlation_id = 'write_display';
 ----
-<REGEX>:.*UPDATE incident\.caller_id: neither value nor display is given; write NULL to clear the field.*
+<REGEX>:.*UPDATE incident\.caller_id: the struct has neither value nor display \(a subquery that finds no record gives NULL\); check the lookup, or set caller_id = NULL to clear the field.*
+
+# an empty name is no name
+statement error
+UPDATE snw.incident SET caller_id = {'display': ''} WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.caller_id: an empty display text names no record; set caller_id = NULL to clear the field.*
+
+# a list given by its values only
+statement ok
+UPDATE snw.incident SET watch_list = {'value': [getvariable('anna')]} WHERE correlation_id = 'write_display';
+
+query I
+SELECT watch_list.value = [getvariable('anna')] FROM sn.incident WHERE correlation_id = 'write_display';
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 # a list by display names is refused
 statement error
@@ -124,12 +142,12 @@ UPDATE snw.incident SET watch_list = {'value': NULL, 'display': ['Anna Schmidt']
 statement error
 UPDATE snw.incident SET caller_id = opened_by.value WHERE correlation_id = 'write_display';
 ----
-<REGEX>:.*UPDATE incident\.caller_id: caller_id is a reference: write \{'value': '<sys_id>'\} or \{'display': '<name>'\}.*
+<REGEX>:.*UPDATE incident\.caller_id: a reference: write \{'value': '<sys_id>'\} or \{'display': '<name>'\}.*
 
 statement error
 INSERT INTO snw.incident (short_description, caller_id) SELECT 'x', sys_id FROM sn.sys_user WHERE name = 'Ben Müller';
 ----
-<REGEX>:.*INSERT INTO incident\.caller_id: caller_id is a reference: write \{'value': '<sys_id>'\} or \{'display': '<name>'\}.*
+<REGEX>:.*INSERT INTO incident\.caller_id: a reference: write \{'value': '<sys_id>'\} or \{'display': '<name>'\}.*
 
 # none of these sent anything
 query I

@@ -44,6 +44,9 @@ namespace {
 
 constexpr size_t kMaxStagedBytes = size_t(256) << 20;
 constexpr size_t kMaxRequestBytes = size_t(4) << 20; // one Batch API call
+const char *const kNoMerge =
+    "MERGE INTO and INSERT ... ON CONFLICT are not supported on ServiceNow: use UPDATE for the records that exist and INSERT for "
+    "the others";
 
 int64_t Setting(ClientContext &context, const char *name, int64_t fallback) {
 	Value v;
@@ -168,7 +171,12 @@ public:
 			executor.Execute(chunk, values);
 		}
 		const auto cap = static_cast<size_t>(Setting(client, "servicenow_max_write_rows", 10000));
+		auto &tx = static_cast<SnTransaction &>(Transaction::Get(client, catalog));
 		for (idx_t r = 0; r < chunk.size(); r++) {
+			if (tx.staged.size() + state.count >= cap) { // over the cap: only counted, for the error at the end of the statement
+				state.count++;
+				continue;
+			}
 			Change change;
 			change.table = target->schema.name;
 			if (kind == WriteKind::DELETE) {
@@ -195,6 +203,7 @@ public:
 					if (c.name == "sys_id") {
 						if (!v.IsNull()) {
 							change.sys_id = v.ToString();
+							change.own_sys_id = true;
 							if (!IsSysId(change.sys_id)) {
 								throw InvalidInputException("INSERT INTO %s: sys_id '%s' is not 32 lowercase hexadecimal digits; leave sys_id "
 								                            "out and one is made",
@@ -214,15 +223,16 @@ public:
 				bytes += f.name.size() + f.value.size() + 8;
 			}
 			if (bytes / 3 * 4 + 1024 > kMaxRequestBytes) { // Base64 in the batch request
-				throw InvalidInputException("%s %s: the values of this record are larger than one request can carry (4 MB)",
+				throw InvalidInputException("%s %s: the values of this record are larger than one Batch API request can carry: about 3 MB "
+				                            "of values (they are sent Base64-encoded, at most 4 MB per request)",
 				                            kind == WriteKind::INSERT ? "INSERT INTO" : "UPDATE", target->schema.name);
+			}
+			if (tx.bytes + state.bytes + bytes > kMaxStagedBytes) {
+				throw InvalidInputException("This transaction would send more than 256 MB of values to ServiceNow: COMMIT it in parts");
 			}
 			state.bytes += bytes;
 			state.changes.push_back(std::move(change));
 			state.count++;
-			if (state.changes.size() > cap) {
-				throw InvalidInputException(CapText(state.changes.size(), cap));
-			}
 		}
 		return SinkResultType::NEED_MORE_INPUT;
 	}
@@ -230,7 +240,7 @@ public:
 	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &context, OperatorSinkFinalizeInput &input) const override {
 		auto &state = input.global_state.Cast<WriteSinkState>();
 		auto &tx = static_cast<SnTransaction &>(Transaction::Get(context, catalog));
-		const auto total = tx.staged.size() + state.changes.size();
+		const auto total = tx.staged.size() + state.count;
 		const auto cap = static_cast<size_t>(Setting(context, "servicenow_max_write_rows", 10000));
 		if (total > cap) {
 			throw InvalidInputException(CapText(total, cap));
@@ -322,13 +332,17 @@ private:
 			}
 			value = *values.begin();
 		} else {
+			if (display.empty()) {
+				Refuse(c, "an empty display text names no record; set " + c.name + " = NULL to clear the field");
+			}
 			if (!SafeQueryLiteral(display)) {
 				Refuse(c, "the name '" + display + "' cannot be looked up (it holds ^, @ or a line break, or is NULL or javascript:); "
 				          "write {'value': '<sys_id>'}");
 			}
 			auto field = ShownField(context, table, c.reference);
 			if (field.empty()) {
-				Refuse(c, "it is not certain which field of " + c.reference + " its records show here; write {'value': '<sys_id>'}");
+				Refuse(c, "the display field of " + c.reference + " is not known here (no read access to sys_dictionary, or a display "
+				          "override); write {'value': '<sys_id>'}");
 			}
 			SnClient client(context, target->creds);
 			ResultDoc rows;
@@ -419,7 +433,8 @@ private:
 					change.points_to.push_back(f.value);
 				}
 			} else {
-				Refuse(c, "neither value nor display is given; write NULL to clear the field");
+				Refuse(c, "the struct has neither value nor display (a subquery that finds no record gives NULL); check the lookup, or "
+				          "set " + c.name + " = NULL to clear the field");
 			}
 			break;
 		}
@@ -437,7 +452,8 @@ private:
 			} else if (!m[1].IsNull() && !ListValue::GetChildren(m[1]).empty()) {
 				Refuse(c, "a list is written by its sys_ids: give {'value': ['<sys_id>', ...]}");
 			} else {
-				Refuse(c, "neither value nor display is given; write NULL to clear the field");
+				Refuse(c, "the struct has neither value nor display (a subquery that finds no record gives NULL); check the lookup, or "
+				          "set " + c.name + " = NULL to clear the field");
 			}
 			break;
 		}
@@ -517,7 +533,7 @@ void CheckStructSource(const WriteTarget &t, const ColumnSpec &c, const Expressi
 		const string example = c.kind == SnKind::REFERENCE ? "{'value': '<sys_id>'} or {'display': '<name>'}"
 		                       : c.kind == SnKind::CHOICE  ? "{'value': '<value>'} or {'display': '<label>'}"
 		                                                   : "{'value': ['<sys_id>', ...]}";
-		throw InvalidInputException("%s %s.%s: %s is %s: write %s", statement, t.schema.name, c.name, c.name, what, example);
+		throw InvalidInputException("%s %s.%s: %s: write %s", statement, t.schema.name, c.name, what, example);
 	}
 }
 
@@ -690,8 +706,8 @@ void WriteCapIsPositive(ClientContext &, SetScope, Value &v) {
 
 void DeleteCapIsPositive(ClientContext &, SetScope, Value &v) {
 	if (v.IsNull() || BigIntValue::Get(v) < 1) {
-		throw InvalidInputException("servicenow_max_delete_rows must be at least 1, got %s; without ALLOW_DELETE nothing is deleted",
-		                            v.ToString());
+		throw InvalidInputException("servicenow_max_delete_rows must be at least 1, got %s; to refuse deletes, attach without "
+		                            "ALLOW_DELETE", v.ToString());
 	}
 }
 
@@ -713,48 +729,23 @@ shared_ptr<CommitLog> CommitLog::Get(ClientContext &context) {
 
 namespace {
 
-//! Something below a DELETE that restricts its rows: a filter (WHERE, also WHERE true before the optimizer) or a join with a
-//! condition. A cross product (USING without WHERE) restricts nothing.
-bool Restricts(const LogicalOperator &op) {
-	switch (op.type) {
-	case LogicalOperatorType::LOGICAL_FILTER:
-	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-	case LogicalOperatorType::LOGICAL_ANY_JOIN:
-	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
-	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
-		return true;
-	default:
-		break;
+//! The binder puts a DELETE's WHERE as a filter right above the target (and USING), so it is the first operator below the DELETE
+//! apart from projections. A filter deeper down belongs to a USING subquery and restricts nothing of the target.
+bool HasWhere(const LogicalOperator &delete_child) {
+	auto *op = &delete_child;
+	while (op->type == LogicalOperatorType::LOGICAL_PROJECTION && !op->children.empty()) {
+		op = op->children[0].get();
 	}
-	for (auto &child : op.children) {
-		if (Restricts(*child)) {
-			return true;
-		}
-	}
-	return false;
+	return op->type == LogicalOperatorType::LOGICAL_FILTER;
 }
 
-bool Restricts(const PhysicalOperator &op) {
-	switch (op.type) {
-	case PhysicalOperatorType::FILTER:
-	case PhysicalOperatorType::HASH_JOIN:
-	case PhysicalOperatorType::NESTED_LOOP_JOIN:
-	case PhysicalOperatorType::PIECEWISE_MERGE_JOIN:
-	case PhysicalOperatorType::BLOCKWISE_NL_JOIN:
-	case PhysicalOperatorType::IE_JOIN:
-	case PhysicalOperatorType::ASOF_JOIN:
-	case PhysicalOperatorType::LEFT_DELIM_JOIN:
-	case PhysicalOperatorType::RIGHT_DELIM_JOIN:
-		return true;
-	default:
-		break;
+//! The same on the plan DuckDB builds without its optimizer (nothing folded or pushed into the scan).
+bool HasWhere(PhysicalOperator &delete_child) {
+	auto *op = &delete_child;
+	while (op->type == PhysicalOperatorType::PROJECTION && !op->children.empty()) {
+		op = &op->children[0].get();
 	}
-	for (auto &child : op.children) {
-		if (Restricts(child.get())) {
-			return true;
-		}
-	}
-	return false;
+	return op->type == PhysicalOperatorType::FILTER;
 }
 
 [[noreturn]] void RefuseUnrestrictedDelete(TableCatalogEntry &table) {
@@ -768,10 +759,11 @@ PhysicalOperator &PlanSnInsert(ClientContext &, PhysicalPlanGenerator &planner, 
                                TableCatalogEntry &table, shared_ptr<WriteTarget> target) {
 	CheckWritable(*target, "INSERT", op.return_chunk);
 	if (HasConflictAction(op, 0)) {
-		throw NotImplementedException("INSERT ... ON CONFLICT is not supported on ServiceNow");
+		throw NotImplementedException(kNoMerge);
 	}
 	if (!plan) {
-		throw NotImplementedException("this form of INSERT is not supported on ServiceNow");
+		throw NotImplementedException("INSERT INTO %s DEFAULT VALUES is not supported on ServiceNow: name at least one column",
+		                              target->schema.name);
 	}
 	// Only the columns the INSERT names: the instance's defaults and business rules decide the others. DuckDB 1.5 says which in
 	// column_index_map, and its child gives only those. 2.0 fills the others in the child with their (NULL) defaults, which it
@@ -838,7 +830,7 @@ PhysicalOperator &PlanSnDelete(ClientContext &context, PhysicalPlanGenerator &pl
 	// without the optimizer, the check before it did not run; the plan then still holds every filter, also WHERE true
 	Value optimizer;
 	if (duckdb_compat::TryGetContextSetting(context, "enable_optimizer", optimizer) && !optimizer.IsNull() &&
-	    !BooleanValue::Get(optimizer) && !Restricts(plan)) {
+	    !BooleanValue::Get(optimizer) && !HasWhere(plan)) {
 		RefuseUnrestrictedDelete(table);
 	}
 	auto &ref = op.expressions[0]->Cast<BoundReferenceExpression>();
@@ -851,7 +843,7 @@ PhysicalOperator &PlanSnDelete(ClientContext &context, PhysicalPlanGenerator &pl
 void CheckWritePlan(LogicalOperator &plan) {
 	if (plan.type == LogicalOperatorType::LOGICAL_DELETE) {
 		auto &del = plan.Cast<LogicalDelete>();
-		if (del.table.ParentCatalog().GetCatalogType() == "servicenow" && !del.children.empty() && !Restricts(*del.children[0])) {
+		if (del.table.ParentCatalog().GetCatalogType() == "servicenow" && !del.children.empty() && !HasWhere(*del.children[0])) {
 			RefuseUnrestrictedDelete(del.table);
 		}
 	}

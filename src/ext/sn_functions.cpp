@@ -324,6 +324,26 @@ unique_ptr<FunctionData> RequestBindFn(ClientContext &context, TableFunctionBind
 		             catalog + "_write (TYPE servicenow, SECRET " + bind->creds.secret_name + ", READ_ONLY false). The request is sent when the "
 		             "query runs, and ROLLBACK does not undo it");
 	}
+	// a Batch API call carries its own methods: a DELETE in it is a DELETE
+	auto lower_path = StringUtil::Lower(bind->path);
+	if (m == "POST" && !access.allow_delete && (lower_path == "/api/now/v1/batch" || lower_path == "/api/now/batch") &&
+	    !bind->body.empty()) {
+		auto doc = yyjson_read(bind->body.c_str(), bind->body.size(), 0);
+		bool deletes = false;
+		auto list = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "rest_requests") : nullptr;
+		size_t i, n;
+		yyjson_val *sub;
+		if (yyjson_is_arr(list)) {
+			yyjson_arr_foreach(list, i, n, sub) {
+				deletes = deletes || StringUtil::Upper(Text(yyjson_obj_get(sub, "method"))) == "DELETE";
+			}
+		}
+		yyjson_doc_free(doc);
+		if (deletes) {
+			RequestError("'" + catalog + "' does not allow deletes, also not inside a Batch API call; attach it once more: ATTACH '' AS " +
+			             catalog + "_delete (TYPE servicenow, SECRET " + bind->creds.secret_name + ", READ_ONLY false, ALLOW_DELETE true)");
+		}
+	}
 	if (m == "DELETE" && !access.allow_delete) {
 		RequestError("'" + catalog + "' does not allow deletes; attach it once more: ATTACH '' AS " + catalog + "_delete (TYPE servicenow, SECRET " +
 		             bind->creds.secret_name + ", READ_ONLY false, ALLOW_DELETE true)");
@@ -455,7 +475,7 @@ void LastCommitScan(ClientContext &, TableFunctionInput &input, DataChunk &outpu
 	for (; state.next < data.changes.size() && n < STANDARD_VECTOR_SIZE; state.next++, n++) {
 		auto &c = data.changes[state.next];
 		output.SetValue(0, n, Value::BIGINT(static_cast<int64_t>(state.next + 1)));
-		output.SetValue(1, n, Value(data.instance));
+		output.SetValue(1, n, data.instance.empty() ? Value() : Value(data.instance));
 		output.SetValue(2, n, Value(c.table));
 		output.SetValue(3, n, Value(OpName(c.op)));
 		output.SetValue(4, n, Value("table"));
@@ -513,7 +533,8 @@ void RegisterFunctions(ExtensionLoader &loader) {
 	         "servicenow_last_commit(): one row per change that the last COMMIT with INSERT, UPDATE or DELETE on a ServiceNow catalog "
 	         "sent, on this connection: status applied, rejected, unknown or skipped (not sent); verification matched, different or "
 	         "unverifiable (what ServiceNow stored). Kept until the next such COMMIT. Calls of servicenow_request are not listed.",
-	         "SELECT op, sys_id, status, error_message FROM servicenow_last_commit() WHERE status <> 'applied'");
+	         "SELECT op, sys_id, status, verification, error_message FROM servicenow_last_commit() WHERE status <> 'applied' OR "
+	         "verification = 'different'");
 	loader.RegisterFunction(std::move(last_info));
 }
 

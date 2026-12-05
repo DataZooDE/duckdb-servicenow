@@ -242,6 +242,22 @@ error and are repeated on other backends). Every finding was confirmed against t
 Left: the scan tells a row id from a row number by the vector type (a flag would say the same); the case-insensitivity of name
 lookups on a real instance is a contract test for the next PDI run.
 
+**Crew review 13, security and usability** (security on Codex, usability on Claude, repeated after Muse's quota error). Confirmed and
+fixed test-first:
+
+| Finding | Done |
+|---|---|
+| The DELETE guard counted a filter anywhere below: `DELETE ... USING (SELECT * FROM staging WHERE batch = 3) s` deleted every incident | Only the DELETE's own WHERE counts (the filter right below it); also refused when prepared and without the optimizer |
+| The 256 MB limit was checked at the end of a statement | Checked per row |
+| The write cap always reported cap+1 and left out earlier statements: following its advice failed again | Rows beyond the cap are counted, not staged; the text says the real total |
+| `servicenow_request` could DELETE through a Batch API call without `ALLOW_DELETE` | Refused |
+| Read-back: a `sys_id` the user gave may have existed before; a 404 may be a record hidden from the user | A found record with a given `sys_id` stays `unknown`; 404 texts say "or hidden from this user"; README corrected |
+| Texts: an empty lookup, the 4 MB limit at about 3 MB, the INSERT form, the display field, a repeated column name, the cap hint, empty display text | Reworded and pinned |
+| `unverifiable` undocumented; the struct mistakes only in prose; the `instance` was `''` when COMMIT could not start | README table; NULL |
+
+Not changed: COMMIT errors keep their exception type; DuckDB shows every commit failure as `TransactionContext Error: Failed to commit:`
+whatever the type. `ALLOW_DELETE` cannot police scripted REST APIs called through `servicenow_request`; the README says what it covers.
+
 ## Open
 
 

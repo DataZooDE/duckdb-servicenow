@@ -347,12 +347,37 @@ TEST_CASE("a lost batch call stops the flush; settled by reading back INSERT and
 	flush.ReadBack(0, true);
 	flush.ReadBack(1, true);
 	REQUIRE(c[0].status == Outcome::APPLIED);
-	REQUIRE(c[0].error_message == "connection lost during flush; reading the record back showed that it was created");
+	REQUIRE(c[0].error_message == "connection lost during flush; reading the record back found it: it was created");
 	REQUIRE(c[1].status == Outcome::REJECTED);
-	REQUIRE(c[1].error_message == "connection lost during flush; reading the record back showed that it still exists");
+	REQUIRE(c[1].error_message == "connection lost during flush; reading the record back found it: it still exists");
 	REQUIRE(flush.ErrorText(false) == "The outcome of 1 change is unknown (connection lost during flush): check the record before "
 	                                  "retrying. Of the others, 1 was applied and stays applied, 1 was rejected and 2 were skipped "
 	                                  "(not sent). See servicenow_last_commit().");
+}
+
+TEST_CASE("a read-back settles only what it can tell", "[flush]") {
+	std::vector<Change> changes = {Insert(1), Insert(2), Insert(3), Delete(4)};
+	changes[2].own_sys_id = true; // given by the user: it may have existed before
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	flush.Lost(batch, "connection lost during flush");
+	flush.ReadBack(0, true);
+	flush.ReadBack(1, false);
+	flush.ReadBack(2, true);
+	flush.ReadBack(3, false);
+	auto &c = flush.Changes();
+	REQUIRE(c[0].status == Outcome::APPLIED);
+	REQUIRE(c[1].status == Outcome::REJECTED);
+	REQUIRE(c[1].error_message == "connection lost during flush; reading the record back did not find it: it was not created, or "
+	                              "it is hidden from this user");
+	REQUIRE(c[2].status == Outcome::UNKNOWN);
+	REQUIRE(c[2].error_message == "connection lost during flush; a record with this sys_id exists, but whether this INSERT created "
+	                              "it is not known (the sys_id was given)");
+	REQUIRE(c[3].status == Outcome::APPLIED);
+	REQUIRE(c[3].error_message == "connection lost during flush; reading the record back did not find it: it is gone, or hidden "
+	                              "from this user");
 }
 
 TEST_CASE("a refused batch call ran nothing", "[flush]") {
@@ -444,8 +469,8 @@ TEST_CASE("texts for one change and for none applied", "[flush]") {
 		flush.ReadBack(0, false);
 		REQUIRE(flush.Changes()[0].status == Outcome::REJECTED);
 		REQUIRE(flush.ErrorText(false) == "ServiceNow rejected 1 of 1 change; none was applied. First rejected: insert into incident " +
-		                                      Id(1) + ": ServiceNow answered 500: Internal error; reading the record back showed that "
-		                                      "it was not created. See servicenow_last_commit().");
+		                                      Id(1) + ": ServiceNow answered 500: Internal error; reading the record back did not "
+		                                      "find it: it was not created, or it is hidden from this user. See servicenow_last_commit().");
 	}
 	SECTION("strict, one change") {
 		std::vector<Change> changes = {Update(1, {{"priority", "1", Check::EXACT}})};

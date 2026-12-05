@@ -592,7 +592,7 @@ public:
 	//! By default DuckDB would plan MERGE INTO (and, on 2.0, INSERT ... ON CONFLICT) with the three hooks above.
 	PhysicalOperator &PlanMergeInto(ClientContext &, PhysicalPlanGenerator &, LogicalMergeInto &, PhysicalOperator &) override {
 		throw NotImplementedException("MERGE INTO and INSERT ... ON CONFLICT are not supported on ServiceNow: use UPDATE for the "
-		                              "records that exist and INSERT for the others");
+		                              "records that exist and INSERT for the others"); // as sn_write.cpp kNoMerge
 	}
 	DatabaseSize GetDatabaseSize(ClientContext &) override {
 		return DatabaseSize();

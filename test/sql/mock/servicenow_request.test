@@ -200,6 +200,13 @@ SELECT * FROM servicenow_request('snw', 'DELETE', '/api/now/table/incident/' || 
 ----
 <REGEX>:.*servicenow_request: 'snw' does not allow deletes; attach it once more: ATTACH '' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
 
+# a DELETE inside a Batch API call is a DELETE too
+statement error
+SELECT * FROM servicenow_request('snw', 'POST', '/api/now/v1/batch',
+  body := '{"batch_request_id": "1", "rest_requests": [{"id": "1", "method": "delete", "url": "/api/now/table/incident/0123456789abcdef0123456789abcdef"}]}');
+----
+<REGEX>:.*servicenow_request: 'snw' does not allow deletes, also not inside a Batch API call; attach it once more: ATTACH '' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
+
 statement ok
 ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
 

@@ -187,11 +187,21 @@ SELECT op, sys_id, status, verification, error_message FROM servicenow_last_comm
 - **ServiceNow has no rollback.** If it rejects some changes, the others stay applied and `COMMIT` fails, for example:
   `ServiceNow rejected 13 of 50 changes; 37 were applied and stay applied (ServiceNow has no rollback). First rejected: ...`.
   `servicenow_last_commit()` has a row per change: `applied`, `rejected` (with ServiceNow's message), `skipped` (not sent, for
-  example because an earlier change of the same record failed), or `unknown` when the answer was lost; created and deleted records are
-  then read back, so `unknown` remains only for updates: check those before you run them again.
+  example because an earlier change of the same record failed), or `unknown` when the answer was lost. Created and deleted records
+  are then read back; what that cannot settle (updates, a `sys_id` you gave, a failed read) stays `unknown`: check those records
+  before you run them again.
 - **`verification`** says whether ServiceNow stored what was sent: `different` when a business rule or a calculated field (on
   `incident`, `priority` follows impact and urgency) changed it, or a field ACL ignored it, which ServiceNow does without an error.
-  `SET servicenow_strict_writes = true` makes `COMMIT` fail then (the changes stay applied).
+  `SET servicenow_strict_writes = true` makes `COMMIT` fail then (the changes stay applied). `unverifiable`: at least one field
+  (a journal, HTML or list field, or one missing from the answer) cannot be compared; the others matched.
+- **Common mistakes:**
+
+  | You wrote | DuckDB or the extension says | Write |
+  |---|---|---|
+  | `caller_id = '46d44a...'` | can't be cast to the destination type STRUCT / `a reference: write {'value': ...}` | `caller_id = {'value': '46d44a...'}` |
+  | `urgency = '1'` | the same | `urgency = {'value': '1'}` or `{'display': '1 - High'}` |
+  | `caller_id = {'value': (SELECT sys_id ... )}`, nothing found | `the struct has neither value nor display` | check the lookup; `caller_id = NULL` clears |
+  | `DELETE FROM snw.incident` | `does not allow deletes` / `DELETE without WHERE` | an `ATTACH` with `ALLOW_DELETE true`, and a `WHERE` |
 - **Refused before anything is sent:** `DELETE` without `ALLOW_DELETE true` or without `WHERE` (write `WHERE true` if you mean
   it), more than `servicenow_max_delete_rows` (1,000) deletes or `servicenow_max_write_rows` (10,000) changes per transaction,
   read-only columns, `RETURNING`, `MERGE` and `ON CONFLICT`, and `WRITE_ROUTES` other than `'table'` (import sets and IRE are not
@@ -247,7 +257,8 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 - The path starts with `/api/`; the query string goes into `params`, which are encoded for you.
 - Header names are lower-case (`map_extract_value(headers, 'content-type')`). A body that is not JSON, such as the HTML page of a proxy,
   comes as a JSON string: `body->>'$'`.
-- `POST`, `PUT` and `PATCH` need an `ATTACH ... (READ_ONLY false)`, `DELETE` also `ALLOW_DELETE true`. They are sent when the query
+- `POST`, `PUT` and `PATCH` need an `ATTACH ... (READ_ONLY false)`, `DELETE` also `ALLOW_DELETE true`, as does a Batch API call
+  (`/api/now/v1/batch`) that holds a `DELETE`. What a scripted REST API does with a `POST` is up to its script. They are sent when the query
   runs, not at `COMMIT`, and repeated only after a 429, which the instance refused before doing anything; `ROLLBACK` does not undo
   them. `EXPLAIN` sends nothing.
 - A request that failed on the way, or that the instance answered with 401, is not repeated if it could change something: check

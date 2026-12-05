@@ -494,14 +494,20 @@ void Flush::ReadBack(size_t i, bool exists) {
 	auto &c = changes[i];
 	const auto cause = c.error_message.empty() ? std::string("the answer was lost") : c.error_message;
 	if (c.op == ChangeOp::INSERT) {
+		if (exists && c.own_sys_id) {
+			c.error_message = cause + "; a record with this sys_id exists, but whether this INSERT created it is not known (the sys_id "
+			                          "was given)";
+			return;
+		}
 		c.status = exists ? Outcome::APPLIED : Outcome::REJECTED;
 		c.verification = exists ? Verification::UNVERIFIABLE : Verification::NONE;
-		c.error_message = cause + (exists ? "; reading the record back showed that it was created"
-		                                  : "; reading the record back showed that it was not created");
+		c.error_message = cause + (exists ? "; reading the record back found it: it was created"
+		                                  : "; reading the record back did not find it: it was not created, or it is hidden from "
+		                                    "this user");
 	} else {
 		c.status = exists ? Outcome::REJECTED : Outcome::APPLIED;
-		c.error_message = cause + (exists ? "; reading the record back showed that it still exists"
-		                                  : "; reading the record back showed that it is gone");
+		c.error_message = cause + (exists ? "; reading the record back found it: it still exists"
+		                                  : "; reading the record back did not find it: it is gone, or hidden from this user");
 	}
 }
 
