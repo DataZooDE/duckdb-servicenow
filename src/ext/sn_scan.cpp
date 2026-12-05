@@ -528,8 +528,10 @@ void Scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) 
 	for (idx_t out = 0; out < count; out++) {
 		auto row = stream.page.rows[stream.pos++];
 		for (idx_t i = 0; i < state.cols.size(); i++) {
-			if (state.cols[i] == DConstants::INVALID_INDEX) {
-				output.SetValue(i, out, Value::BIGINT(row_id + static_cast<int64_t>(out)));
+			if (state.cols[i] == DConstants::INVALID_INDEX) { // a table's row id is the sys_id; servicenow_query numbers rows
+				output.SetValue(i, out, output.data[i].GetType().id() == LogicalTypeId::VARCHAR
+				                            ? Value(SysId(row))
+				                            : Value::BIGINT(row_id + static_cast<int64_t>(out)));
 				continue;
 			}
 			auto &c = bind.schema.columns[state.cols[i]];

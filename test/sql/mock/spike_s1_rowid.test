@@ -1,0 +1,37 @@
+# name: test/sql/mock/spike_s1_rowid.test
+# description: spike S-1: a table's row id is its sys_id (VARCHAR), so UPDATE and DELETE know which record they change
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+query II
+SELECT typeof(rowid), bool_and(rowid = sys_id) FROM sn.incident GROUP BY ALL;
+----
+VARCHAR	true
+
+# without sys_id among the columns read, the scan still asks for it
+query I
+SELECT count(*) = (SELECT count(DISTINCT rowid) FROM sn.incident WHERE active) FROM sn.incident WHERE active;
+----
+true
+
+query I
+SELECT rowid = (SELECT sys_id FROM sn.incident WHERE number = 'INC0010001') FROM sn.incident WHERE number = 'INC0010001';
+----
+true

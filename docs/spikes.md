@@ -14,6 +14,9 @@ returns one virtual column, `sys_id` (VARCHAR) under a custom `column_t` id, and
 row-id column. The UPDATE/DELETE operators then receive the `sys_id` strings directly.
 2.0 binds by `ProjectionIndex(column_idx)`, 1.5.6 by a plain `column_idx`. The difference is
 inside DuckDB, so our code needs no compat shim.
+**Outcome (Phase 9):** confirmed on both lines, more simply than planned: the virtual column keeps DuckDB's id
+`COLUMN_IDENTIFIER_ROW_ID` and its name `rowid`, only its type is VARCHAR. `SELECT rowid FROM sn.incident` shows the `sys_id`.
+Table functions such as `servicenow_query` have no row id.
 **Executable test:** Phase 9, `test/sql/mock/spike_s1_rowid.test`
 (`UPDATE sn.incident SET state=2 WHERE number='INC0010001'` → the request log shows
 `PATCH /api/now/table/incident/<sys_id>`).

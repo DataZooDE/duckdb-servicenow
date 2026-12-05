@@ -108,6 +108,15 @@ public:
 	TableStorageInfo GetStorageInfo(ClientContext &) override {
 		return TableStorageInfo();
 	}
+	//! The row id is the record's sys_id (spike S-1): UPDATE and DELETE receive it, and the scan reads it with the rows.
+	virtual_column_map_t GetVirtualColumns() const override {
+		virtual_column_map_t columns;
+		columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::VARCHAR)));
+		return columns;
+	}
+	vector<column_t> GetRowIdColumns() const override {
+		return {COLUMN_IDENTIFIER_ROW_ID};
+	}
 
 	//! The definition of a placeholder (no ServiceNow columns known) must not create a table: COPY FROM DATABASE ...
 	//! (SCHEMA) would copy the marker column. DuckDB checks the constraint when it creates the copy.
