@@ -47,6 +47,9 @@ const char *VerificationName(Verification v) {
 
 namespace {
 
+//! What a batch request holds besides its sub-requests: {"batch_request_id":"<n>","rest_requests":[...]}
+constexpr size_t kEnvelope = 64;
+
 const char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 std::string Str(yyjson_val *v) {
@@ -96,6 +99,37 @@ std::string SubRequest(const Change &c, const std::string &id) {
 	       "\",\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"},{\"name\":\"Accept\",\"value\":"
 	       "\"application/json\"}],\"body\":\"" +
 	       Base64Encode(body) + "\"}";
+}
+
+//! An integer as digits without sign noise and leading zeros; "" if it is not one.
+std::string IntegerText(const std::string &s) {
+	size_t i = 0;
+	bool negative = false;
+	if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+		negative = s[i] == '-';
+		i++;
+	}
+	while (i + 1 < s.size() && s[i] == '0') {
+		i++;
+	}
+	if (i >= s.size() || s.find_first_not_of("0123456789", i) != std::string::npos) {
+		return std::string();
+	}
+	auto digits = s.substr(i);
+	return negative && digits != "0" ? "-" + digits : digits;
+}
+
+bool SameInteger(const std::string &a, const std::string &b) {
+	auto x = IntegerText(a), y = IntegerText(b);
+	return x.empty() || y.empty() ? a == b : x == y;
+}
+
+std::string WithThousands(size_t n) {
+	auto s = std::to_string(n);
+	for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) {
+		s.insert(static_cast<size_t>(i), ",");
+	}
+	return s;
 }
 
 bool SameNumber(const std::string &a, const std::string &b) {
@@ -234,7 +268,7 @@ bool Flush::Next(std::vector<size_t> &batch, std::string &request_json) {
 	batch.clear();
 	std::set<std::string> in_batch, created_here;
 	std::string subs;
-	size_t bytes = 0;
+	size_t bytes = kEnvelope;
 	while (!queue.empty() && !stopped) {
 		const auto i = queue.front();
 		auto &c = changes[i];
@@ -260,8 +294,13 @@ bool Flush::Next(std::vector<size_t> &batch, std::string &request_json) {
 			child = child || created_here.count(to);
 		}
 		auto sub = SubRequest(c, std::to_string(i + 1));
-		if (batch.size() >= limits.batch_size || (!batch.empty() && bytes + sub.size() > limits.max_bytes) ||
-		    in_batch.count(c.sys_id) || child) {
+		if (kEnvelope + sub.size() > limits.max_bytes) {
+			queue.pop_front();
+			Settle(i, Outcome::SKIPPED, 0,
+			       "not sent: one request cannot carry this change (more than " + WithThousands(limits.max_bytes) + " bytes)");
+			continue;
+		}
+		if (batch.size() >= limits.batch_size || bytes + 1 + sub.size() > limits.max_bytes || in_batch.count(c.sys_id) || child) {
 			break;
 		}
 		queue.pop_front();
@@ -270,8 +309,8 @@ bool Flush::Next(std::vector<size_t> &batch, std::string &request_json) {
 		if (c.op == ChangeOp::INSERT) {
 			created_here.insert(c.sys_id);
 		}
+		bytes += (subs.empty() ? 0 : 1) + sub.size();
 		subs += (subs.empty() ? "" : ",") + sub;
-		bytes += sub.size();
 	}
 	if (batch.empty()) {
 		return false;
@@ -287,7 +326,7 @@ void Flush::Requeue(std::vector<size_t> again) {
 		if (++resends[i] > limits.max_resends) {
 			Settle(i, Outcome::SKIPPED, 0,
 			       "not sent: ServiceNow did not run it in " + std::to_string(resends[i]) +
-			           " attempts (rate limit or the batch's time limit)");
+			           (resends[i] == 1 ? " attempt" : " attempts") + " (rate limit or the batch's time limit)");
 		} else {
 			back.push_back(i);
 		}
@@ -314,7 +353,9 @@ void Flush::Verify(Change &c, const void *result_p) {
 		              : yyjson_is_str(cell) ? std::string(yyjson_get_str(cell))
 		              : yyjson_is_real(cell) ? std::to_string(yyjson_get_real(cell))
 		                                     : std::to_string(yyjson_get_sint(cell));
-		const bool same = f.check == Check::NUMBER ? SameNumber(f.value, stored) : f.value == stored;
+		const bool same = f.check == Check::NUMBER    ? SameNumber(f.value, stored)
+		                  : f.check == Check::INTEGER ? SameInteger(f.value, stored)
+		                                              : f.value == stored;
 		if (!same) {
 			different = true;
 			names += (names.empty() ? "" : ", ") + f.name;
@@ -416,7 +457,7 @@ void Flush::Lost(const std::vector<size_t> &batch, const std::string &cause) {
 		Settle(i, Outcome::UNKNOWN, 0, cause);
 	}
 	if (unknown_cause.empty()) {
-		unknown_cause = cause;
+		unknown_cause = Redacted(cause);
 	}
 	Stop("the flush stopped");
 }
@@ -427,6 +468,11 @@ void Flush::Refused(const std::vector<size_t> &batch, int http_status, const std
 	}
 	refused_text = Redacted(text);
 	Stop("the flush stopped");
+}
+
+void Flush::NotStarted(const std::string &why) {
+	not_started = Redacted(why);
+	Stop("COMMIT could not reach ServiceNow");
 }
 
 void Flush::Cancel() {
@@ -502,15 +548,28 @@ std::string Flush::ErrorText(bool strict) const {
 		       "): check the record" + (unknown == 1 ? "" : "s") + " before retrying." +
 		       (others.empty() ? std::string() : " Of the others, " + Listed(others) + ".") + see;
 	}
+	// every count that is not zero, after the worst outcome
+	auto of_all = [&]() {
+		std::vector<std::string> parts;
+		if (applied) {
+			parts.push_back(Applied(applied) + " (ServiceNow has no rollback)");
+		}
+		if (rejected) {
+			parts.push_back(Was(rejected) + " rejected");
+		}
+		if (skipped) {
+			parts.push_back(Was(skipped) + " skipped (not sent)");
+		}
+		return " Of " + Counted(total) + ", " + Listed(parts) + ".";
+	};
+	if (!not_started.empty()) {
+		return "COMMIT could not reach ServiceNow, so nothing was sent: " + not_started + "." + of_all() + see;
+	}
 	if (!refused_text.empty()) {
-		return "ServiceNow refused the batch request, so nothing was sent: " + refused_text + ". " +
-		       Counted(skipped) + (skipped == 1 ? " was" : " were") + " skipped (not sent)" +
-		       (applied ? "; " + Applied(applied) + " (ServiceNow has no rollback)" : std::string()) + "." + see;
+		return "ServiceNow refused the batch request, so the changes in it did not run: " + refused_text + "." + of_all() + see;
 	}
 	if (cancelled) {
-		return "COMMIT was cancelled after " + std::to_string(applied) + " of " + Counted(total) + (applied == 1 ? " was" : " were") +
-		       " applied (ServiceNow has no rollback); " + Was(skipped) + " skipped (not sent)" +
-		       (rejected ? " and " + Was(rejected) + " rejected" : std::string()) + "." + see;
+		return "COMMIT was cancelled." + of_all() + see;
 	}
 	if (rejected) {
 		const std::string rest = applied ? Applied(applied) + " (ServiceNow has no rollback)" : std::string("none was applied");
@@ -518,8 +577,9 @@ std::string Flush::ErrorText(bool strict) const {
 		       (skipped ? " and " + Was(skipped) + " skipped (not sent)" : std::string()) + "." + first("rejected", *first_rejected) + see;
 	}
 	if (skipped) {
-		return std::to_string(skipped) + " of " + Counted(total) + (skipped == 1 ? " was" : " were") + " skipped (not sent); " +
-		       Applied(applied) + " (ServiceNow has no rollback)." + first("skipped", *first_skipped) + see;
+		const std::string rest = applied ? Applied(applied) + " (ServiceNow has no rollback)" : std::string("none was applied");
+		return std::to_string(skipped) + " of " + Counted(total) + (skipped == 1 ? " was" : " were") + " skipped (not sent); " + rest +
+		       "." + first("skipped", *first_skipped) + see;
 	}
 	if (strict && different) {
 		if (total == 1) {

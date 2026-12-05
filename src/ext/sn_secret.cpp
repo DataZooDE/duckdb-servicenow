@@ -125,7 +125,8 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "Allow http:// instance URLs on 127.0.0.1/localhost (test mocks only).",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("servicenow_max_retries",
-	                          "How often a request is repeated after 429, 502, 503 or 504, and a read after a dropped connection.", LogicalType::INTEGER,
+	                          "How often a request is repeated after 429, 502, 503 or 504, and a read after a dropped connection; at COMMIT, how "
+	                          "often a change that ServiceNow did not run is sent again.", LogicalType::INTEGER,
 	                          Value::INTEGER(5));
 	config.AddExtensionOption("servicenow_ca_cert_file",
 	                          "CA bundle for TLS verification (default: SSL_CERT_FILE, else the system store).",

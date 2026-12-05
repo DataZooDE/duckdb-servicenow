@@ -63,7 +63,7 @@ Referenced column "__" not found
 query I
 SELECT count(*) FROM sn.sys_user;
 ----
-20
+21
 
 # used tables are complete now, the others still marked
 query II

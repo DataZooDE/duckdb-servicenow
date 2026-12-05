@@ -14,7 +14,7 @@ namespace servicenow {
 enum class ChangeOp { INSERT, UPDATE, DELETE };
 enum class Outcome { PENDING, APPLIED, REJECTED, UNKNOWN, SKIPPED };
 //! How the stored value of a written field is compared with the one sent.
-enum class Check { NONE, EXACT, NUMBER };
+enum class Check { NONE, EXACT, NUMBER, INTEGER };
 enum class Verification { NONE, MATCHED, DIFFERENT, UNVERIFIABLE };
 
 const char *OpName(ChangeOp op);         // insert, update, delete
@@ -44,7 +44,7 @@ struct Change {
 struct FlushLimits {
 	size_t batch_size = 50;
 	size_t max_bytes = size_t(4) << 20;
-	int max_resends = 3;
+	int max_resends = 5; // as servicenow_max_retries
 };
 
 class Flush {
@@ -60,6 +60,8 @@ public:
 	void Lost(const std::vector<size_t> &batch, const std::string &cause);
 	//! The batch call was refused before anything ran (a 4xx on the call itself). Stops the flush.
 	void Refused(const std::vector<size_t> &batch, int http_status, const std::string &text);
+	//! Nothing could be sent at all (no client, no access). Stops the flush.
+	void NotStarted(const std::string &why);
 	//! COMMIT was cancelled between batches. Stops the flush.
 	void Cancel();
 
@@ -92,6 +94,7 @@ private:
 	bool cancelled = false;
 	std::string unknown_cause;
 	std::string refused_text;
+	std::string not_started;
 };
 
 std::string Base64Encode(const std::string &in);

@@ -164,8 +164,8 @@ TEST_CASE("a batch is a prefix, cut by size, bytes, the same record, and a child
 		REQUIRE(flush.Next(batch, request));
 		REQUIRE(batch == std::vector<size_t> {3, 4, 5});
 	}
-	SECTION("bytes, but never an empty batch") {
-		std::vector<Change> changes = {Update(1, {{"description", std::string(3000, 'x'), Check::EXACT}}), Update(2), Update(3)};
+	SECTION("bytes") {
+		std::vector<Change> changes = {Update(1, {{"description", std::string(1000, 'x'), Check::EXACT}}), Update(2), Update(3)};
 		FlushLimits limits;
 		limits.max_bytes = 2000;
 		Flush flush(changes, limits);
@@ -365,8 +365,9 @@ TEST_CASE("a refused batch call ran nothing", "[flush]") {
 	REQUIRE_FALSE(flush.Next(batch, request));
 	REQUIRE(flush.Changes()[0].status == Outcome::SKIPPED);
 	REQUIRE(flush.Changes()[0].http_status == 403);
-	REQUIRE(flush.ErrorText(false) == "ServiceNow refused the batch request, so nothing was sent: ServiceNow 403 on POST /api/now/v1/batch: "
-	                                  "Insufficient rights. 2 changes were skipped (not sent). See servicenow_last_commit().");
+	REQUIRE(flush.ErrorText(false) == "ServiceNow refused the batch request, so the changes in it did not run: ServiceNow 403 on POST "
+	                                  "/api/now/v1/batch: Insufficient rights. Of 2 changes, 2 were skipped (not sent). See "
+	                                  "servicenow_last_commit().");
 }
 
 TEST_CASE("cancelled between batches", "[flush]") {
@@ -381,8 +382,8 @@ TEST_CASE("cancelled between batches", "[flush]") {
 	flush.Cancel();
 	REQUIRE_FALSE(flush.Next(batch, request));
 	REQUIRE(flush.Changes()[1].error_message == "not sent: COMMIT was cancelled");
-	REQUIRE(flush.ErrorText(false) == "COMMIT was cancelled after 1 of 3 changes was applied (ServiceNow has no rollback); 2 were "
-	                                  "skipped (not sent). See servicenow_last_commit().");
+	REQUIRE(flush.ErrorText(false) == "COMMIT was cancelled. Of 3 changes, 1 was applied and stays applied (ServiceNow has no "
+	                                  "rollback) and 2 were skipped (not sent). See servicenow_last_commit().");
 }
 
 TEST_CASE("verification of what the instance stored", "[flush]") {
@@ -456,6 +457,114 @@ TEST_CASE("texts for one change and for none applied", "[flush]") {
 		REQUIRE(flush.ErrorText(true) == "ServiceNow stored the change differently than sent; it stays applied, do not run it again. "
 		                                 "See servicenow_last_commit().");
 	}
+}
+
+TEST_CASE("combined outcomes are all counted", "[flush]") {
+	SECTION("refused after an applied and a rejected batch") {
+		std::vector<Change> changes = {Update(1), Update(2), Update(3)};
+		FlushLimits limits;
+		limits.batch_size = 1;
+		Flush flush(changes, limits);
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {403, R"({"error":{"message":"Operation Failed"}})"}}}));
+		REQUIRE(flush.Next(batch, request));
+		flush.Refused(batch, 413, "ServiceNow 413 on POST /api/now/v1/batch: too large");
+		REQUIRE(flush.ErrorText(false) == "ServiceNow refused the batch request, so the changes in it did not run: ServiceNow 413 on "
+		                                  "POST /api/now/v1/batch: too large. Of 3 changes, 1 was applied and stays applied (ServiceNow "
+		                                  "has no rollback), 1 was rejected and 1 was skipped (not sent). See servicenow_last_commit().");
+	}
+	SECTION("skipped only, nothing applied") {
+		std::vector<Change> changes = {Update(1)};
+		FlushLimits limits;
+		limits.max_resends = 0;
+		Flush flush(changes, limits);
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({}, {Parse(request)[0].id}));
+		REQUIRE(flush.ErrorText(false) == "1 of 1 change was skipped (not sent); none was applied. First skipped: update of incident " +
+		                                      Id(1) + ": not sent: ServiceNow did not run it in 1 attempt (rate limit or the batch's "
+		                                      "time limit). See servicenow_last_commit().");
+	}
+	SECTION("cancelled after a rejection") {
+		std::vector<Change> changes = {Update(1), Update(2)};
+		FlushLimits limits;
+		limits.batch_size = 1;
+		Flush flush(changes, limits);
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Answered(batch, Answer({{Parse(request)[0].id, {403, R"({"error":{"message":"Operation Failed"}})"}}}));
+		flush.Cancel();
+		REQUIRE(flush.ErrorText(false) == "COMMIT was cancelled. Of 2 changes, 1 was rejected and 1 was skipped (not sent). See "
+		                                  "servicenow_last_commit().");
+	}
+	SECTION("the cause of a lost batch is redacted") {
+		std::vector<Change> changes = {Update(1)};
+		Flush flush(changes, FlushLimits(), [](const std::string &t) {
+			auto out = t;
+			auto at = out.find("hunter2");
+			return at == std::string::npos ? out : out.replace(at, 7, "***");
+		});
+		std::vector<size_t> batch;
+		std::string request;
+		REQUIRE(flush.Next(batch, request));
+		flush.Lost(batch, "connection lost during flush: proxy http://u:hunter2@proxy refused");
+		REQUIRE(flush.ErrorText(false).find("hunter2") == std::string::npos);
+	}
+}
+
+TEST_CASE("COMMIT could not start", "[flush]") {
+	std::vector<Change> changes = {Update(1), Update(2)};
+	Flush flush(changes, FlushLimits());
+	flush.NotStarted("http:// is allowed only for 127.0.0.1 with servicenow_allow_insecure_loopback");
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE_FALSE(flush.Next(batch, request));
+	REQUIRE(flush.Changes()[0].status == Outcome::SKIPPED);
+	REQUIRE(flush.Changes()[0].error_message == "not sent: COMMIT could not reach ServiceNow");
+	REQUIRE(flush.ErrorText(false) == "COMMIT could not reach ServiceNow, so nothing was sent: http:// is allowed only for 127.0.0.1 "
+	                                  "with servicenow_allow_insecure_loopback. Of 2 changes, 2 were skipped (not sent). See "
+	                                  "servicenow_last_commit().");
+}
+
+TEST_CASE("integers are compared exactly, also beyond 2^53", "[flush]") {
+	std::vector<Change> changes = {Update(1, {{"big", "9007199254740993", Check::INTEGER}}),
+	                               Update(2, {{"n", "7", Check::INTEGER}})};
+	Flush flush(changes, FlushLimits());
+	std::vector<size_t> batch;
+	std::string request;
+	REQUIRE(flush.Next(batch, request));
+	auto subs = Parse(request);
+	flush.Answered(batch, Answer({{subs[0].id, {200, Echo(Id(1), R"(,"big":"9007199254740992")")}},
+	                              {subs[1].id, {200, Echo(Id(2), R"(,"n":"07")")}}}));
+	REQUIRE(flush.Changes()[0].verification == Verification::DIFFERENT);
+	REQUIRE(flush.Changes()[1].verification == Verification::MATCHED);
+}
+
+TEST_CASE("the whole request counts against the byte limit; a change too large on its own is not sent", "[flush]") {
+	std::vector<Change> changes;
+	for (int i = 0; i < 10; i++) {
+		changes.push_back(Update(i, {{"description", std::string(300, 'x'), Check::EXACT}}));
+	}
+	changes.push_back(Update(20, {{"description", std::string(5000, 'y'), Check::EXACT}}));
+	changes.push_back(Update(21));
+	FlushLimits limits;
+	limits.max_bytes = 3000;
+	Flush flush(changes, limits);
+	std::vector<size_t> batch;
+	std::string request;
+	while (flush.Next(batch, request)) {
+		REQUIRE(request.size() <= limits.max_bytes);
+		flush.Answered(batch, AllApplied(Parse(request), changes, batch));
+	}
+	REQUIRE(flush.Changes()[10].status == Outcome::SKIPPED);
+	REQUIRE(flush.Changes()[10].error_message == "not sent: one request cannot carry this change (more than 3,000 bytes)");
+	REQUIRE(flush.Changes()[11].status == Outcome::APPLIED);
 }
 
 TEST_CASE("an answer that is not JSON is a lost batch", "[flush]") {

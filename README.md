@@ -177,7 +177,7 @@ SELECT op, sys_id, status, verification, error_message FROM servicenow_last_comm
   written yet.
 - **References, choices and lists are structs** here too: `{'value': '<sys_id>'}`, `{'value': '2'}`,
   `{'value': ['<sys_id>', ...]}`, or what a form shows: `{'display': 'Beth Anglin'}`, `{'display': '2 - Medium'}`. A name is
-  looked up before anything is sent, ignoring case; none or several matches are an error. A plain string such as `'46d44a...'`
+  looked up before anything is sent, compared as ServiceNow compares names; none or several matches are an error. A plain string such as `'46d44a...'`
   fails in DuckDB's cast ("can't be cast to the destination type STRUCT").
 - **A new record gets its `sys_id` from the extension**, or from you (32 lowercase hex digits). Give it yourself to point to the
   record later in the same transaction, for example from incidents to a new problem:

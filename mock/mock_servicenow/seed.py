@@ -97,3 +97,6 @@ def load(store) -> None:
             "number": f"RITM{10001 + i:07d}", "quantity": rng.randint(1, 5),
             "price": round(rng.uniform(50, 3000), 2), "u_sap_po": f"45{rng.randrange(10**8):08d}",
             "u_computer": cis[3 * i + 1] if i < 8 else None})
+    # every instance has its administrator, last so that the generated records keep their ids
+    store.insert("sys_user", {"sys_id": "6816f79cc0a8016401c5a33be04be441", "name": "System Administrator",
+                              "user_name": "admin", "email": "admin@example.com", "active": True})

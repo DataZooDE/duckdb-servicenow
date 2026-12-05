@@ -98,7 +98,7 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"
 statement error
 UPDATE snw.incident SET short_description = 'refused' WHERE number = 'INC0010007';
 ----
-<REGEX>:.*Failed to commit: ServiceNow refused the batch request, so nothing was sent: ServiceNow 403 on POST /api/now/v1/batch: Insufficient rights\. 1 change was skipped \(not sent\)\. See servicenow_last_commit\(\)\..*
+<REGEX>:.*Failed to commit: ServiceNow refused the batch request, so the changes in it did not run: ServiceNow 403 on POST /api/now/v1/batch: Insufficient rights\. Of 1 change, 1 was skipped \(not sent\)\. See servicenow_last_commit\(\)\..*
 
 query III
 SELECT status, http_status, (SELECT count(*) FROM sn.incident WHERE short_description = 'refused') FROM servicenow_last_commit();
@@ -144,6 +144,29 @@ statement error
 INSERT INTO snw.incident (short_description) VALUES ('after a 500');
 ----
 <REGEX>:.*Failed to commit: ServiceNow rejected 1 of 1 change; none was applied\. First rejected: insert into incident [0-9a-f]{32}: ServiceNow answered 500: Internal error; reading the record back showed that it was not created\..*
+
+# --- COMMIT cannot even start: the log still tells what happened to each change
+statement ok
+BEGIN;
+
+statement ok
+UPDATE snw.incident SET short_description = 'never started' WHERE number = 'INC0010010';
+
+statement ok
+SET servicenow_allow_insecure_loopback = false;
+
+statement error
+COMMIT;
+----
+<REGEX>:.*Failed to commit: .*
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+query III
+SELECT op, status, error_message LIKE 'not sent: %' FROM servicenow_last_commit();
+----
+update	skipped	true
 
 # --- several faults later, the next write works as usual
 statement ok

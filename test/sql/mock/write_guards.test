@@ -50,8 +50,48 @@ DELETE FROM snd.incident;
 ----
 <REGEX>:.*DELETE without WHERE would remove every incident record you can see; write WHERE true if you mean that.*
 
+# USING without a condition joins every record too
+statement error
+DELETE FROM snd.incident USING (SELECT 1 AS one) AS x;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see; write WHERE true if you mean that.*
+
+# the guard does not depend on DuckDB's optimizer
+statement ok
+SET enable_optimizer = false;
+
+statement error
+DELETE FROM snd.incident;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see; write WHERE true if you mean that.*
+
+statement error
+DELETE FROM snd.incident USING (SELECT 1 AS one) AS x;
+----
+<REGEX>:.*DELETE without WHERE would remove every incident record you can see.*
+
+statement ok
+RESET enable_optimizer;
+
+# WHERE true is taken as meant (the delete cap still applies)
 statement ok
 SET servicenow_max_delete_rows = 3;
+
+statement error
+DELETE FROM snd.incident WHERE true;
+----
+<REGEX>:.*This transaction would delete 60 records in ServiceNow; servicenow_max_delete_rows allows 3.*
+
+statement ok
+SET enable_optimizer = false;
+
+statement error
+DELETE FROM snd.incident WHERE true;
+----
+<REGEX>:.*This transaction would delete 60 records in ServiceNow; servicenow_max_delete_rows allows 3.*
+
+statement ok
+RESET enable_optimizer;
 
 statement error
 DELETE FROM snd.incident WHERE number IN ('INC0010001', 'INC0010002', 'INC0010003', 'INC0010004');
@@ -119,6 +159,11 @@ UPDATE snw.incident SET business_duration = INTERVAL 1 MONTH WHERE number = 'INC
 <REGEX>:.*UPDATE incident\.business_duration: an interval with months has no fixed length: give it in days, for example INTERVAL 30 DAY.*
 
 statement error
+UPDATE snw.incident SET description = repeat('x', 3200000) WHERE number = 'INC0010001';
+----
+<REGEX>:.*UPDATE incident: the values of this record are larger than one request can carry \(4 MB\).*
+
+statement error
 UPDATE snw.incident SET short_description = 'x' WHERE number = 'INC0010001' RETURNING sys_id;
 ----
 <REGEX>:.*UPDATE \.\.\. RETURNING is not supported on ServiceNow: the changes are sent at COMMIT, so their outcome is not known yet\..*
@@ -137,7 +182,7 @@ WHEN MATCHED THEN UPDATE SET short_description = 'merged';
 statement error
 INSERT INTO snw.incident (short_description) VALUES ('x') ON CONFLICT DO NOTHING;
 ----
-<REGEX>:.*(ON CONFLICT|not supported|no PRIMARY KEY).*
+<REGEX>:.*(MERGE INTO and INSERT \.\.\. ON CONFLICT are not supported on ServiceNow|INSERT \.\.\. ON CONFLICT is not supported on ServiceNow|There are no UNIQUE/PRIMARY KEY constraints).*
 
 query I
 SELECT count(*) FROM writes();

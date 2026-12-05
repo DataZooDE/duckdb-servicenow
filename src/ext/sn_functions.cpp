@@ -89,17 +89,12 @@ unique_ptr<FunctionData> ChoicesBindFn(ClientContext &context, TableFunctionBind
 
 vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, const string &catalog, const string &table,
                               const std::vector<string> &chain, const string &field) {
-	struct {
-		const Credentials &creds;
-		const string &catalog, &table, &field;
-		const std::vector<string> &chain;
-	} bind {creds, catalog, table, field, chain};
 	vector<Choice> result;
 	string names;
-	for (auto &t : bind.chain) {
+	for (auto &t : chain) {
 		names += (names.empty() ? "" : ",") + t;
 	}
-	SnClient client(context, bind.creds);
+	SnClient client(context, creds);
 	vector<unique_ptr<ResultDoc>> pages; // the rows point into their page
 	vector<yyjson_val *> rows;
 	// an instance may cap the page size: read on while it says there is more
@@ -108,7 +103,7 @@ vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, 
 		HttpResponse r;
 		try {
 			r = GetRows(client, TablePath("sys_choice"),
-			            {{"sysparm_query", "nameIN" + names + "^element=" + bind.field + "^ORDERBYsys_id"},
+			            {{"sysparm_query", "nameIN" + names + "^element=" + field + "^ORDERBYsys_id"},
 			             {"sysparm_fields", "name,value,label,sequence,inactive,dependent_value,language"},
 			             {"sysparm_display_value", "false"},
 			             {"sysparm_exclude_reference_link", "true"},
@@ -116,7 +111,7 @@ vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, 
 			             {"sysparm_limit", std::to_string(kMaxChoices)}},
 			            *pages.back());
 		} catch (ForbiddenException &e) {
-			throw IOException(e.own_words + ". The user of secret '" + bind.creds.secret_name + "' may not read sys_choice, where the choice "
+			throw IOException(e.own_words + ". The user of secret '" + creds.secret_name + "' may not read sys_choice, where the choice "
 			                  "lists are: ask the administrator for read access to sys_choice");
 		}
 		rows.insert(rows.end(), pages.back()->rows.begin(), pages.back()->rows.end());
@@ -124,17 +119,17 @@ vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, 
 		const auto total = ParseCount(r.Header("x-total-count"));
 		if (next <= offset && total > offset + static_cast<int64_t>(pages.back()->rows.size()) &&
 		    pages.back()->rows.size() < kMaxChoices) { // a proxy dropped the Link header: never a list cut off
-			throw IOException(string(kChoices) + ": the instance has " + std::to_string(total) + " entries for " + bind.table + "." +
-			                  bind.field + " in sys_choice but did not say where the ones after " +
+			throw IOException(string(kChoices) + ": the instance has " + std::to_string(total) + " entries for " + table + "." +
+			                  field + " in sys_choice but did not say where the ones after " +
 			                  std::to_string(offset + pages.back()->rows.size()) + " are (no Link header): a proxy between DuckDB and "
 			                  "the instance may remove it; ask its operator to pass it on");
 		}
 		offset = next > offset ? next : -1;
 	}
 	if (rows.size() >= kMaxChoices) {
-		throw IOException(string(kChoices) + ": " + bind.table + "." + bind.field + " has " + std::to_string(kMaxChoices) +
-		                  " or more entries in sys_choice: that is not a choice list. Read them with servicenow_query('" + bind.catalog +
-		                  "', 'sys_choice', 'nameIN" + names + "^element=" + bind.field + "')");
+		throw IOException(string(kChoices) + ": " + table + "." + field + " has " + std::to_string(kMaxChoices) +
+		                  " or more entries in sys_choice: that is not a choice list. Read them with servicenow_query('" + catalog +
+		                  "', 'sys_choice', 'nameIN" + names + "^element=" + field + "')");
 	}
 	vector<Choice> all;
 	for (auto row : rows) {
@@ -153,7 +148,7 @@ vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, 
 		all.push_back(std::move(c));
 	}
 	// the nearest table that has a list: as the instance shows it on a form of this table
-	for (auto t = bind.chain.rbegin(); t != bind.chain.rend() && result.empty(); ++t) {
+	for (auto t = chain.rbegin(); t != chain.rend() && result.empty(); ++t) {
 		for (auto &c : all) {
 			if (c.defined_on == *t) {
 				result.push_back(c);
@@ -427,36 +422,34 @@ InsertionOrderPreservingMap<string> RequestToString(TableFunctionToStringInput &
 // --- servicenow_last_commit() ---------------------------------------------------------------------
 
 //! The outcome log of HLD section 10.1: one row per change the last writing COMMIT of this connection sent or held back.
-struct LastCommitBindData : public TableFunctionData {
-	string instance;
-	std::vector<Change> changes; // a copy: a COMMIT later in the same query does not change what this query reads
-};
 struct LastCommitState : public GlobalTableFunctionState {
+	string instance;
+	std::vector<Change> changes; // a copy, taken when the query runs (a prepared statement binds once)
 	idx_t next = 0;
 };
 
-unique_ptr<FunctionData> LastCommitBind(ClientContext &context, TableFunctionBindInput &, vector<LogicalType> &types,
+unique_ptr<FunctionData> LastCommitBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
                                         duckdb_compat::BindNames &names) {
 	types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
 	         LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::JSON()};
 	duckdb_compat::AssignBindNames(names, {"seq", "instance", "table_name", "op", "route", "sys_id", "status", "verification",
 	                                       "http_status", "error_message", "error_detail", "transform_status", "ire_result"});
-	auto data = make_uniq<LastCommitBindData>();
-	auto log = CommitLog::Get(context);
-	lock_guard<mutex> guard(log->lock);
-	data->instance = log->instance;
-	data->changes = log->changes;
-	return std::move(data);
+	return make_uniq<TableFunctionData>();
 }
 
-unique_ptr<GlobalTableFunctionState> LastCommitInit(ClientContext &, TableFunctionInitInput &) {
-	return make_uniq<LastCommitState>();
+unique_ptr<GlobalTableFunctionState> LastCommitInit(ClientContext &context, TableFunctionInitInput &) {
+	auto state = make_uniq<LastCommitState>();
+	auto log = CommitLog::Get(context);
+	lock_guard<mutex> guard(log->lock);
+	state->instance = log->instance;
+	state->changes = log->changes;
+	return std::move(state);
 }
 
 void LastCommitScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
-	auto &data = input.bind_data->Cast<LastCommitBindData>();
 	auto &state = input.global_state->Cast<LastCommitState>();
+	auto &data = state;
 	idx_t n = 0;
 	auto text = [](const string &s) { return s.empty() ? Value() : Value(s); };
 	for (; state.next < data.changes.size() && n < STANDARD_VECTOR_SIZE; state.next++, n++) {

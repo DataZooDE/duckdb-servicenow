@@ -75,7 +75,7 @@ SELECT count(*) FROM log('GET', '/api/now/table/sys_user');
 statement error
 UPDATE snw.incident SET caller_id = {'display': 'Anna Schmitt'} WHERE correlation_id = 'write_display';
 ----
-<REGEX>:.*UPDATE incident\.caller_id: no sys_user has name 'Anna Schmitt' \(caller_id looks up sys_user\.name, ignoring case\); write \{'value': '<sys_id>'\} to name the record.*
+<REGEX>:.*UPDATE incident\.caller_id: no sys_user has name 'Anna Schmitt' \(caller_id looks up sys_user\.name\); write \{'value': '<sys_id>'\} to name the record.*
 
 statement ok
 INSERT INTO snw.sys_user (name, user_name) VALUES ('Anna Schmidt', 'anna.schmidt2');
@@ -83,7 +83,7 @@ INSERT INTO snw.sys_user (name, user_name) VALUES ('Anna Schmidt', 'anna.schmidt
 statement error
 UPDATE snw.incident SET caller_id = {'display': 'Anna Schmidt'} WHERE correlation_id = 'write_display';
 ----
-<REGEX>:.*UPDATE incident\.caller_id: 2 sys_user records have name 'Anna Schmidt'; write \{'value': '<sys_id>'\} to name one.*
+<REGEX>:.*UPDATE incident\.caller_id: several sys_user records have name 'Anna Schmidt'; write \{'value': '<sys_id>'\} to name one.*
 
 # an encoded query cannot be smuggled in by a name
 statement error
@@ -107,6 +107,12 @@ true	applied
 
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+# a struct without value and display would clear the field without a word (a subquery that found no record)
+statement error
+UPDATE snw.incident SET caller_id = {'value': (SELECT sys_id FROM sn.sys_user WHERE user_name = 'nobody.at.all')} WHERE correlation_id = 'write_display';
+----
+<REGEX>:.*UPDATE incident\.caller_id: neither value nor display is given; write NULL to clear the field.*
 
 # a list by display names is refused
 statement error

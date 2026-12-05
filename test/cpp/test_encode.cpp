@@ -82,6 +82,11 @@ TEST_CASE("durations count from the epoch", "[encode]") {
 	REQUIRE_FALSE(EncodeGlideDuration(0, -1, 0, out, error));
 	REQUIRE(error == "a negative interval is not a duration ServiceNow stores");
 	REQUIRE_FALSE(EncodeGlideDuration(0, 1, -86400000001LL, out, error));
+	// far beyond the year 9999, and beyond what int64 microseconds hold: an error, never a wrapped value
+	REQUIRE_FALSE(EncodeGlideDuration(0, 213503983, 0, out, error));
+	REQUIRE_FALSE(EncodeGlideDuration(0, 2147483647, 9223372036854775807LL, out, error));
+	REQUIRE(Ok(EncodeGlideDuration(0, 2932896, 86399999999LL, out, error), out, error) == "9999-12-31 23:59:59");
+	REQUIRE_FALSE(EncodeGlideDuration(0, 2932897, 0, out, error));
 }
 
 TEST_CASE("doubles in their shortest exact form", "[encode]") {

@@ -43,6 +43,7 @@ namespace servicenow {
 namespace {
 
 constexpr size_t kMaxStagedBytes = size_t(256) << 20;
+constexpr size_t kMaxRequestBytes = size_t(4) << 20; // one Batch API call
 
 int64_t Setting(ClientContext &context, const char *name, int64_t fallback) {
 	Value v;
@@ -91,6 +92,7 @@ Check CheckOf(const ColumnSpec &c) {
 	switch (c.kind) {
 	case SnKind::INTEGER:
 	case SnKind::BIGINT:
+		return Check::INTEGER;
 	case SnKind::DOUBLE:
 		return Check::NUMBER;
 	case SnKind::LIST:
@@ -207,9 +209,15 @@ public:
 					change.sys_id = NewSysId();
 				}
 			}
+			size_t bytes = 0;
 			for (auto &f : change.fields) {
-				state.bytes += f.name.size() + f.value.size();
+				bytes += f.name.size() + f.value.size() + 8;
 			}
+			if (bytes / 3 * 4 + 1024 > kMaxRequestBytes) { // Base64 in the batch request
+				throw InvalidInputException("%s %s: the values of this record are larger than one request can carry (4 MB)",
+				                            kind == WriteKind::INSERT ? "INSERT INTO" : "UPDATE", target->schema.name);
+			}
+			state.bytes += bytes;
 			state.changes.push_back(std::move(change));
 			state.count++;
 			if (state.changes.size() > cap) {
@@ -298,13 +306,15 @@ private:
 				if (StringUtil::Lower(choice.label) == StringUtil::Lower(display)) {
 					values.insert(choice.value);
 				}
-				if (std::find(labels.begin(), labels.end(), choice.label) == labels.end() && labels.size() < 20) {
+				if (std::find(labels.begin(), labels.end(), choice.label) == labels.end()) {
 					labels.push_back(choice.label);
 				}
 			}
 			if (values.empty()) {
+				const bool cut = labels.size() > 20;
+				labels.resize(std::min<size_t>(labels.size(), 20));
 				Refuse(c, "no choice of " + target->schema.name + "." + c.name + " has the label '" + display + "' (labels: " +
-				              StringUtil::Join(labels, ", ") + "); write {'value': '...'} for a value");
+				              StringUtil::Join(labels, ", ") + (cut ? ", ..." : "") + "); write {'value': '...'} for a value");
 			}
 			if (values.size() > 1) {
 				Refuse(c, "the label '" + display + "' stands for several values of " + target->schema.name + "." + c.name + " (" +
@@ -328,10 +338,10 @@ private:
 			        rows);
 			if (rows.rows.empty()) {
 				Refuse(c, "no " + c.reference + " has " + field + " '" + display + "' (" + c.name + " looks up " + c.reference + "." +
-				              field + ", ignoring case); write {'value': '<sys_id>'} to name the record");
+				              field + "); write {'value': '<sys_id>'} to name the record");
 			}
 			if (rows.rows.size() > 1) {
-				Refuse(c, "2 " + c.reference + " records have " + field + " '" + display + "'; write {'value': '<sys_id>'} to name one");
+				Refuse(c, "several " + c.reference + " records have " + field + " '" + display + "'; write {'value': '<sys_id>'} to name one");
 			}
 			value = Text(duckdb_yyjson::yyjson_obj_get(rows.rows[0], "sys_id"));
 		}
@@ -408,6 +418,8 @@ private:
 				if (c.kind == SnKind::REFERENCE) {
 					change.points_to.push_back(f.value);
 				}
+			} else {
+				Refuse(c, "neither value nor display is given; write NULL to clear the field");
 			}
 			break;
 		}
@@ -424,6 +436,8 @@ private:
 				ok = EncodeList(elements, f.value, error);
 			} else if (!m[1].IsNull() && !ListValue::GetChildren(m[1]).empty()) {
 				Refuse(c, "a list is written by its sys_ids: give {'value': ['<sys_id>', ...]}");
+			} else {
+				Refuse(c, "neither value nor display is given; write NULL to clear the field");
 			}
 			break;
 		}
@@ -539,23 +553,37 @@ bool HasConflictAction(const T &, long) {
 // --- transactions ---------------------------------------------------------------------------------
 string Cause(const std::exception &e) {
 	ErrorData error(e);
-	if (error.Type() == ExceptionType::INTERRUPT) {
+	switch (error.Type()) {
+	case ExceptionType::INTERRUPT:
 		return "COMMIT was cancelled while ServiceNow was answering";
+	case ExceptionType::IO:
+	case ExceptionType::HTTP:
+	case ExceptionType::CONNECTION:
+		return "connection lost during flush: " + error.RawMessage();
+	default:
+		return "the flush failed after sending: " + error.RawMessage();
 	}
-	return "connection lost during flush: " + error.RawMessage();
 }
 
 //! Sends what the transaction staged; the outcome goes to servicenow_last_commit(). The text of COMMIT's error, or "".
 string FlushStaged(ClientContext &context, SnTransaction &tx) {
 	auto log = CommitLog::Get(context);
-	SnClient client(context, tx.creds);
 	FlushLimits limits;
 	limits.batch_size = static_cast<size_t>(Setting(context, "servicenow_batch_size", 50));
-	limits.max_resends = static_cast<int>(Setting(context, "servicenow_max_retries", 5));
-	Flush flush(std::move(tx.staged), limits, [&](const string &text) { return client.Redact(text); });
+	limits.max_resends = static_cast<int>(Setting(context, "servicenow_max_retries", FlushLimits().max_resends));
+	limits.max_bytes = kMaxRequestBytes;
+	unique_ptr<SnClient> client;
+	Flush flush(std::move(tx.staged), limits, [&](const string &text) { return client ? client->Redact(text) : text; });
+	string instance;
+	try {
+		client = make_uniq<SnClient>(context, tx.creds);
+		instance = client->Instance().base;
+	} catch (std::exception &e) { // nothing was sent: say so for every change, and why
+		flush.NotStarted(ErrorData(e).RawMessage());
+	}
 	vector<size_t> batch;
 	string request;
-	while (true) {
+	while (client) {
 		if (context.IsInterrupted()) {
 			flush.Cancel();
 			break;
@@ -564,13 +592,13 @@ string FlushStaged(ClientContext &context, SnTransaction &tx) {
 			break;
 		}
 		try {
-			auto r = client.SendRaw("POST", "/api/now/v1/batch", {}, request, "application/json");
+			auto r = client->SendRaw("POST", "/api/now/v1/batch", {}, request, "application/json");
 			if (r.status >= 200 && r.status < 300) {
 				flush.Answered(batch, r.body);
 			} else if (r.status >= 400 && r.status < 500) { // the instance refused the call: nothing in it ran
-				flush.Refused(batch, r.status, FormatError(ParseError(r.status, client.Redact(r.body)), "POST", "/api/now/v1/batch"));
+				flush.Refused(batch, r.status, FormatError(ParseError(r.status, client->Redact(r.body)), "POST", "/api/now/v1/batch"));
 			} else {
-				auto e = ParseError(r.status, client.Redact(r.body));
+				auto e = ParseError(r.status, client->Redact(r.body));
 				flush.Lost(batch, "ServiceNow answered " + std::to_string(r.status) + (e.message.empty() ? "" : ": " + e.message));
 			}
 		} catch (std::exception &e) {
@@ -592,7 +620,7 @@ string FlushStaged(ClientContext &context, SnTransaction &tx) {
 	}
 	{
 		lock_guard<mutex> guard(log->lock);
-		log->instance = client.Instance().base;
+		log->instance = instance;
 		log->changes = flush.Changes();
 	}
 	return flush.ErrorText(BoolSetting(context, "servicenow_strict_writes"));
@@ -654,9 +682,16 @@ void BatchSizeInRange(ClientContext &, SetScope, Value &v) {
 	}
 }
 
-void CapIsPositive(ClientContext &, SetScope, Value &v) {
+void WriteCapIsPositive(ClientContext &, SetScope, Value &v) {
 	if (v.IsNull() || BigIntValue::Get(v) < 1) {
-		throw InvalidInputException("the cap must be at least 1, got %s", v.ToString());
+		throw InvalidInputException("servicenow_max_write_rows must be at least 1, got %s", v.ToString());
+	}
+}
+
+void DeleteCapIsPositive(ClientContext &, SetScope, Value &v) {
+	if (v.IsNull() || BigIntValue::Get(v) < 1) {
+		throw InvalidInputException("servicenow_max_delete_rows must be at least 1, got %s; without ALLOW_DELETE nothing is deleted",
+		                            v.ToString());
 	}
 }
 
@@ -675,6 +710,59 @@ string NoDeleteText(const string &catalog, const string &secret) {
 shared_ptr<CommitLog> CommitLog::Get(ClientContext &context) {
 	return context.registered_state->GetOrCreate<CommitLog>("servicenow_commit_log");
 }
+
+namespace {
+
+//! Something below a DELETE that restricts its rows: a filter (WHERE, also WHERE true before the optimizer) or a join with a
+//! condition. A cross product (USING without WHERE) restricts nothing.
+bool Restricts(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+		return true;
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		if (Restricts(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Restricts(const PhysicalOperator &op) {
+	switch (op.type) {
+	case PhysicalOperatorType::FILTER:
+	case PhysicalOperatorType::HASH_JOIN:
+	case PhysicalOperatorType::NESTED_LOOP_JOIN:
+	case PhysicalOperatorType::PIECEWISE_MERGE_JOIN:
+	case PhysicalOperatorType::BLOCKWISE_NL_JOIN:
+	case PhysicalOperatorType::IE_JOIN:
+	case PhysicalOperatorType::ASOF_JOIN:
+	case PhysicalOperatorType::LEFT_DELIM_JOIN:
+	case PhysicalOperatorType::RIGHT_DELIM_JOIN:
+		return true;
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		if (Restricts(child.get())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+[[noreturn]] void RefuseUnrestrictedDelete(TableCatalogEntry &table) {
+	throw InvalidInputException("DELETE without WHERE would remove every %s record you can see; write WHERE true if you mean that",
+	                            duckdb_compat::Str(table.name));
+}
+
+} // namespace
 
 PhysicalOperator &PlanSnInsert(ClientContext &, PhysicalPlanGenerator &planner, LogicalInsert &op, optional_ptr<PhysicalOperator> plan,
                                TableCatalogEntry &table, shared_ptr<WriteTarget> target) {
@@ -741,11 +829,17 @@ PhysicalOperator &PlanSnUpdate(ClientContext &, PhysicalPlanGenerator &planner, 
 	return update;
 }
 
-PhysicalOperator &PlanSnDelete(ClientContext &, PhysicalPlanGenerator &planner, LogicalDelete &op, PhysicalOperator &plan,
+PhysicalOperator &PlanSnDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op, PhysicalOperator &plan,
                                TableCatalogEntry &table, shared_ptr<WriteTarget> target) {
 	CheckWritable(*target, "DELETE", op.return_chunk);
 	if (!target->allow_delete) {
 		throw InvalidInputException(NoDeleteText(target->catalog, target->creds.secret_name));
+	}
+	// without the optimizer, the check before it did not run; the plan then still holds every filter, also WHERE true
+	Value optimizer;
+	if (duckdb_compat::TryGetContextSetting(context, "enable_optimizer", optimizer) && !optimizer.IsNull() &&
+	    !BooleanValue::Get(optimizer) && !Restricts(plan)) {
+		RefuseUnrestrictedDelete(table);
 	}
 	auto &ref = op.expressions[0]->Cast<BoundReferenceExpression>();
 	auto &del = planner.Make<SnWrite>(WriteKind::DELETE, table, std::move(target), vector<idx_t>(), vector<idx_t>(),
@@ -757,16 +851,8 @@ PhysicalOperator &PlanSnDelete(ClientContext &, PhysicalPlanGenerator &planner, 
 void CheckWritePlan(LogicalOperator &plan) {
 	if (plan.type == LogicalOperatorType::LOGICAL_DELETE) {
 		auto &del = plan.Cast<LogicalDelete>();
-		if (del.table.ParentCatalog().GetCatalogType() == "servicenow" && !del.children.empty()) {
-			auto *child = del.children[0].get();
-			while (child->type == LogicalOperatorType::LOGICAL_PROJECTION && !child->children.empty()) {
-				child = child->children[0].get();
-			}
-			if (child->type == LogicalOperatorType::LOGICAL_GET) { // no WHERE: a filter or a USING join would sit in between
-				throw InvalidInputException("DELETE without WHERE would remove every %s record you can see; write WHERE true if you "
-				                            "mean that",
-				                            duckdb_compat::Str(del.table.name));
-			}
+		if (del.table.ParentCatalog().GetCatalogType() == "servicenow" && !del.children.empty() && !Restricts(*del.children[0])) {
+			RefuseUnrestrictedDelete(del.table);
 		}
 	}
 	for (auto &child : plan.children) {
@@ -784,9 +870,9 @@ void RegisterWriteSettings(DBConfig &config) {
 	                          LogicalType::INTEGER, Value::INTEGER(50), BatchSizeInRange);
 	config.AddExtensionOption("servicenow_max_write_rows",
 	                          "At most this many changes (INSERT, UPDATE and DELETE rows) per transaction on a ServiceNow catalog.",
-	                          LogicalType::BIGINT, Value::BIGINT(10000), CapIsPositive);
+	                          LogicalType::BIGINT, Value::BIGINT(10000), WriteCapIsPositive);
 	config.AddExtensionOption("servicenow_max_delete_rows", "At most this many records deleted per transaction on a ServiceNow catalog.",
-	                          LogicalType::BIGINT, Value::BIGINT(1000), CapIsPositive);
+	                          LogicalType::BIGINT, Value::BIGINT(1000), DeleteCapIsPositive);
 	config.AddExtensionOption("servicenow_strict_writes",
 	                          "Fail COMMIT when ServiceNow stored a written value differently than sent (a business rule, a calculated "
 	                          "field or a field ACL). The changes stay applied either way; servicenow_last_commit() shows them.",

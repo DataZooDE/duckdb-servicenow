@@ -106,12 +106,13 @@ bool EncodeGlideDuration(int32_t months, int32_t days, int64_t micros, std::stri
 		error = "an interval with months has no fixed length: give it in days, for example INTERVAL 30 DAY";
 		return false;
 	}
-	const int64_t total = static_cast<int64_t>(days) * kSecondsPerDay * kMicrosPerSecond + micros;
-	if (total < 0) {
+	// in seconds first: days * 86400 and micros / 10^6 both fit easily, their product in microseconds may not
+	const int64_t seconds = static_cast<int64_t>(days) * kSecondsPerDay + FloorDiv(micros, kMicrosPerSecond);
+	if (seconds < 0) {
 		error = "a negative interval is not a duration ServiceNow stores";
 		return false;
 	}
-	return DateTimeFromSeconds(total / kMicrosPerSecond, out, error);
+	return DateTimeFromSeconds(seconds, out, error);
 }
 
 bool EncodeDouble(double value, std::string &out, std::string &error) {

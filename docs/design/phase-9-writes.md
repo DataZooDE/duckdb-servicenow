@@ -1,6 +1,6 @@
 # Phase 9: staged writes on the Table route
 
-Status: revised after the design review (docs/decisions.md, crew review 11) and two decisions by the user (2026-12-05: a
+Status: implemented; revised after the design review (docs/decisions.md, crew review 11) and the phase-end review (crew review 12) and two decisions by the user (2026-12-05: a
 `verification` column with an opt-in strict mode; a row cap for all writes and no DELETE without WHERE). HLD §10 is the base;
 where this note differs, the reason is given, and the HLD is amended at phase end.
 
@@ -144,14 +144,16 @@ do not run them again. See servicenow_last_commit()."
 
 ### 5.4 COMMIT errors
 
-One generator in `sn_flush`, table-tested for every combination. The worst status comes first, in its own words; the others are counted
-after it. HLD texts are kept where the HLD has the case.
+One generator in `sn_flush`, table-tested (`test/cpp/test_flush.cpp` holds every text verbatim). The worst outcome comes first, in
+its own words; the other counts follow. The HLD texts are kept where the HLD has the case.
 
-- rejected (and the rest applied): `ServiceNow rejected 13 of 50 changes; 37 were applied and stay applied (ServiceNow has no rollback). First: incident 9d38…: Operation Failed (Assignment group is mandatory). See servicenow_last_commit().`
-- unknown: `The outcome of 5 changes is unknown (connection lost during flush): check the records before retrying.` + `Of the others, 37 were applied and stay applied, 3 were rejected and 5 were skipped (not sent). See servicenow_last_commit().`
-  The cause in brackets says what happened: `connection lost during flush`, `ServiceNow answered 500`, `the answer did not account for them`.
-- skipped by a refused batch call: `ServiceNow refused the batch request (403 …: advice); 50 changes were skipped (not sent), …`
-- cancelled: `COMMIT was cancelled after 20 of 50 changes were applied (ServiceNow has no rollback); 30 were skipped (not sent). See servicenow_last_commit().`
+- unknown: `The outcome of 5 changes is unknown (connection lost during flush: ...): check the records before retrying. Of the others, 37 were applied and stay applied, 3 were rejected and 5 were skipped (not sent). See servicenow_last_commit().`
+- nothing could be sent: `COMMIT could not reach ServiceNow, so nothing was sent: <why>. Of 2 changes, 2 were skipped (not sent). See ...`
+- a refused batch call: `ServiceNow refused the batch request, so the changes in it did not run: <instance's text>. Of 3 changes, 1 was applied and stays applied (ServiceNow has no rollback), 1 was rejected and 1 was skipped (not sent). See ...`
+- cancelled: `COMMIT was cancelled. Of 3 changes, 1 was applied and stays applied (ServiceNow has no rollback) and 2 were skipped (not sent). See ...`
+- rejected (HLD): `ServiceNow rejected 13 of 50 changes; 37 were applied and stay applied (ServiceNow has no rollback). First rejected: update of incident <sys_id>: Operation Failed (<detail>). See servicenow_last_commit().` With nothing applied: `...; none was applied.`
+- skipped only: `2 of 5 changes were skipped (not sent); 3 were applied and stay applied (ServiceNow has no rollback). First skipped: ...`
+- strict, stored differently: `ServiceNow stored 3 of 50 changes differently than sent; all 50 stay applied, do not run them again. See ...`
 
 ## 6. `servicenow_last_commit()`
 

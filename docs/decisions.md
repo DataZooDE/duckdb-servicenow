@@ -223,6 +223,25 @@ source; all were taken:
 Not taken: checking `max_length` while staging. The dictionary's length is not enforced the same way for every type, and
 `verification` shows a value the instance cut.
 
+**Crew review 12, phase end** (correctness on Codex, maintainability on Claude; security and usability on Muse failed on a quota
+error and are repeated on other backends). Every finding was confirmed against the code and fixed test-first:
+
+| Finding | Done |
+|---|---|
+| The DELETE-without-WHERE guard looked only for a scan right below the DELETE: `DELETE ... USING (SELECT 1)` and `SET enable_optimizer = false` deleted all 60 incidents of the mock | Refused unless a filter or a join with a condition restricts the rows; without the optimizer the physical plan is checked |
+| `servicenow_last_commit()` copied the log when bound: a prepared query showed an older COMMIT | Copied when the query runs |
+| A COMMIT that could not create its client left the previous log in place | The log is published on every path; such changes are `skipped`, and COMMIT says it could not reach ServiceNow |
+| `{'value': NULL}` (a lookup subquery that found nothing) cleared a reference | Refused: write NULL to clear |
+| BIGINTs beyond 2^53 were compared as doubles | Integers are compared exactly |
+| A duration of 213,503,983 days overflowed into another value | Computed in seconds; out of range is an error |
+| The 4 MB limit ignored the request around the sub-requests; one oversized change was sent anyway | The whole request counts; a record too large for one request is refused while staging |
+| COMMIT texts in combined cases: "nothing was sent" after applied batches, "0 were applied", rejections left out | Every count after the worst outcome, table-tested |
+| The cause of a lost batch was not redacted; every exception was called "connection lost" | Redacted; only transport errors are called that |
+| Lookup texts: "2 records" with a limit of 2, "ignoring case" not verified, labels cut without a sign; three defaults for re-sends | Reworded; one default (`servicenow_max_retries`) |
+
+Left: the scan tells a row id from a row number by the vector type (a flag would say the same); the case-insensitivity of name
+lookups on a real instance is a contract test for the next PDI run.
+
 ## Open
 
 

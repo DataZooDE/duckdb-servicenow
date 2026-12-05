@@ -130,3 +130,15 @@ query I
 SELECT count(*) FROM servicenow_last_commit();
 ----
 1
+
+# a prepared query reads the log when it runs, not when it was prepared
+statement ok
+PREPARE last AS SELECT sys_id FROM servicenow_last_commit();
+
+statement ok
+INSERT INTO snw.incident (sys_id, short_description, correlation_id) VALUES ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1', 'third', 'write_basic');
+
+query I
+EXECUTE last;
+----
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1
