@@ -793,6 +793,14 @@ Credentials CredentialsOf(ClientContext &context, const string &catalog) {
 	return GetSnCatalog(context, catalog).Config().creds;
 }
 
+AttachAccess AccessOf(ClientContext &context, const string &catalog) {
+	auto &config = GetSnCatalog(context, catalog).Config();
+	AttachAccess access;
+	access.writable = config.writable;
+	access.allow_delete = config.writable && config.allow_delete;
+	return access;
+}
+
 TableCatalogEntry &CatalogTable(ClientContext &context, const string &catalog, const string &table) {
 	auto &sn = GetSnCatalog(context, catalog);
 	auto entry = sn.Main().Table(context, StringUtil::Lower(table));

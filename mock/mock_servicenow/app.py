@@ -76,7 +76,7 @@ def create_app() -> Flask:
         hit, delay = None, 0
         with fault_lock:
             for f in ctl.faults:
-                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "ignore_upper", "ignore_order", "then_sql", "body", "close_after", "close_before"}
+                only_delay = "delay_ms" in f and not set(f) & {"status", "drop", "corrupt", "ignore_query", "ignore_upper", "ignore_order", "then_sql", "body", "text", "close_after", "close_before"}
                 if f.get("times", 1) <= 0 or (hit and not only_delay):
                     continue
                 if not request.path.startswith(f.get("path", "/")):
@@ -138,6 +138,8 @@ def create_app() -> Flask:
         if f:
             if "body" in f:  # a 2xx whose body is not the expected one
                 return Response(json.dumps(f["body"]), status=f.get("status", 200), mimetype="application/json")
+            if "text" in f:  # a page of a proxy or of a hibernating instance
+                return Response(f["text"], status=f.get("status", 200), mimetype="text/html")
             if f.get("close_before"):
                 request.environ["werkzeug.socket"].shutdown(2)
                 return Response(status=204)

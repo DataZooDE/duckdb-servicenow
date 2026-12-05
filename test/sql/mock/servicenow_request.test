@@ -1,0 +1,215 @@
+# name: test/sql/mock/servicenow_request.test
+# description: servicenow_request(): any REST call of the instance's API, answered with status, headers and body; writes only where the ATTACH allows them, sent once
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO sent(method, prefix) AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.method' = method AND starts_with(e->>'$.path', prefix));
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM servicenow_request('sn', 'GET', '/api/now/table/incident'));
+----
+status	INTEGER
+headers	MAP(VARCHAR, VARCHAR)
+body	JSON
+
+query III
+SELECT status, starts_with(map_extract_value(headers, 'content-type'), 'application/json'), json_array_length(body->'$.result')
+FROM servicenow_request('sn', 'GET', '/api/now/table/incident', params := MAP {'sysparm_limit': '2', 'sysparm_fields': 'number'});
+----
+200	true	2
+
+# parameters are encoded: a query with '^', '=' and '&' arrives as written
+query I
+SELECT body->>'$.result[0].number' = (SELECT min(number) FROM sn.incident) FROM servicenow_request('sn', 'get', '/api/now/table/incident',
+  params := MAP {'sysparm_query': 'numberSTARTSWITHINC^short_descriptionNOT LIKE&=x^ORDERBYnumber', 'sysparm_limit': '1', 'sysparm_fields': 'number'});
+----
+true
+
+# an error of the instance is an answer, not an exception: the status says what happened
+query II
+SELECT status, body->>'$.error.message' IS NOT NULL FROM servicenow_request('sn', 'GET', '/api/now/table/no_such_table');
+----
+400	true
+
+# no cookies of the session in a result
+query I
+SELECT count(*) FROM (SELECT unnest(map_keys(headers)) AS k FROM servicenow_request('sn', 'GET', '/api/now/table/incident', params := MAP {'sysparm_limit': '1'})) WHERE lower(k) = 'set-cookie';
+----
+0
+
+# only paths of the instance's REST API: the login goes nowhere else
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', 'https://example.com/api/now/table/incident');
+----
+<REGEX>:.*servicenow_request: the path must start with /api/.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/login.do');
+----
+<REGEX>:.*servicenow_request: the path must start with /api/.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/../../login.do');
+----
+<REGEX>:.*servicenow_request: the path must not contain.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/%2e%2e/login.do');
+----
+<REGEX>:.*servicenow_request: the path must not contain.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/table/incident?sysparm_limit=1');
+----
+<REGEX>:.*servicenow_request: put the query string into params := MAP \{'sysparm_limit': '1'\}.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/table/inci dent');
+----
+<REGEX>:.*servicenow_request: the path must not contain.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'TRACE', '/api/now/table/incident');
+----
+<REGEX>:.*servicenow_request: the method must be GET, POST, PUT, PATCH or DELETE.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/table/incident', body := '{}');
+----
+<REGEX>:.*servicenow_request: a GET has no body.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/table/incident', params := MAP {'sysparm_limit': NULL});
+----
+<REGEX>:.*servicenow_request: the value of sysparm_limit in params is NULL.*
+
+statement error
+SELECT * FROM servicenow_request('sn', NULL, '/api/now/table/incident');
+----
+<REGEX>:.*servicenow_request: the catalog, the method and the path must not be NULL.*
+
+statement error
+SELECT * FROM servicenow_request('memory', 'GET', '/api/now/table/incident');
+----
+<REGEX>:.*not a ServiceNow catalog.*
+
+# writes need READ_ONLY false, deletes ALLOW_DELETE too, as for tables (BR-6, BR-45)
+statement error
+SELECT * FROM servicenow_request('sn', 'POST', '/api/now/table/incident', body := '{"short_description": "x"}');
+----
+<REGEX>:.*servicenow_request: 'sn' is attached read-only. A POST changes the instance: ATTACH it with READ_ONLY false.*
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+# EXPLAIN sends nothing
+statement ok
+EXPLAIN SELECT * FROM servicenow_request('snw', 'POST', '/api/now/table/incident', body := '{"short_description": "explained"}');
+
+query I
+SELECT sent('POST', '/api/now/table/incident');
+----
+0
+
+statement ok
+CREATE TABLE created AS SELECT status, body->>'$.result.sys_id' AS sys_id, body->>'$.result.short_description' AS text
+FROM servicenow_request('snw', 'POST', '/api/now/table/incident',
+  body := '{"short_description": "printer on fire", "correlation_id": "duckdb-sn-test:request"}');
+
+query II
+SELECT status, text FROM created;
+----
+201	printer on fire
+
+query I
+SELECT sent('POST', '/api/now/table/incident');
+----
+1
+
+statement ok
+SET VARIABLE created = (SELECT sys_id FROM created);
+
+query I
+SELECT status FROM servicenow_request('snw', 'PATCH', '/api/now/table/incident/' || getvariable('created'), body := '{"short_description": "printer out"}');
+----
+200
+
+statement error
+SELECT * FROM servicenow_request('snw', 'DELETE', '/api/now/table/incident/' || getvariable('created'));
+----
+<REGEX>:.*servicenow_request: 'snw' does not allow deletes: ATTACH it with ALLOW_DELETE true.*
+
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+query II
+SELECT status, body IS NULL FROM servicenow_request('snd', 'DELETE', '/api/now/table/incident/' || getvariable('created'));
+----
+204	true
+
+# a write is sent once: after a 502 it may have been applied. A 429 was refused before anything happened, so that is repeated
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "method": "POST", "status": 502, "times": 1}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT status FROM servicenow_request('snw', 'POST', '/api/now/table/incident', body := '{"short_description": "once", "correlation_id": "duckdb-sn-test:request"}');
+----
+502
+
+query I
+SELECT sent('POST', '/api/now/table/incident');
+----
+1
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "method": "POST", "status": 429, "times": 1}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT status FROM servicenow_request('snw', 'POST', '/api/now/table/incident', body := '{"short_description": "after 429", "correlation_id": "duckdb-sn-test:request"}');
+----
+201
+
+query I
+SELECT sent('POST', '/api/now/table/incident');
+----
+2
+
+# a body that is not JSON comes as a JSON string
+statement ok
+SET servicenow_max_retries = 0;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "status": 503, "text": "<html>maintenance</html>", "times": 1}]');
+
+query II
+SELECT status, body->>'$' FROM servicenow_request('sn', 'GET', '/api/now/table/incident');
+----
+503	<html>maintenance</html>
