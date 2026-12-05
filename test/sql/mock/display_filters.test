@@ -315,3 +315,87 @@ query I
 SELECT sent('incident');
 ----
 ORDERBYsys_id
+
+# a referenced table that extends another: an override can make it show another field, so the instance must have none
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+# none
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT count(*) FROM sn.sc_req_item WHERE u_computer.display LIKE '%1%') = (SELECT count(*) FILTER (u_computer.display LIKE '%1%') FROM sn.sc_req_item);
+----
+true
+
+query I
+SELECT contains(sent('sc_req_item'), 'u_computer.nameLIKE1');
+----
+true
+
+# one exists
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/problem", "then_sql": "INSERT INTO t_sys_dictionary_override (sys_id, sys_class_name, name, element, display_override) VALUES (md5(''o''), ''sys_dictionary_override'', ''cmdb_ci_computer'', ''serial_number'', true)"}]');
+
+statement ok
+SELECT number FROM sn.problem LIMIT 1;
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT count(*) FROM sn.sc_req_item WHERE u_computer.display LIKE '%1%') = (SELECT count(*) FILTER (u_computer.display LIKE '%1%') FROM sn.sc_req_item);
+----
+true
+
+query I
+SELECT contains(sent('sc_req_item'), 'u_computer.nameLIKE1');
+----
+false
+
+# one exists, but rights hide it: the count tells
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "sys_dictionary_override", "hide": "nameISNOTEMPTY"}]');
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT count(*) FROM sn.sc_req_item WHERE u_computer.display LIKE '%1%') = (SELECT count(*) FILTER (u_computer.display LIKE '%1%') FROM sn.sc_req_item);
+----
+true
+
+query I
+SELECT contains(sent('sc_req_item'), 'u_computer.nameLIKE1');
+----
+false
+
+# no access to the overrides at all
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[{"table": "sys_dictionary_override", "operations": ["read"]}]');
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT count(*) FROM sn.sc_req_item WHERE u_computer.display LIKE '%1%') = (SELECT count(*) FILTER (u_computer.display LIKE '%1%') FROM sn.sc_req_item);
+----
+true
+
+query I
+SELECT contains(sent('sc_req_item'), 'u_computer.nameLIKE1');
+----
+false

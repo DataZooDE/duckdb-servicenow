@@ -16,8 +16,8 @@ Credentials CredentialsOf(ClientContext &context, const string &catalog);
 //! The ServiceNow schema of a table of an attached catalog. Throws if `catalog` is not one.
 TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table);
 
-//! The same for another table of the catalog that `table` belongs to, to make a query faster: false if that does not work.
-bool TryDescribeSibling(ClientContext &context, TableCatalogEntry &table, const string &name, TableSchema &out);
+//! The text field that a reference to table `name` of the same catalog shows; "" if that is not certain. Never fails.
+string ShownField(ClientContext &context, TableCatalogEntry &table, const string &name);
 
 } // namespace servicenow
 } // namespace duckdb

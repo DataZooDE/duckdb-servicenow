@@ -332,3 +332,10 @@ query I
 SELECT (SELECT list(r) FROM (SELECT (u_ts, u_flag, sys_id) AS r FROM sn.u_synth_messy WHERE u_value > 0 ORDER BY u_ts, u_flag, sys_id LIMIT 2 OFFSET 3)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts, u_flag, sys_id) AS r FROM copy WHERE u_value > 0 ORDER BY u_ts, u_flag, sys_id LIMIT 2 OFFSET 3));
 ----
 true
+
+# not vacuous: many used the shortcut
+query I
+SELECT count(*) > 12 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.args.sysparm_query' LIKE '%ISNOTEMPTY^ORDERBY%';
+----
+true

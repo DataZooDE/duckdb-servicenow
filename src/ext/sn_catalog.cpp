@@ -2,8 +2,11 @@
 // (HLD section 5.2). One schema, `main`; a table's entry is built from the dictionary on first
 // lookup. Shape follows duckdb-sharepoint's catalog, which compiles against both DuckDB lines.
 #include "sn_catalog.hpp"
+#include "sn_decode.hpp"
 #include "sn_functions.hpp"
 #include "sn_meta.hpp"
+#include "sn_paging.hpp"
+#include "sn_result.hpp"
 #include "sn_scan.hpp"
 #include "sn_secret.hpp"
 #include "sn_url.hpp"
@@ -32,6 +35,7 @@
 #include "duckdb/transaction/transaction_manager.hpp"
 
 #include "duckdb_compat.hpp"
+#include "yyjson.hpp"
 
 #include <chrono>
 
@@ -120,6 +124,8 @@ public:
 	TableSchema sn;
 	Credentials creds;
 	std::chrono::steady_clock::time_point loaded = std::chrono::steady_clock::now();
+	bool shown_known = false; // under the schema's lock
+	string shown_field;
 
 private:
 	SnTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, ColumnList columns, TableSchema sn_p)
@@ -240,6 +246,46 @@ public:
 		}
 		SnClient client(context, config.creds);
 		return Ensure(context, client, {name});
+	}
+
+	//! The text field that a reference to this table shows; "" if that is not certain.
+	string ShownField(ClientContext &context, const string &name) {
+		auto table = Table(context, name);
+		if (!table) {
+			return "";
+		}
+		{
+			lock_guard<mutex> guard(lock);
+			if (table->shown_known) {
+				return table->shown_field;
+			}
+		}
+		auto field = DisplayFilterField(table->sn);
+		if (!field.empty() && table->sn.chain.size() > 1) { // a child table may show another of its inherited fields
+			string chain;
+			for (auto &t : table->sn.chain) {
+				chain += (chain.empty() ? "" : ",") + t;
+			}
+			try {
+				SnClient client(context, config.creds);
+				ResultDoc rows;
+				auto r = GetRows(client, TablePath("sys_dictionary_override"),
+				                 {{"sysparm_query", "nameIN" + chain}, {"sysparm_fields", "display_override"}, {"sysparm_limit", "1000"}}, rows);
+				bool none = ParseCount(r.Header("x-total-count")) == static_cast<int64_t>(rows.rows.size()); // none is hidden
+				for (auto row : rows.rows) {
+					none = none && Text(duckdb_yyjson::yyjson_obj_get(row, "display_override")) == "false";
+				}
+				field = none ? field : "";
+			} catch (const InterruptException &) {
+				throw;
+			} catch (std::exception &) {
+				field = "";
+			}
+		}
+		lock_guard<mutex> guard(lock);
+		table->shown_known = true;
+		table->shown_field = field;
+		return field;
 	}
 
 	//! Drops the cached columns of one table (or all, empty name). Returns the tables dropped.
@@ -757,17 +803,13 @@ TableSchema DescribeTable(ClientContext &context, const string &catalog, const s
 	return entry->sn;
 }
 
-bool TryDescribeSibling(ClientContext &context, TableCatalogEntry &table, const string &name, TableSchema &out) {
+string ShownField(ClientContext &context, TableCatalogEntry &table, const string &name) {
 	try {
-		auto entry = table.ParentSchema().Cast<SnSchema>().Table(context, StringUtil::Lower(name));
-		if (entry) {
-			out = entry->sn;
-		}
-		return entry;
+		return table.ParentSchema().Cast<SnSchema>().ShownField(context, StringUtil::Lower(name));
 	} catch (const InterruptException &) {
 		throw;
 	} catch (std::exception &) {
-		return false;
+		return "";
 	}
 }
 

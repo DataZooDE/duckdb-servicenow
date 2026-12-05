@@ -37,6 +37,16 @@ Machine: AMD Ryzen 9 3950X, mock and client on the same host.
 
 Single runs on 2026-12-04; repeated runs differ by some tenths of a second.
 
+**Phase 7** (2026-12-05, same instance; "without" is `SET servicenow_pushdown = false`, or reading the records):
+
+| Question | without | with |
+|---|---|---|
+| the 10 newest of 134,088 rows (`ORDER BY sys_updated_on DESC LIMIT 10`) | 86 | **5.0** |
+| assets of one person, `assigned_to.display = '...'`, of 2,817 | 4.1 | 2.5 |
+| number and cost of assets per status (`servicenow_aggregate`) | 4.1 | 1.5 |
+
+Each time includes attaching and reading the table's columns (about 1.5 s).
+
 **Cost of a page on the same instance:** one request for 1,000 rows of `cmdb_ci`, sent directly: 0.3 s with `sys_id` only, 1.0 s
 with 5 fields, 5.9 s with all fields, 10.2 s with all fields and `sysparm_display_value=all` (what reading `.display` and
 `.value` sends).

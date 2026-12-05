@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Time what a user does first, against the real instance (read-only), through the shipped artifact in a stock CLI.
 # The SQL goes through stdin, so credentials never show up in the process list.
-# Usage: [LIMIT_S=240] scripts/perf_pdi.sh [build_dir]
+# Usage: [LIMIT_S=240] [ONLY=text in a case] scripts/perf_pdi.sh [build_dir]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export EXT="$PWD/${1:-build/release}/extension/servicenow/servicenow.duckdb_extension" DATAZOO_DISABLE_TELEMETRY=1
@@ -27,9 +27,19 @@ CASES = [
     ("SHOW TABLES", "SELECT count(*) FROM (SHOW TABLES FROM sn);"),
     ("scan 20k rows, 4 fields", "SELECT count(DISTINCT sys_id), count(name), count(element), count(\"value\") FROM sn.sys_choice;"),
 ]
+OFF = "SET servicenow_pushdown = false; "
+NEWEST = "SELECT name, element, sys_updated_on FROM sn.sys_dictionary ORDER BY sys_updated_on DESC LIMIT 10;"
+CALLER = "SELECT asset_tag, model FROM sn.alm_asset WHERE assigned_to.display = 'Abel Tuter';"
+CASES += [("10 newest of 134k rows", NEWEST), ("  ... without pushdown", OFF + NEWEST), ("assets of one person, by name", CALLER),
+          ("  ... without pushdown", OFF + CALLER),
+          ("cost per status of 2.8k assets", "SELECT * FROM servicenow_aggregate('sn', 'alm_asset', group_by := ['install_status'], sum := ['cost']);"),
+          ("  ... in SQL from the records", "SELECT install_status, count(*), sum(cost.amount) FROM sn.alm_asset GROUP BY ALL;")]
 WIDE = "SELECT count(DISTINCT sys_id), count(name), count(element), count(internal_type), count(column_label) FROM sn.sys_dictionary;"
 CASES += [(f"large scan, {n} stream{'s' * (n > 1)}", f"SET servicenow_max_streams = {n}; {WIDE}") for n in (1, 2, 4)]
+only = e.get("ONLY", "")
 for name, sql in CASES:
+    if only and only not in name + sql:
+        continue
     t0 = time.monotonic()
     try:
         r = subprocess.run([e["CLI"], "-unsigned", "-noheader", "-list", "-batch"], input=pre + sql, text=True,

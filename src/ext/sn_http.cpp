@@ -711,6 +711,13 @@ HttpResponse SnClient::Get(const string &path, const QueryParams &query) {
 	return Send("GET", path, query, "");
 }
 
+void ExplainForbiddenField(const ForbiddenException &e, const Credentials &creds, const string &table, const string &query) {
+	if (!query.empty() && StringUtil::Contains(e.own_words, "present in the query")) {
+		throw IOException(e.own_words + ". The user of secret '" + creds.secret_name + "' may not filter " + table + " by one of these fields: " +
+		                  query + ". Ask the administrator for read access to the field, or leave the condition out");
+	}
+}
+
 HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query, ResultDoc &doc, bool one_object) {
 	auto r = client.Get(path, query);
 	string error;

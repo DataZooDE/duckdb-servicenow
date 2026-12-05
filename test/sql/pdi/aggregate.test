@@ -41,14 +41,12 @@ true	true	true
 
 # groups of every kind, also without a value
 query I
-SELECT count(*) FROM ((SELECT priority.value, active, assigned_to.value, assigned_to.display, count FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'active', 'assigned_to']))
-  EXCEPT ALL (SELECT priority.value, active, assigned_to.value, assigned_to.display, count(*) FROM inc GROUP BY ALL));
+SELECT count(*) FROM (((SELECT priority.value, active, assigned_to.value, assigned_to.display, count FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'active', 'assigned_to'])) EXCEPT ALL (SELECT priority.value, active, assigned_to.value, assigned_to.display, count(*) FROM inc GROUP BY ALL)) UNION ALL ((SELECT priority.value, active, assigned_to.value, assigned_to.display, count(*) FROM inc GROUP BY ALL) EXCEPT ALL (SELECT priority.value, active, assigned_to.value, assigned_to.display, count FROM servicenow_aggregate('sn', 'incident', group_by := ['priority', 'active', 'assigned_to']))));
 ----
 0
 
 query I
-SELECT count(*) FROM ((SELECT "caller_id.user_name", count FROM servicenow_aggregate('sn', 'incident', group_by := ['caller_id.user_name']))
-  EXCEPT ALL (SELECT u.user_name, count(*) FROM inc LEFT JOIN sn.sys_user u ON u.sys_id = caller_id.value GROUP BY ALL));
+SELECT count(*) FROM (((SELECT "caller_id.user_name", count FROM servicenow_aggregate('sn', 'incident', group_by := ['caller_id.user_name'])) EXCEPT ALL (SELECT u.user_name, count(*) FROM inc LEFT JOIN sn.sys_user u ON u.sys_id = caller_id.value GROUP BY ALL)) UNION ALL ((SELECT u.user_name, count(*) FROM inc LEFT JOIN sn.sys_user u ON u.sys_id = caller_id.value GROUP BY ALL) EXCEPT ALL (SELECT "caller_id.user_name", count FROM servicenow_aggregate('sn', 'incident', group_by := ['caller_id.user_name']))));
 ----
 0
 
@@ -63,8 +61,7 @@ statement ok
 SET servicenow_aggregate_pushdown = true;
 
 query I
-SELECT count(*) FROM ((SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM sn.incident GROUP BY ALL)
-  EXCEPT ALL (SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM inc GROUP BY ALL));
+SELECT count(*) FROM (((SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM sn.incident GROUP BY ALL) EXCEPT ALL (SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM inc GROUP BY ALL)) UNION ALL ((SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM inc GROUP BY ALL) EXCEPT ALL (SELECT active, reassignment_count, count(*), sum(sys_mod_count), min(opened_at), max(closed_at) FROM sn.incident GROUP BY ALL)));
 ----
 0
 

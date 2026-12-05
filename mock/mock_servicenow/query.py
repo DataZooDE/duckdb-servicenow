@@ -22,6 +22,9 @@ from . import registry
 from .store import q
 
 
+ESCAPED = "\x01"  # "^^" in a query is a "^" in a value
+
+
 class QueryError(Exception):
     pass
 
@@ -32,7 +35,7 @@ OPERATORS = [
     "STARTSWITH", "ENDSWITH", "BETWEEN", "LIKE", "IN",
     "!=", ">=", "<=", "=", ">", "<",
 ]
-_COND = re.compile(r"^([a-z0-9_.]+)(" + "|".join(re.escape(o) for o in OPERATORS) + r")(.*)$", re.S)
+_COND = re.compile(r"^\s*([a-z0-9_.]+)\s*(" + "|".join(re.escape(o) for o in OPERATORS) + r")(.*)$", re.S)
 _DATEGEN = re.compile(r"^javascript:gs\.dateGenerate\('(\d{4}-\d{2}-\d{2})','(\d{2}:\d{2}:\d{2})'\)$")
 
 
@@ -147,7 +150,9 @@ def _cond_sql(table: str, term: str) -> tuple[str, list[Any]]:
     m = _COND.match(term)
     if not m:
         raise QueryError(f"Invalid query condition '{term}'")
-    path, op, value = m.groups()
+    path, op, value = m.group(1), m.group(2), m.group(3).replace(ESCAPED, "^")
+    if _resolve(table, path)[1].internal_type not in registry.STRINGY:
+        value = value.strip()
     hops, leaf = _resolve(table, path)
     sql, params = _leaf_sql(leaf, op, value)
     # wrap from the innermost hop outwards: ref IN (SELECT sys_id FROM target WHERE ...)
@@ -166,17 +171,17 @@ def compile_query(table: str, encoded: str | None, strict: bool = True) -> Compi
     if not encoded:
         return out
     group_sqls: list[str] = []
-    for group in encoded.split("^NQ"):
+    for group in encoded.replace("^^", ESCAPED).split("^NQ"):
         clauses: list[list[str]] = []  # AND of OR-lists
-        for term in group.split("^"):
-            if term in ("", "EQ"):
+        for term in (t.lstrip() for t in group.split("^")):
+            if term in ("", "EQ") or term.startswith("GROUPBY"):
                 continue
             if term.startswith("ORDERBYDESC"):
-                _, f = _resolve(table, term[len("ORDERBYDESC"):])
+                _, f = _resolve(table, term[len("ORDERBYDESC"):].strip())
                 out.order.append((f.name, True))
                 continue
             if term.startswith("ORDERBY"):
-                _, f = _resolve(table, term[len("ORDERBY"):])
+                _, f = _resolve(table, term[len("ORDERBY"):].strip())
                 out.order.append((f.name, False))
                 continue
             alternative = term.startswith("OR") and bool(clauses)

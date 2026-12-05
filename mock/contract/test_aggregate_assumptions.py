@@ -168,3 +168,42 @@ def test_group_by_a_field_of_the_referenced_record(client, records):
     records.create(short_description="w", caller_id=user["sys_id"])
     g = stats(client, records, sysparm_count="true", sysparm_group_by="caller_id.user_name", sysparm_display_value="all")
     assert (g[0]["groupby_fields"][0]["field"], g[0]["groupby_fields"][0]["value"]) == ("caller_id.user_name", user["user_name"])
+
+
+# --- hand-written queries (servicenow_aggregate, later servicenow_query): what the extension accepts must do what it says ------
+@pytest.mark.assumption("A-5")
+def test_spaces_and_line_breaks_do_not_matter(records):
+    one, other = records.create(short_description="s", impact="1"), records.create(short_description="s", impact="2")
+    for q in (" impact=1", "impact = 1", "impact =1", "impact IN 1,7", "\n\timpact=1", "impact=1^GROUPBYstate", "impact=1^ORDERBY number"):
+        assert records.match(q) == {one}, repr(q)
+    assert records.match("impact=1^OR impact=2") == {one, other}
+
+
+@pytest.mark.assumption("A-5")
+@pytest.mark.parametrize("condition", ["impactEQUALS1", "impactNOTIN1", "impactin1", "ImpactIN1", "Impact=1", "impact", "impactTypo=1"])
+def test_a_condition_that_is_not_understood_is_ignored(client, records, condition):
+    """Why the extension refuses these."""
+    records.create(short_description="u", impact="3")
+    r = client.get(STATS, params={"sysparm_query": f"correlation_id={records.tag}^{condition}", "sysparm_count": "true"},
+                   headers={"X-Mock-Strict": "false"})
+    assert r.json()["result"]["stats"]["count"] == "1"
+
+
+@pytest.mark.assumption("A-11")
+def test_a_doubled_caret_is_a_caret(records):
+    mine = records.create(short_description="a^impact=1")
+    records.create(short_description="a")
+    assert records.match("short_description=a^^impact=1") == {mine}
+    assert records.match("short_descriptionLIKE^^impact") == {mine}
+
+
+@pytest.mark.assumption("A-9")
+def test_an_empty_integer_is_not_zero(client):
+    """On the instance's own data: an integer dropdown cannot be emptied through the API. EXACT pushdown rests on this."""
+    def total(q):
+        r = client.get(INC, params={"sysparm_query": q, "sysparm_fields": "sys_id", "sysparm_limit": 1})
+        return int(r.headers["X-Total-Count"])
+    if total("business_stcISEMPTY") == 0:
+        pytest.skip("INCONCLUSIVE: every incident has a value")
+    assert total("business_stc=0") + total("business_stc!=0^business_stcISNOTEMPTY") + total("business_stcISEMPTY") == total("")
+    assert total("business_stcISEMPTY^business_stcIN0,1") == 0 == total("business_stcISEMPTY^business_stc<=0")

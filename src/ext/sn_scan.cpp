@@ -32,10 +32,11 @@
 #include "duckdb_compat.hpp"
 #include "yyjson.hpp"
 
-#include <cerrno>
+#include <algorithm>
 #include <cmath>
-#include <deque>
 #include <cstdlib>
+#include <deque>
+#include <set>
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -50,6 +51,8 @@ constexpr double kMinRestMs = 4000;
 constexpr double kMinPages = 3;
 constexpr idx_t kRangesPerStream = 4;
 constexpr idx_t kMaxTopRows = 1000;
+constexpr idx_t kFirstTopRows = 100;
+constexpr idx_t kMoreTopRows = 10000;
 constexpr double kSlowFactor = 3; // per row, against the first page
 //! ... and slow for a person as well.
 double SlowMs() {
@@ -98,6 +101,7 @@ struct ScanBind : public TableFunctionData {
 	bool pushdown = true;
 	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
 	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
+	std::set<string> conditions; // the parts of both queries: DuckDB may offer a filter it keeps more than once
 	string optional_query; // narrows the result further where the instance allows it; DuckDB checks these filters in any case
 };
 
@@ -260,42 +264,49 @@ bool SortKey(const ColumnSpec &c, yyjson_val *row, int64_t &key, string &wire) {
 	return true;
 }
 
-//! ORDER BY c DESC LIMIT n: the instance names n records it would return first, whatever its order is worth. With v the
-//! smallest of their values, every row of the result has c >= v. "" when this does not work: then all records are read.
+//! ORDER BY c DESC LIMIT n: the instance names records it would return first, whatever its order is worth. With v the n-th largest
+//! of their values, every row of the result has c >= v. "" when this does not work: then all records are read.
 string TopBound(ClientContext &context, const ScanBind &bind, const string &query) {
 	auto &c = bind.schema.columns[bind.top];
 	try {
 		SnClient client(context, bind.creds);
 		client.BeQuick(10);
-		ResultDoc page;
-		GetRows(client, TablePath(bind.schema.name),
-		        {{"sysparm_query", And(query, c.name + "ISNOTEMPTY^ORDERBY" + (bind.top_desc ? "DESC" : "") + c.name)},
-		         {"sysparm_display_value", "false"},
-		         {"sysparm_exclude_reference_link", "true"},
-		         {"sysparm_no_count", "true"},
-		         {"sysparm_fields", c.name},
-		         {"sysparm_limit", std::to_string(bind.top_rows)}},
-		        page);
-		idx_t found = 0;
-		int64_t last = 0;
-		string bound;
-		for (auto row : page.rows) {
-			int64_t key;
-			string wire;
-			if (!SortKey(c, row, key, wire)) {
-				continue;
+		// more than n, because rights may hide some of them: one field of 100 records takes no longer than of 10
+		for (auto limit : {MaxValue<idx_t>(kFirstTopRows, bind.top_rows * 2), kMoreTopRows}) {
+			ResultDoc page;
+			auto r = GetRows(client, TablePath(bind.schema.name),
+			                 {{"sysparm_query", And(query, c.name + "ISNOTEMPTY^ORDERBY" + (bind.top_desc ? "DESC" : "") + c.name)},
+			                  {"sysparm_display_value", "false"},
+			                  {"sysparm_exclude_reference_link", "true"},
+			                  {"sysparm_no_count", "true"},
+			                  {"sysparm_fields", c.name},
+			                  {"sysparm_limit", std::to_string(limit)}},
+			                 page);
+			std::vector<std::pair<int64_t, string>> values;
+			for (auto row : page.rows) {
+				int64_t key;
+				string wire;
+				if (SortKey(c, row, key, wire)) {
+					values.emplace_back(key, wire);
+				}
 			}
-			if (found++ == 0 || (bind.top_desc ? key < last : key > last)) {
-				last = key;
-				bound = wire;
+			if (values.size() >= bind.top_rows) {
+				auto nth = values.begin() + static_cast<std::ptrdiff_t>(bind.top_rows - 1);
+				std::nth_element(values.begin(), nth, values.end(), [&](const std::pair<int64_t, string> &a, const std::pair<int64_t, string> &b) {
+					return bind.top_desc ? a.first > b.first : a.first < b.first;
+				});
+				return c.name + (bind.top_desc ? ">=" : "<=") + nth->second;
+			}
+			const auto raw = ParseCount(r.Header("x-total-count")); // without a count: the records before rights hid some
+			if (raw >= 0 && raw < static_cast<int64_t>(limit)) {
+				return ""; // there are no more
 			}
 		}
-		return found < bind.top_rows ? "" : c.name + (bind.top_desc ? ">=" : "<=") + bound;
 	} catch (const InterruptException &) {
 		throw;
-	} catch (std::exception &) {
-		return "";
+	} catch (std::exception &) { // a shortcut only
 	}
+	return "";
 }
 
 //! Reads the first page with the bound. False: not enough records any more, so it proves nothing.
@@ -315,16 +326,6 @@ bool FirstPageOfTop(const ScanBind &bind, ScanState &state, Stream &stream, cons
 	state.query = query;
 	stream.cursor = PageCursor();
 	return false;
-}
-
-//! The instance refuses a whole query because of one condition on a field the user may not read.
-[[noreturn]] void ExplainForbidden(const ScanBind &bind, const ForbiddenException &e) {
-	if (bind.pushed_query.empty() || !StringUtil::Contains(e.own_words, "present in the query")) {
-		throw e;
-	}
-	throw IOException(e.own_words + ". The user of secret '" + bind.creds.secret_name + "' may not filter " + bind.schema.name +
-	                  " by one of these fields: " + bind.pushed_query +
-	                  ". Ask the administrator for read access to the field, or leave the condition out");
 }
 
 //! Reads the first page and decides from it whether several streams are worth it.
@@ -348,13 +349,15 @@ void Plan(ClientContext &context, const ScanBind &bind, ScanState &state) {
 		}
 	} catch (ForbiddenException &e) {
 		if (bind.optional_query.empty()) {
-			ExplainForbidden(bind, e);
+			ExplainForbiddenField(e, bind.creds, bind.schema.name, bind.pushed_query);
+			throw;
 		}
 		state.query = bind.pushed_query;
 		try {
 			FetchPage(bind, state, stream, bind.first_page);
 		} catch (ForbiddenException &again) {
-			ExplainForbidden(bind, again);
+			ExplainForbiddenField(again, bind.creds, bind.schema.name, bind.pushed_query);
+			throw;
 		}
 	}
 	const double ms = stream.client->LastMs();
@@ -426,6 +429,9 @@ unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFun
 	const idx_t fields = all_fields ? bind.schema.columns.size() : StringUtil::Split(state->fields, ',').size();
 	state->page_size = bind.page_size > 0 ? bind.page_size
 	                                      : PageSizeFor(fields, any_display ? (all_fields ? fields : displayed) : 0);
+	if (bind.page_size == 0 && bind.top_rows > state->page_size) { // a large page is still less than all records
+		state->page_size = bind.top_rows;
+	}
 	state->mode = !any_display ? DisplayMode::RAW : any_raw ? DisplayMode::ALL : DisplayMode::DISPLAY;
 	Plan(context, bind, *state);
 	return std::move(state);
@@ -827,8 +833,7 @@ void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData
 		return;
 	}
 	auto display_of = [&](const string &table) {
-		TableSchema referenced;
-		return TryDescribeSibling(context, *bind.entry, table, referenced) ? DisplayFilterField(referenced) : string();
+		return ShownField(context, *bind.entry, table);
 	};
 	vector<Translation> parts, optional;
 	idx_t bytes = UrlEncode(And(bind.pushed_query, bind.optional_query)).size();
@@ -838,10 +843,13 @@ void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData
 		if (ToPred(*filters[i], get, bind, p)) {
 			t = Translate(p, bind.schema, display_of);
 			auto size = UrlEncode(t.query).size() + 3; // and the '^' in front
-			if (bytes + size > kMaxQueryBytes) {
+			if (t.pushed != Pushed::REFUSED && bind.conditions.count(t.query)) {
+				t.query.clear(); // is sent already
+			} else if (bytes + size > kMaxQueryBytes) {
 				t = Translation();
 			} else if (t.pushed != Pushed::REFUSED) {
 				bytes += size;
+				bind.conditions.insert(t.query);
 			}
 		}
 		(t.optional ? optional : parts).push_back(t);

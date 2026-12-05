@@ -322,6 +322,17 @@ true
 """
 
 
+def logged(key: str, condition: str, more_than: int, what: str) -> str:
+    return f"""
+# not vacuous: many {what}
+query I
+SELECT count(*) > {more_than} FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${{SERVICENOW_MOCK_URL}}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.{key}' {condition};
+----
+true
+"""
+
+
 def topn_check(table: str, copy: str, where: str, order: str, limit: str) -> str:
     """The sort keys of the result, in order: equal for any choice among ties."""
     keys = ", ".join(k.split()[0] for k in order.split(", "))
@@ -353,7 +364,46 @@ SELECT servicenow_mock_http('POST', '${{SERVICENOW_MOCK_URL}}/__mock/synthetic',
             order.append(rng.choice([k for k in keys if k.split()[0] != order[0].split()[0]]))
         limit = f"LIMIT {rng.choice([1, 2, 5, 17, 100, 700, 1600])}" + rng.choice(["", "", " OFFSET 3", " OFFSET 50"])
         out += topn_check("sn.u_synth_messy", "copy", rng.choice(filters), ", ".join(order + ["sys_id"]), limit)
-    return out
+    return out + logged("args.sysparm_query", "LIKE '%ISNOTEMPTY^ORDERBY%'", cases // 5, "used the shortcut")
+
+
+def aggregate_fuzz(seed: int, cases: int) -> str:
+    rng = random.Random(seed)
+    out = HEADER.replace("pushdown_differential.test", "aggregate_fuzz.test").replace(
+        "exact-or-refuse: identical results with and without pushdown, expected encoded queries",
+        f"{cases} random aggregates with servicenow_aggregate_pushdown, compared with the same query on a copy (seed {seed})")
+    out += f"""
+statement ok
+SELECT servicenow_mock_http('POST', '${{SERVICENOW_MOCK_URL}}/__mock/synthetic', '{{"name": "{FUZZ_TABLE}", "rows": 1500, "messy": true}}');
+
+statement ok
+CREATE TABLE copy AS SELECT * FROM sn.{FUZZ_TABLE};
+
+statement ok
+SET servicenow_aggregate_pushdown = true;
+"""
+    easy = ["count(*)", "sum(u_value)", "min(u_value)", "max(u_value)", "min(u_ts)", "max(u_ts)"]
+    hard = ["count(u_value)", "avg(u_value)", "count(DISTINCT u_flag)", "sum(u_value) FILTER (u_flag)", "min(-u_value)", "max(u_name)", "sum(u_amount)",
+            "count(*) FILTER (u_value > 0)", "bool_or(u_flag)"]
+    filters = ["", "", "WHERE u_flag", "WHERE u_value > 0", "WHERE u_value BETWEEN -3 AND 3", "WHERE u_name = 'beta'", "WHERE u_ts IS NULL",
+               "WHERE u_value = 12345", "WHERE u_value IN (1, 2) OR u_flag"]
+    for _ in range(cases):
+        groups = rng.sample(["u_flag", "u_value", "u_ts"], rng.choice([0, 1, 1, 2])) if rng.random() < 0.85 else [rng.choice(["u_name", "u_value % 3", "u_amount"])]
+        aggregates = rng.sample(easy, rng.randint(1, 4)) + (rng.sample(hard, 1) if rng.random() < 0.25 else [])
+        items = [f"{e} AS c{i}" for i, e in enumerate(rng.sample(groups + aggregates, len(groups + aggregates)))]
+        group_by = f" GROUP BY {', '.join(groups)}" if groups else ""
+        having = rng.choice([" HAVING count(*) > 20", " HAVING max(u_value) > 3"]) if groups and rng.random() < 0.3 else ""
+        inner = f"SELECT {', '.join(items)} FROM %s {rng.choice(filters)}{group_by}{having}"
+        if rng.random() < 0.3:
+            inner = f"SELECT c0, count(*) AS n FROM ({inner}) GROUP BY c0"
+        a, b = inner.replace("%s", f"sn.{FUZZ_TABLE}"), inner.replace("%s", "copy")
+        out += f"""
+query I
+SELECT count(*) FROM ((({a}) EXCEPT ALL ({b})) UNION ALL (({b}) EXCEPT ALL ({a})));
+----
+0
+"""
+    return out + logged("path", "LIKE '/api/now/stats/%'", cases // 2, "were answered by the Aggregate API")
 
 
 def main() -> None:
@@ -366,7 +416,10 @@ def main() -> None:
     seed = random.SystemRandom().randrange(2**31) if args.fuzz_seed == "random" else int(args.fuzz_seed)
     (root / args.fuzz_out).write_text(fuzz(seed, args.fuzz_cases))
     print(f"wrote {args.fuzz_out} ({args.fuzz_cases} cases, seed {seed})")
-    (root / "test/sql/mock/topn_fuzz.test").write_text(topn_fuzz(20261205, 60))
+    nightly = args.fuzz_seed == "random"
+    for name, generate, cases in (("topn", topn_fuzz, 60), ("aggregate", aggregate_fuzz, 60)):
+        file = f"test/sql/mock/{'nightly_fuzz_' if nightly else ''}{name}{'' if nightly else '_fuzz'}.test"
+        (root / file).write_text(generate(seed if nightly else 20261205, args.fuzz_cases if nightly else cases))
     (root / "test/sql/pdi/pushdown_differential.test").write_text(pdi())
     body = HEADER + "".join(case(i, *c) for i, c in enumerate(CASES))
     body += "\n# the cases are not vacuous: most return rows\nquery I\nSELECT count(*) >= 20 FROM (\n"

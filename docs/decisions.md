@@ -113,6 +113,25 @@ Decided against the crew: the optimizer rule stays, because BR-23 is a "must" an
 references; the optimizer rule leaves out `avg` (rounded by the instance), `count(col)` (the API cannot), text, dropdown and reference
 groups; labels of dropdowns are not sent; no `DECIMAL(p,s)` for `decimal` fields; Top-N on integers and date-times only.
 
+**Crew review 8, the code** (correctness, testing and usability on Claude, security and maintainability on Codex). No finding in the bound, the rule or the
+403 fallback. Fixed, test first:
+
+| Finding | Done |
+|---|---|
+| The check of a raw query skipped what it could not read: `PriorityIN1,2` counted everything | It fails closed, with the operators measured on an instance |
+| ... and refused valid `RLQUERY` and `SUBQUERY` blocks; a unit test had fixed the wrong behaviour | Blocks are skipped whole |
+| A 403 for a condition on a forbidden field was explained as a missing right to aggregate | The same text as for a scan |
+| An empty answer would have made `count(*)` return no row; malformed answers were untested | One result is required; six malformed answers are tested |
+| `priority.display` as an argument led to misleading errors | The error says what to write |
+| Comparisons passed when groups were missing; the Top-N fuzz did not show that Top-N ran | Two-sided; both fuzz suites count the shortcuts in the request log and get new seeds every night |
+| Top-N silently off for many columns | The page grows |
+| A display override on a child table could make a `.display` filter lose records | Not sent unless there is none |
+
+Found by running it, not by the crew: on the real instance the newest-10 query gained nothing, because rights hid 8 of the 10 newest records (fixed: 91 s
+to 5 s); DuckDB 1.5.6 offers a kept filter several times while planning, and each time the condition was added again.
+
+Not done: a separate EXPLAIN line for the optional condition.
+
 **A field the user may not read:** a condition on it is a 403 for the whole query (measured). The error names the conditions. Where rights hide
 a field only in some records, a pushed condition uses the stored value, so a record can come back whose cell reads as NULL. Documented in the
 README; without it no `LIMIT`, Top-N or count could rely on a filter.

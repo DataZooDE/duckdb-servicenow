@@ -80,6 +80,7 @@ def load(store) -> None:
               "category": rng.choice(["inquiry", "software", "hardware", "network", "database"]),
               "u_sap_equipment": f"{rng.randrange(10**7):018d}" if rng.random() < 0.3 else None,
               "resolved_at": v["opened_at"] + dt.timedelta(days=1) if v["state"] >= 6 else None}
+        v["business_stc"] = v["business_duration"]
         store.insert("incident", v)
     for i in range(10):
         # the first problem was opened by a user who was deleted since: a value without a display
@@ -94,4 +95,5 @@ def load(store) -> None:
     for i in range(10):
         store.insert("sc_req_item", task_values(i) | {
             "number": f"RITM{10001 + i:07d}", "quantity": rng.randint(1, 5),
-            "price": round(rng.uniform(50, 3000), 2), "u_sap_po": f"45{rng.randrange(10**8):08d}"})
+            "price": round(rng.uniform(50, 3000), 2), "u_sap_po": f"45{rng.randrange(10**8):08d}",
+            "u_computer": cis[3 * i + 1] if i < 8 else None})

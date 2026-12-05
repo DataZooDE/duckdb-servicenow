@@ -57,7 +57,7 @@ true
 query I
 SELECT regexp_replace(log('u_synth_big'), 'sys_id>[0-9a-f]+', 'sys_id>ID');
 ----
-u_tsISNOTEMPTY^ORDERBYDESCu_ts 10 | u_ts>=2025-01-02 14:52:10^ORDERBYsys_id 6666 | u_ts>=2025-01-02 14:52:10^sys_id>ID^ORDERBYsys_id 6666
+u_tsISNOTEMPTY^ORDERBYDESCu_ts 100 | u_ts>=2025-01-02 14:52:10^ORDERBYsys_id 6666 | u_ts>=2025-01-02 14:52:10^sys_id>ID^ORDERBYsys_id 6666
 
 # the oldest, with an offset, an expression and a filter the instance applies exactly
 statement ok
@@ -71,7 +71,7 @@ SELECT list(v) FROM (SELECT u_value + 1 AS v FROM sn.u_synth_big WHERE u_flag OR
 query I
 SELECT split_part(log('u_synth_big'), ' | ', 1);
 ----
-u_flag=true^u_tsISNOTEMPTY^ORDERBYu_ts 5
+u_flag=true^u_tsISNOTEMPTY^ORDERBYu_ts 100
 
 query I
 SELECT contains(log('u_synth_big'), 'u_flag=true^u_ts<=2025-01-01 00:00:56^ORDERBYsys_id');
@@ -101,7 +101,7 @@ SELECT count(*) FROM (SELECT number FROM sn.incident WHERE priority.value IN ('1
 query I
 SELECT split_part(log('incident'), ' | ', 1);
 ----
-priorityIN1,2^active=true^opened_atISNOTEMPTY^ORDERBYDESCopened_at 5
+priorityIN1,2^active=true^opened_atISNOTEMPTY^ORDERBYDESCopened_at 100
 
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
@@ -270,6 +270,41 @@ SELECT (SELECT list(u_ts) FROM (SELECT u_ts FROM sn.u_synth_big ORDER BY u_ts DE
 true
 
 statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "u_synth_big", "hide": "u_ts>2025-01-02 14:40:45"}]');
+
+# 98 of the 100 newest, then more than the 100 newest: the bound comes from what is visible
+query I
+SELECT max(u_ts) FROM (SELECT u_ts FROM sn.u_synth_big ORDER BY u_ts DESC LIMIT 10);
+----
+2025-01-02 14:40:44+00
+
+query I
+SELECT split_part(log('u_synth_big'), ' | ', 2);
+----
+u_tsISNOTEMPTY^ORDERBYDESCu_ts 10000
+
+query I
+SELECT split_part(log('u_synth_big'), ' | ', 3);
+----
+u_ts>=2025-01-02 14:39:41^ORDERBYsys_id 10000
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM (SELECT u_ts FROM sn.u_synth_big WHERE u_value = 3 ORDER BY u_ts DESC LIMIT 50);
+----
+20
+
+query I
+SELECT log('u_synth_big') SIMILAR TO '.*ORDERBYDESCu_ts 100 .*u_value=3.ORDERBYsys_id .*';
+----
+true
+
+statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
 
 # the records the bound came from change before they are read: it proves nothing any more
@@ -283,6 +318,110 @@ query I
 SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big WHERE u_flag ORDER BY u_ts DESC LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big WHERE u_flag ORDER BY u_ts DESC LIMIT 10));
 ----
 true
+
+statement ok
+UPDATE big SET u_flag = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "then_sql": "UPDATE t_u_synth_big SET u_flag = true"}]');
+
+statement ok
+SELECT number FROM sn.incident LIMIT 1;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "then_sql": "UPDATE t_u_synth_big SET u_flag = false WHERE u_ts < TIMESTAMP ''2025-01-01 00:01:00''"}]');
+
+statement ok
+UPDATE big SET u_flag = false WHERE u_ts < TIMESTAMP '2025-01-01 00:01:00';
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big WHERE u_flag ORDER BY u_ts LIMIT 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big WHERE u_flag ORDER BY u_ts LIMIT 10));
+----
+true
+
+# the first page is too much for the instance and comes smaller than the bound needs: start over
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_big", "skip": 1, "min_limit": 900, "status": 504, "times": 9}]');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 900)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 900));
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]');
+
+# the limits: 1,000 rows, offset included
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 990 OFFSET 10)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 990 OFFSET 10));
+----
+true
+
+query I
+SELECT starts_with(log('u_synth_big'), 'u_tsISNOTEMPTY^ORDERBYDESCu_ts 2000');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(r) FROM (SELECT (u_ts) AS r FROM sn.u_synth_big  ORDER BY u_ts DESC LIMIT 1001)) IS NOT DISTINCT FROM (SELECT list(r) FROM (SELECT (u_ts) AS r FROM big  ORDER BY u_ts DESC LIMIT 1001));
+----
+true
+
+query I
+SELECT contains(log('u_synth_big'), 'ORDERBYDESC');
+----
+false
+
+# many columns: the page grows to what is needed, unless its size was set
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/problem", "then_sql": "INSERT INTO t_task (sys_id, sys_class_name, number, opened_at) SELECT md5(i::VARCHAR), ''incident'', ''INC9'' || i, TIMESTAMP ''2027-01-01'' + to_seconds(i) FROM range(900) t(i)"}]');
+
+statement ok
+SELECT number FROM sn.problem LIMIT 1;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+CREATE OR REPLACE TABLE newest AS SELECT * FROM sn.incident ORDER BY opened_at DESC LIMIT 700;
+
+query I
+SELECT count(*) || ' ' || min(opened_at) FROM newest;
+----
+700 2027-01-01 00:03:20+00
+
+query I
+SELECT split_part(log('incident'), ' | ', 2);
+----
+opened_at>=2027-01-01 00:03:20^ORDERBYsys_id 700
+
+statement ok
+SET servicenow_page_size = 200;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+CREATE OR REPLACE TABLE newest AS SELECT * FROM sn.incident ORDER BY opened_at DESC LIMIT 700;
+
+query I
+SELECT count(*) || ' ' || min(opened_at) FROM newest;
+----
+700 2027-01-01 00:03:20+00
+
+query I
+SELECT contains(log('incident'), 'opened_at');
+----
+false
+
+statement ok
+RESET servicenow_page_size;
 
 # a request that fails only costs the shortcut
 statement ok

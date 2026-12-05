@@ -129,6 +129,9 @@ public:
 	string own_words; // the instance's, without our advice
 };
 
+//! Throws a better text if the instance refused the whole query because of a condition on a field the user may not read.
+void ExplainForbiddenField(const ForbiddenException &e, const Credentials &creds, const string &table, const string &query);
+
 class ResultDoc;
 //! GET on the Table API: `doc` holds the rows, or an exception says what the instance sent instead.
 //! An error inside a 2xx answer is a PageTooHeavy if the client reports these.

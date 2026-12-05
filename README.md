@@ -96,9 +96,10 @@ transferred and filtered in DuckDB.
 | `=`, `IN`, `BETWEEN` and ranges on numbers and times | casts and functions: `priority.value::INTEGER <= 2` |
 | `active`, `NOT active` | `.display` of a dropdown: filter on `.value` |
 | `=`, `IN`, `LIKE 'x%'`, `LIKE '%x%'` on text | `<>`, `<`, `>` on text; ranges and `LIKE` on `.value` |
-| `=`, `IN` on `.value`; also `LIKE` on `.display` of a reference: `caller_id.display = 'Abel Tuter'` | durations, joins, `count(*)` |
+| `=`, `IN` on `.value` | durations, joins, `count(*)` |
+| `=`, `IN`, `LIKE` on `.display` of a reference: `caller_id.display = 'Abel Tuter'` | `.display` of a reference to a table with an unusual display field |
 | `IS NULL` | `ORDER BY ... LIMIT` on text: `number` |
-| `ORDER BY ... LIMIT` up to 1,000 rows on an integer or date-time | `ORDER BY ... LIMIT` below a filter DuckDB has to check |
+| `ORDER BY ... LIMIT` by an integer or date-time, up to 1,000 rows with `OFFSET` | the same with `NULLS FIRST`, or with a filter DuckDB has to check |
 
 The newest or oldest records are quick if they are sorted by a time and filtered by what the instance checks exactly: `active`, times,
 numbers, and `.value` of a dropdown that stores numbers.
@@ -123,13 +124,17 @@ ORDER BY count DESC;
 
 - `query` is an [encoded query](https://www.servicenow.com/docs/csh?topicname=c_EncodedQueryStrings.html&version=latest), as *Copy query* in a
   ServiceNow list gives it. Field names are checked, because ServiceNow ignores a condition on a field it does not know and counts everything.
-- `sum`, `avg`, `min` and `max` take lists of fields and add columns such as `sum_reassignment_count`. A group can be a field of a referenced
-  record: `caller_id.department`.
+- `sum`, `avg`, `min` and `max` take lists of fields and add columns such as `sum_reassignment_count`.
+- A group can be a field of a referenced record. Its column name contains a dot, so quote it:
+  `SELECT "caller_id.department".display, count FROM servicenow_aggregate('sn', 'incident', group_by := ['caller_id.department'])`.
+- The instance computes a little differently from SQL: averages are rounded (4 digits for integers), texts that differ only in case or accents
+  are one group, and sums of money have no currency. Minimum and maximum work for numbers, times, durations and money only.
 - **The instance also counts records that row-level rules hide from you**, so a number can be higher than `count(*)` on the table. It also needs
   the right to aggregate the table.
 
-If you may see all records anyway, plain SQL can use the same API. It then answers `count(*)`, and `sum`, `min` and `max` of integers,
-grouped by integer, boolean or time columns:
+If you may see all records anyway, plain SQL can use the same API. It then answers `count(*)`, `sum`, `min` and `max` of integers, and `min`
+and `max` of times, grouped by integer, boolean or time columns. One other aggregate or group (`avg`, `priority.display`) sends the
+whole query back to reading the records. `EXPLAIN` shows `SERVICENOW_AGGREGATE` when the instance does the work.
 
 ```sql
 SET servicenow_aggregate_pushdown = true;

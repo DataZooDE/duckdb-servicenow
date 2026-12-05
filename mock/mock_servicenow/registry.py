@@ -188,6 +188,11 @@ def _install() -> None:
         Field("active", "boolean", "Active"),
         Field("choice", "integer", "Choice"),  # 0 none, 1 and 3 dropdown, 2 suggestions
     ]))
+    define(Table("sys_dictionary_override", "Dictionary Entry Override", fields=_sys(False) + [
+        Field("name", "string", "Table", max_length=80),
+        Field("element", "string", "Column name", max_length=80),
+        Field("display_override", "boolean", "Override display value"),
+    ]))
     define(Table("sys_choice", "Choice", fields=_sys(False) + [
         Field("name", "string", "Table", max_length=80),
         Field("element", "string", "Element", max_length=80),
@@ -271,6 +276,7 @@ def _install() -> None:
         Field("category", "string", "Category", choices=CATEGORY),
         Field("close_code", "string", "Resolution code", max_length=40),
         Field("resolved_at", "glide_date_time", "Resolved"),
+        Field("business_stc", "integer", "Business resolve time"),
         Field("u_sap_equipment", "string", "SAP equipment", max_length=18),
     ]))
     define(Table("problem", "Problem", super_class="task", number_prefix="PRB", fields=[
@@ -285,6 +291,7 @@ def _install() -> None:
     define(Table("sc_req_item", "Requested Item", super_class="task", number_prefix="RITM", fields=[
         Field("quantity", "integer", "Quantity"),
         Field("price", "currency", "Price"),
+        Field("u_computer", "reference", "Computer", reference="cmdb_ci_computer", max_length=32),
         Field("u_sap_po", "string", "SAP purchase order", max_length=10),
     ]))
 

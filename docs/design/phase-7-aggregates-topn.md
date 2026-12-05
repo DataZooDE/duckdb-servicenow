@@ -48,9 +48,11 @@ One request. Columns: the group fields, `count BIGINT`, then `sum_<f>`, `avg_<f>
   `WHERE count > 10` around the call does the same.
 - Fields may dot-walk (`assigned_to.department`); their type is looked up in the referenced table.
 - Cells are found by field name, never by position.
-- **Unknown fields in `query` are an error**, because the instance would ignore the condition. A pure parser takes the conditions apart
-  at `^`, `^OR`, `^NQ` and reads the leading field name. What it does not recognise as a condition on a field (`RLQUERY`, text search)
-  is sent as it is. The same check will serve `servicenow_query` (Phase 8).
+- **Unknown fields and operators in `query` are an error**, because the instance would ignore the condition. A pure parser takes the
+  conditions apart (`^`, `^OR`, `^NQ`; `^^` is a `^` in a value) and knows the operators an instance applied when asked. Blocks about other
+  tables (`RLQUERY`, `SUBQUERY`), joins and text search are sent as they are; anything else it cannot read is an error. The same check
+  will serve `servicenow_query` (Phase 8).
+- Without groups the answer must be one result; a value that does not parse is an error, never NULL.
 - 403 gets advice: the API needs more rights than reading; the same question as SQL on the table works with read rights.
 
 ## 2. Optimizer rule behind `servicenow_aggregate_pushdown` (default false)
@@ -73,8 +75,9 @@ Off by default, because the server counts rows that the user may not read.
 The result must not depend on the instance's sort order, on ties, on hidden rows or on changes in between. So the instance's order is
 only used to **find a bound**, and DuckDB's Top-N stays in the plan:
 
-1. Ask once for the first k = n + m rows in that order, only column `c`: `...^cISNOTEMPTY^ORDERBYDESCc`, `sysparm_limit=k`.
-2. If k values decode: let v be the smallest of them for DESC, the largest for ASC. k rows with `c >= v` (ASC: `c <= v`) exist, so
+1. Ask for the first rows in that order, only column `c`: `...^cISNOTEMPTY^ORDERBYDESCc`. More than k = n + m of them (at least 100), because rights
+   may hide some: on a real instance 8 of the 10 newest. If fewer than k are visible and there are more, once more with 10,000.
+2. If k values decode: let v be the k-th largest of them for DESC, the k-th smallest for ASC. k rows with `c >= v` (ASC: `c <= v`) exist, so
    every row of the result fulfils that.
 3. Scan with `^c>=v` (`^c<=v`) added. **The first page must bring k rows with a value**, because records may have changed since step 1.
    If it does, these k rows prove the bound for this scan. If not, the bound is dropped and the normal scan starts over; nothing has been
@@ -85,7 +88,7 @@ On any failure of step 1 (one attempt, 10 seconds) the normal scan runs. All thi
 
 Conditions: no filter left above the scan (its rows might not count), `c` is the first sort key (more may follow, the bound is
 inclusive) and an INTEGER, BIGINT or TIMESTAMP column, whose comparisons are exact; NULLS LAST, DuckDB's default for both directions;
-k at most 1,000 and at most a page. Decimals are read as DOUBLE, where different values can tie; dates are not verified; text is sorted
+k at most 1,000 (the page grows to k, unless `servicenow_page_size` is set). Decimals are read as DOUBLE, where different values can tie; dates are not verified; text is sorted
 by another collation.
 
 Usually two small requests more and no full scan. If many records share the value v (`ORDER BY reassignment_count`), it saves little.
@@ -101,7 +104,10 @@ Sections 2 and 3 need it, since most real queries filter on `state` or `priority
 `caller_id.display = 'Abel Tuter'` → `caller_id.name=Abel Tuter`, also `IN`, prefix, suffix and contains. Only for the type `reference`
 (not `document_id`), and only if exactly one field, or else `name`, is the referenced table's display field and is a plain `string`
 without choices. Needs the referenced table's columns: one or two requests the first time, cached. The condition is optional: if the
-instance answers 403, the scan starts again without it. No failure of these steps fails a query.
+instance answers 403, the scan starts again without it. Looking up the display field never fails a query.
+
+A referenced table that extends another may show a different inherited field (`sys_dictionary_override.display_override`). The condition is sent
+only if the instance has no such override for the table and its ancestors: the raw count tells, also when rights hide the rows.
 
 ## Not built
 

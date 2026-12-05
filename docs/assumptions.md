@@ -18,11 +18,15 @@ with it on every run.
 | A value starting with `javascript:` is evaluated. | Confirms that it is never sent. |
 | URLs of 8 KB are accepted, 16 KB are not. `sysparm_limit` 20000 is. | Confirms the URL budget. |
 | Password logins to the API can be limited to users with `snc_basic_auth_api_access` or "Machine" users; others get a plain 401. | Documented in the README. |
+| `^^` in a query is a `^` in a value (the HLD says there is no escaping). | Values with `^` could be sent; not built, DuckDB filters them. |
+| A condition with an unknown field **or operator** is ignored. Spaces and line breaks around names are fine. | Raw queries are checked before they are sent. |
+| A condition on a field the user may not read is a 403 for the whole query. | The error names the conditions; optional conditions are dropped. |
+| What the Aggregate API does | `docs/design/phase-7-aggregates-topn.md` |
 
 | ID | What the extension relies on | Contract test | Mock | PDI |
 |---|---|---|---|---|
 | A-1 | Table API parameters, display modes, error envelopes, URL up to 8 KB | `test_fields_limit…`, `test_display_value_modes…`, `test_accepted_url_length` | pass | pass |
-| A-2, A-14 | Aggregate API, AVG precision | `test_aggregates_and_group_by`, `test_average_precision` | pass | pass |
+| A-2, A-14 | Aggregate API, AVG precision | `test_aggregates_and_group_by`, `test_average_precision`, `test_aggregate_assumptions.py` | pass | pass |
 | A-3 | Batch API is not transactional | `test_batch_is_not_transactional` | pass | pass |
 | A-4 | Metadata tables readable | `test_metadata_tables` | pass | pass |
 | A-5 | `^OR` binds tighter than `^` | `test_or_binds_tighter_than_and` | pass | pass |

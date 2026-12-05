@@ -25,6 +25,7 @@ namespace servicenow {
 namespace {
 
 const char *const kName = "servicenow_aggregate";
+const char *const kApi = "ServiceNow's Aggregate API";
 
 const char *KindName(StatsKind kind) {
 	switch (kind) {
@@ -75,6 +76,7 @@ Value Cell(const StatsBind &bind, const StatsColumn &c, yyjson_val *row) {
 	string raw, display;
 	bool failed = false;
 	Value value;
+	const string what = (c.kind == StatsKind::GROUP ? "group " : KindName(c.kind)) + (c.kind == StatsKind::COUNT ? string() : c.kind == StatsKind::GROUP ? c.field.name : " of " + c.field.name) + " for " + bind.table;
 	if (c.kind == StatsKind::GROUP) { // in any order
 		size_t i, max;
 		yyjson_val *group;
@@ -87,7 +89,7 @@ Value Cell(const StatsBind &bind, const StatsColumn &c, yyjson_val *row) {
 			}
 		}
 		if (!found) {
-			throw IOException("ServiceNow's Aggregate API did not return the group field " + c.field.name + " of " + bind.table);
+			throw IOException(kApi + string(" did not return the group field ") + c.field.name + " of " + bind.table);
 		}
 		value = c.type.id() == LogicalTypeId::INTERVAL ? DecodeStat(c, raw, failed) : Decode(c.field, raw, &display, bind.base_url, failed);
 	} else {
@@ -95,15 +97,13 @@ Value Cell(const StatsBind &bind, const StatsColumn &c, yyjson_val *row) {
 		auto part = yyjson_obj_get(stats, KindName(c.kind));
 		auto cell = c.kind == StatsKind::COUNT ? part : yyjson_obj_get(part, c.field.name.c_str());
 		if (!cell) {
-			throw IOException("ServiceNow's Aggregate API did not return " + string(KindName(c.kind)) +
-			                  (c.kind == StatsKind::COUNT ? "" : " of " + c.field.name) + " for " + bind.table);
+			throw IOException(kApi + string(" did not return ") + what);
 		}
 		raw = Text(cell);
 		value = DecodeStat(c, raw, failed);
 	}
 	if (failed) { // one wrong number would be taken for the truth
-		throw IOException("ServiceNow returned '" + raw + "' as " + KindName(c.kind) + " of " + c.field.name + " of " + bind.table +
-		                  ", which is not a " + c.type.ToString());
+		throw IOException(kApi + string(" returned something that is not a ") + c.type.ToString() + " as " + what);
 	}
 	return value;
 }
@@ -139,12 +139,17 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	try {
 		GetRows(client, "/api/now/stats/" + bind.table, params, state->doc, true);
 	} catch (ForbiddenException &e) {
+		ExplainForbiddenField(e, bind.creds, bind.table, bind.query);
 		if (bind.from_sql) {
 			throw IOException(e.own_words + ". Aggregating needs more rights than reading. SET servicenow_aggregate_pushdown = false, and "
 			                                "DuckDB reads the records and counts them itself");
 		}
 		throw IOException(e.own_words + ". Aggregating needs more rights than reading. The same question as SQL on the table (SELECT ..., "
 		                                "count(*) FROM " + bind.catalog + "." + bind.table + " GROUP BY ...) needs only read access");
+	}
+	const bool grouped = fields.count(StatsKind::GROUP) > 0;
+	if (!grouped && state->doc.rows.size() != 1) { // a count(*) is one row, whatever the instance answers
+		throw IOException(kApi + string(" returned ") + std::to_string(state->doc.rows.size()) + " results for " + bind.table + " instead of one");
 	}
 	return std::move(state);
 }
@@ -244,13 +249,16 @@ InsertionOrderPreservingMap<string> ToString(TableFunctionToStringInput &input) 
 	InsertionOrderPreservingMap<string> result;
 	result["Table"] = bind.table;
 	result["Encoded Query"] = bind.query.empty() ? "none (all records)" : bind.query;
-	string groups;
+	string groups, aggregates;
 	for (auto &c : bind.columns) {
-		groups += c.kind == StatsKind::GROUP ? (groups.empty() ? "" : ", ") + c.field.name : "";
+		auto &list = c.kind == StatsKind::GROUP ? groups : aggregates;
+		list += list.empty() ? "" : ", ";
+		list += c.kind == StatsKind::GROUP ? c.field.name : c.kind == StatsKind::COUNT ? "count" : KindName(c.kind) + ("(" + c.field.name + ")");
 	}
 	if (!groups.empty()) {
 		result["Groups"] = groups;
 	}
+	result["Aggregates"] = aggregates;
 	return result;
 }
 
