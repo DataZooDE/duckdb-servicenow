@@ -19,6 +19,7 @@
   "A-11.leading_matches_=": true,
   "A-11.leading_matches_IN": false,
   "A-11.leading_matches_LIKE": true,
+  "A-11.nq_condition_at_end_wrong_records": 9,
   "A-11.trailing_is_stored_verbatim": true,
   "A-11.trailing_matches_=": true,
   "A-11.trailing_matches_IN": true,

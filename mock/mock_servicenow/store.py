@@ -131,7 +131,20 @@ class Store:
                 self.insert("sys_choice", {
                     "sys_id": stable_id("sys_choice", name, f.name, value),
                     "name": name, "element": f.name, "value": value, "label": label,
-                    "sequence": seq * 10, "inactive": False, "language": "en",
+                    "sequence": seq * 10, "inactive": False, "language": "en", "dependent_value": "",
+                }, user="system")
+            for value, label, dependent in f.retired:  # no sequence, as on an instance
+                self.insert("sys_choice", {
+                    "sys_id": stable_id("sys_choice", name, f.name, value),
+                    "name": name, "element": f.name, "value": value, "label": label,
+                    "sequence": None, "inactive": True, "language": "en", "dependent_value": dependent,
+                }, user="system")
+        for element, choices in t.choice_lists.items():
+            for seq, (value, label) in enumerate(choices):
+                self.insert("sys_choice", {
+                    "sys_id": stable_id("sys_choice", name, element, value),
+                    "name": name, "element": element, "value": value, "label": label,
+                    "sequence": seq + 1, "inactive": False, "language": "en", "dependent_value": "",
                 }, user="system")
 
     @contextlib.contextmanager

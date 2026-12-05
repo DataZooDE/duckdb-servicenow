@@ -1,0 +1,65 @@
+# name: test/sql/pdi/escape_hatches.test
+# description: servicenow_query and servicenow_choices on a real instance: the same records as SQL, across pages and ^NQ; the lists the records show
+# group: [servicenow_pdi]
+
+require servicenow
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE TABLE inc AS SELECT sys_id, number, active, priority, category, state FROM sn.incident;
+
+# several pages and two groups: the key of each page goes into both
+statement ok
+SET servicenow_page_size = 7;
+
+query I
+SELECT (SELECT list(sys_id ORDER BY sys_id) FROM servicenow_query('sn', 'incident', 'active=true^priority=1^NQcategory=network^ORcategory=database'))
+     = (SELECT list(sys_id ORDER BY sys_id) FROM inc WHERE (active AND priority.value = '1') OR category.value IN ('network', 'database'));
+----
+true
+
+query I
+SELECT (SELECT list(sys_id ORDER BY sys_id) FROM servicenow_query('sn', 'incident', 'active=true^NQcategory=network') WHERE state.value = '1')
+     = (SELECT list(sys_id ORDER BY sys_id) FROM inc WHERE (active OR category.value = 'network') AND state.value = '1');
+----
+true
+
+statement ok
+RESET servicenow_page_size;
+
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'priortiy=1');
+----
+<REGEX>:.*servicenow_query.*priortiy.*priority.*
+
+# incident's own list for state, task's for priority: the labels the records show
+query I
+SELECT min(defined_on) FROM servicenow_choices('sn', 'incident', 'state');
+----
+incident
+
+query I
+SELECT min(defined_on) FROM servicenow_choices('sn', 'incident', 'priority');
+----
+task
+
+query I
+SELECT count(*) FROM inc i JOIN servicenow_choices('sn', 'incident', 'state') c ON c.value = i.state.value AND c.language = 'en' AND c.label <> i.state.display;
+----
+0
+
+query I
+SELECT count(*) FROM inc i JOIN servicenow_choices('sn', 'incident', 'priority') c ON c.value = i.priority.value AND c.language = 'en' AND c.label <> i.priority.display;
+----
+0

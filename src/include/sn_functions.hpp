@@ -29,5 +29,7 @@ void RegisterPing(ExtensionLoader &loader);
 void RegisterAggregate(ExtensionLoader &loader);
 void RegisterOptimizer(ExtensionLoader &loader);
 void RegisterMockHelper(ExtensionLoader &loader);
+//! servicenow_choices, servicenow_request, servicenow_last_commit
+void RegisterFunctions(ExtensionLoader &loader);
 } // namespace servicenow
 } // namespace duckdb

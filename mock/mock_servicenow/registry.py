@@ -51,6 +51,7 @@ class Field:
     reference: str | None = None
     choices: tuple[tuple[str, str], ...] = ()
     suggestions: tuple[str, ...] = ()  # sys_choice rows of a free-text field (dictionary choice = 2)
+    retired: tuple[tuple[str, str, str], ...] = ()  # inactive sys_choice rows: value, label, dependent_value
     max_length: int = 40
     read_only: bool = False
     mandatory: bool = False
@@ -71,6 +72,8 @@ class Table:
     fields: list[Field] = field(default_factory=list)  # own fields only
     number_prefix: str | None = None
     extendable: bool = False
+    # sys_choice rows of its own for inherited fields: on an instance, incident has its own list for task's state
+    choice_lists: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
 
 
 TABLES: dict[str, Table] = {}
@@ -201,6 +204,7 @@ def _install() -> None:
         Field("sequence", "integer", "Sequence"),
         Field("inactive", "boolean", "Inactive"),
         Field("language", "string", "Language", max_length=10),
+        Field("dependent_value", "string", "Dependent value", max_length=100),
     ]))
     define(Table("sys_journal_field", "Journal Entry", fields=_sys(False) + [
         Field("name", "string", "Table", max_length=80),
@@ -271,9 +275,9 @@ def _install() -> None:
         Field("work_notes", "journal_input", "Work notes", max_length=4000),
         Field("comments", "journal_input", "Additional comments", max_length=4000),
     ]))
-    define(Table("incident", "Incident", super_class="task", number_prefix="INC", fields=[
+    define(Table("incident", "Incident", super_class="task", number_prefix="INC", choice_lists={"state": STATE_TASK}, fields=[
         Field("caller_id", "reference", "Caller", reference="sys_user", max_length=32),
-        Field("category", "string", "Category", choices=CATEGORY),
+        Field("category", "string", "Category", choices=CATEGORY, retired=(("dns", "DNS", "network"),)),
         Field("close_code", "string", "Resolution code", max_length=40),
         Field("resolved_at", "glide_date_time", "Resolved"),
         Field("business_stc", "integer", "Business resolve time"),

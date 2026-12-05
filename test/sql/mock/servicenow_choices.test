@@ -1,0 +1,121 @@
+# name: test/sql/mock/servicenow_choices.test
+# description: servicenow_choices(): the choice list of a field, from the nearest table in the hierarchy that has one
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO requests(prefix) AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE starts_with(e->>'$.path', prefix));
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM servicenow_choices('sn', 'incident', 'state'));
+----
+value	VARCHAR
+label	VARCHAR
+sequence	INTEGER
+inactive	BOOLEAN
+dependent_value	VARCHAR
+language	VARCHAR
+defined_on	VARCHAR
+
+# incident has a list of its own for task's state: that one, not task's
+statement ok
+DESCRIBE sn.incident;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query IIIIIII
+SELECT * FROM servicenow_choices('sn', 'incident', 'state');
+----
+1	New	1	false	(empty)	en	incident
+2	In Progress	2	false	(empty)	en	incident
+3	On Hold	3	false	(empty)	en	incident
+6	Resolved	4	false	(empty)	en	incident
+7	Closed	5	false	(empty)	en	incident
+8	Canceled	6	false	(empty)	en	incident
+
+query I
+SELECT requests('/api/now/table/sys_choice');
+----
+1
+
+# priority has none of its own: task's
+query IIII
+SELECT value, label, sequence, defined_on FROM servicenow_choices('sn', 'incident', 'priority');
+----
+1	1 - Critical	0	task
+2	2 - High	10	task
+3	3 - Moderate	20	task
+4	4 - Low	30	task
+5	5 - Planning	40	task
+
+query II
+SELECT count(*), min(defined_on) FROM servicenow_choices('sn', 'task', 'state');
+----
+6	task
+
+# retired choices are listed and marked, after the others
+query IIIII
+SELECT value, label, sequence, inactive, dependent_value FROM servicenow_choices('sn', 'incident', 'category') WHERE inactive OR value = 'network';
+----
+network	Network	30	false	(empty)
+dns	DNS	NULL	true	network
+
+# the labels match what the records show
+query I
+SELECT bool_and(c.label = i.priority.display) FROM sn.incident i JOIN servicenow_choices('sn', 'incident', 'priority') c ON c.value = i.priority.value;
+----
+true
+
+# a field without a list
+query I
+SELECT count(*) FROM servicenow_choices('sn', 'incident', 'number');
+----
+0
+
+statement error
+SELECT * FROM servicenow_choices('sn', 'incident', 'priorty');
+----
+<REGEX>:.*servicenow_choices.*priorty.*priority.*
+
+statement error
+SELECT * FROM servicenow_choices('sn', 'incident', 'caller_id.department');
+----
+<REGEX>:.*servicenow_choices: caller_id.department is not a field of incident itself: ask for servicenow_choices\('sn', 'sys_user', 'department'\).*
+
+statement error
+SELECT * FROM servicenow_choices('sn', 'incident', NULL);
+----
+<REGEX>:.*servicenow_choices: the catalog, the table and the field must not be NULL.*
+
+statement error
+SELECT * FROM servicenow_choices('sn', 'incidnt', 'state');
+----
+<REGEX>:.*ServiceNow table 'incidnt' does not exist.*
+
+# no access to the lists
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[{"table": "sys_choice", "operations": ["read"]}]');
+
+statement error
+SELECT * FROM servicenow_choices('sn', 'incident', 'state');
+----
+<REGEX>:.*may not read sys_choice, where the choice lists are.*
