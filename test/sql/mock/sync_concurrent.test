@@ -30,7 +30,7 @@ concurrentloop i 0 3
 statement maybe
 CALL servicenow_sync('sn', 'incident', target := 'lake.main.race', fields := ['number'], deletes := 'none');
 ----
-<REGEX>:.*(another run on lake\.main\.race is in progress|onflict|PRIMARY KEY|exists and is not a mirror).*
+<REGEX>:.*servicenow_sync: (another run on lake\.main\.race is in progress|another run claimed lake\.main\.race at the same moment; try again when it ends|lake\.main\.race exists and is not a mirror).*
 
 endloop
 

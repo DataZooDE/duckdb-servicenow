@@ -1,0 +1,76 @@
+# name: test/sql/mock/sync_reconcile_every.test
+# description: servicenow_sync's scheduled comparison: every reconcile_every (default 7 days), never with NULL, refused when negative
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+statement ok
+INSERT INTO snd.incident (short_description, correlation_id) SELECT 'every ' || i, 'sync_every' FROM range(4) t(i);
+
+statement ok
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_every', fields := ['short_description']);
+
+# the default: the last comparison is recent, so the audit is enough
+query I
+SELECT deletes_by FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_every', fields := ['short_description']);
+----
+audit
+
+# a comparison long ago: the default (7 days) compares again
+statement ok
+UPDATE lake._servicenow.sync_state SET last_reconcile = TIMESTAMPTZ '2020-01-01 00:00:00+00';
+
+query I
+SELECT deletes_by FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_every', fields := ['short_description']);
+----
+reconcile
+
+# NULL: never compared by schedule, however long ago
+statement ok
+UPDATE lake._servicenow.sync_state SET last_reconcile = TIMESTAMPTZ '2020-01-01 00:00:00+00';
+
+query I
+SELECT deletes_by FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_every', fields := ['short_description'],
+  reconcile_every := NULL);
+----
+audit
+
+# a short interval: every run compares
+query I
+SELECT deletes_by FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_every', fields := ['short_description'],
+  reconcile_every := INTERVAL 0 SECONDS);
+----
+reconcile
+
+query I
+SELECT deletes_by FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_every', fields := ['short_description'],
+  reconcile_every := INTERVAL 1 HOUR);
+----
+audit
+
+statement error
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'correlation_id=sync_every', reconcile_every := -INTERVAL 1 DAY);
+----
+<REGEX>:.*servicenow_sync: reconcile_every must not be negative; NULL never compares by schedule.*

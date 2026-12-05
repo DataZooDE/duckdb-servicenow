@@ -70,7 +70,7 @@ One result row per run: `run_id`, `target`, `mode` (`full | incremental`), `rows
 - **Comparison (`reconcile`):** a complete `sys_id`-only scan of the source with the query (every page must arrive; an incomplete scan
   deletes nothing). Ids in the target and not in the source are removed (deleted, or no longer visible: the user's decision); ids in the
   source and not in the target are fetched (`restored`). Guard: a run that would remove more than `max(5 % of the target, 100)` records is
-  refused with the numbers and `max_delete := <n>` to allow it. `auto` also compares every `reconcile_every` (default 7 days), as the
+  refused with the numbers and `max_delete := <n>` to allow it. `auto` also compares every `reconcile_every` (default 7 days, NULL never; a parameter since Phase 11), as the
   audit can miss deletes (tables without delete audit, cleanup jobs).
 - `deletes := 'none'`.
 

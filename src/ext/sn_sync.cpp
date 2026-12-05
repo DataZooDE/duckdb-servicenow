@@ -44,6 +44,13 @@ string Literal(const string &text) {
 	throw InvalidInputException("%s: %s", kSync, text);
 }
 
+//! Two runs that touch the same catalog entries or key at once: one of them loses with this.
+bool IsRaceLoss(const std::exception &e) {
+	const string what = StringUtil::Lower(e.what());
+	return what.find("write-write conflict") != string::npos || what.find("conflict on") != string::npos ||
+	       what.find("duplicate key") != string::npos;
+}
+
 struct SyncBind : public TableFunctionData {
 	string catalog, table, query, deletes = "auto";
 	string target_db, target_schema = "main", target_table, target_text;
@@ -51,6 +58,9 @@ struct SyncBind : public TableFunctionData {
 	interval_t overlap = interval_t {0, 0, 3600LL * 1000000};
 	bool full = false;
 	int64_t max_delete = -1; // -1: the guard
+	//! 'auto' compares all sys_ids this often even when the audit is readable; unset (NULL): never by schedule
+	bool reconcile_scheduled = true;
+	interval_t reconcile_every = interval_t {0, 7, 0};
 };
 
 struct SyncState : public GlobalTableFunctionState {
@@ -144,6 +154,10 @@ unique_ptr<FunctionData> SyncBindFn(ClientContext &context, TableFunctionBindInp
 	for (auto &kv : input.named_parameters) {
 		auto key = StringUtil::Lower(duckdb_compat::Str(kv.first));
 		auto &v = kv.second;
+		if (key == "reconcile_every" && v.IsNull()) {
+			bind->reconcile_scheduled = false; // NULL means never, not the default
+			continue;
+		}
 		if (v.IsNull()) {
 			continue;
 		}
@@ -163,6 +177,8 @@ unique_ptr<FunctionData> SyncBindFn(ClientContext &context, TableFunctionBindInp
 			bind->full = BooleanValue::Get(v);
 		} else if (key == "max_delete") {
 			bind->max_delete = BigIntValue::Get(v);
+		} else if (key == "reconcile_every") {
+			bind->reconcile_every = IntervalValue::Get(v); // checked when the run starts, as overlap
 		}
 	}
 	if (bind->target_text.empty()) {
@@ -377,7 +393,8 @@ void FindRemovals(Internal &sql, ClientContext &context, const SyncBind &b, cons
 				audit_cursor = server_now;
 			}
 			// the audit misses some deletes (tables without delete audit, cleanup jobs): 'auto' compares once a week anyway
-			compare = b.deletes == "auto" && (last_reconcile.IsNull() || Minus(server_now, interval_t {0, 7, 0}) > last_reconcile);
+			compare = b.deletes == "auto" && b.reconcile_scheduled &&
+			          (last_reconcile.IsNull() || Minus(server_now, b.reconcile_every) >= last_reconcile);
 		}
 	}
 	if (!compare) {
@@ -400,6 +417,9 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	if (b.overlap.months < 0 || b.overlap.days < 0 || b.overlap.micros < 0) {
 		SyncError("overlap must not be negative");
 	}
+	if (b.reconcile_every.months < 0 || b.reconcile_every.days < 0 || b.reconcile_every.micros < 0) {
+		SyncError("reconcile_every must not be negative; NULL never compares by schedule");
+	}
 	RunResult out;
 	out.run_id = NewRunId();
 	const auto creds = CredentialsOf(context, b.catalog);
@@ -409,18 +429,37 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	const string db = Quote(b.target_db), schema = Quote(b.target_schema);
 	const string target = db + "." + schema + "." + Quote(b.target_table);
 	const string meta = db + "._servicenow";
-	sql.Run("CREATE SCHEMA IF NOT EXISTS " + meta);
+	// idempotent setup: a concurrent first run may create the same entries; retry after it committed
+	auto setup = [&](const string &statement) {
+		for (int attempt = 0;; attempt++) {
+			try {
+				sql.Run(statement);
+				return;
+			} catch (InterruptException &) {
+				throw;
+			} catch (std::exception &e) {
+				if (!IsRaceLoss(e) || attempt == 20) {
+					throw;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
+			}
+		}
+	};
+	setup("CREATE SCHEMA IF NOT EXISTS " + meta);
 	const string state_columns =
 	    " (instance VARCHAR, \"user\" VARCHAR, \"table\" VARCHAR, query VARCHAR, fields VARCHAR, generation INTEGER, watermark "
 	    "TIMESTAMPTZ, audit_cursor TIMESTAMPTZ, last_reconcile TIMESTAMPTZ, running_since TIMESTAMPTZ, run_id VARCHAR)";
 	try { // a key makes two first runs collide; DuckLake has none, there the claim below decides
-		sql.Run("CREATE TABLE IF NOT EXISTS " + meta + ".sync_state (target VARCHAR PRIMARY KEY," + state_columns.substr(2));
+		setup("CREATE TABLE IF NOT EXISTS " + meta + ".sync_state (target VARCHAR PRIMARY KEY," + state_columns.substr(2));
 	} catch (InterruptException &) {
 		throw;
-	} catch (std::exception &) {
-		sql.Run("CREATE TABLE IF NOT EXISTS " + meta + ".sync_state (target VARCHAR," + state_columns.substr(2));
+	} catch (std::exception &e) {
+		if (IsRaceLoss(e)) {
+			throw; // never fall back to a table without the key because of a race
+		}
+		setup("CREATE TABLE IF NOT EXISTS " + meta + ".sync_state (target VARCHAR," + state_columns.substr(2));
 	}
-	sql.Run("CREATE TABLE IF NOT EXISTS " + meta +
+	setup("CREATE TABLE IF NOT EXISTS " + meta +
 	        ".sync_runs (run_id VARCHAR, target VARCHAR, started TIMESTAMPTZ, finished TIMESTAMPTZ, mode VARCHAR, committed BOOLEAN, "
 	        "rows_read BIGINT, inserted BIGINT, updated BIGINT, unchanged BIGINT, left_query BIGINT, deleted BIGINT, restored BIGINT, "
 	        "deletes_by VARCHAR, watermark TIMESTAMPTZ, error VARCHAR, note VARCHAR)");
@@ -494,10 +533,13 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		}
 		sql.Run("COMMIT");
 		claimed = true;
-	} catch (std::exception &) {
+	} catch (std::exception &e) {
 		try {
 			sql.Run("ROLLBACK", false);
 		} catch (...) {
+		}
+		if (dynamic_cast<InterruptException *>(&e) == nullptr && IsRaceLoss(e)) {
+			SyncError("another run claimed " + b.target_text + " at the same moment; try again when it ends");
 		}
 		throw;
 	}
@@ -731,10 +773,11 @@ void RegisterSync(ExtensionLoader &loader) {
 	duckdb_compat::AddNamedParameter(sync, "overlap", LogicalType::INTERVAL);
 	duckdb_compat::AddNamedParameter(sync, "full", LogicalType::BOOLEAN);
 	duckdb_compat::AddNamedParameter(sync, "max_delete", LogicalType::BIGINT);
+	duckdb_compat::AddNamedParameter(sync, "reconcile_every", LogicalType::INTERVAL);
 	CreateTableFunctionInfo info(Named(sync, {"catalog", "table"}));
 	FunctionDescription d;
 	d.parameter_names = {"catalog", "table"};
-	d.description = "servicenow_sync(catalog, table, target := 'db.schema.table', query, fields, deletes, overlap, full, max_delete): "
+	d.description = "servicenow_sync(catalog, table, target := 'db.schema.table', query, fields, deletes, overlap, full, max_delete, reconcile_every): "
 	                "an incremental mirror of a ServiceNow table into a table of any attached DuckDB database. Each run reads what "
 	                "changed since the last one and commits on its own; the state is kept in the target database (_servicenow).";
 	d.examples = {"CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident')"};

@@ -309,7 +309,7 @@ that several items of review 14 were not built as recorded; all findings were fi
   `unknown`, with the advice to check by the coalesce field.
 - IRE `UPDATE` is allowed: measured on the instance (A-18), a given `sys_id` updates exactly that CI; an answer with another CI or
   `INSERT` is `unknown`.
-- `reconcile_every` is fixed at 7 days, not a parameter. DuckLake as a target is not tested here (the extension is not installed).
+- `reconcile_every` was fixed at 7 days; Phase 11 made it a parameter (the user's decision, NULL = never). DuckLake as a target is not tested here (the extension is not installed).
 
 ## CI costs (2026-12-05, decided by the user)
 

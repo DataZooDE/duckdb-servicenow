@@ -260,7 +260,9 @@ SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.
   `sys_id`s of the mirror with the instance (`note` says so; reading `sys_audit_delete` makes runs cheaper). A comparison also
   removes records the user can no longer see, and fetches records missing from the mirror. A run that would remove more than
   5 % of the mirror (at least 100 records) is refused; `max_delete := <n>` allows it. Records that leave `query` (closed under
-  `active=true`) are removed. `deletes := 'audit' | 'reconcile' | 'none'` choose explicitly.
+  `active=true`) are removed. `deletes := 'audit' | 'reconcile' | 'none'` choose explicitly. Even with a readable audit,
+  `auto` compares every 7 days, because the audit misses some deletes (tables without delete audit, cleanup jobs);
+  `reconcile_every := INTERVAL 1 DAY` changes that, `reconcile_every := NULL` turns it off.
 - **Schema changes:** a field added in ServiceNow becomes a column, filled for every record in that run; a changed type stops the
   run (`full := true` loads anew); a field that is gone keeps its column. The same target only takes the same table, query and fields.
 - **State** is kept in the target database: `_servicenow.sync_state` and `_servicenow.sync_runs` (also failed runs).
