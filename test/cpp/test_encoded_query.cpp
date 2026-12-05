@@ -105,3 +105,17 @@ TEST_CASE("a condition for the whole query goes into every group", "[encoded_que
 	CHECK(AndEachGroup("a=x^^EQ", "c=1") == "a=x^^EQ^c=1"); // the value is "x^EQ"
 	CHECK(AndEachGroup("a=EQ", "c=1") == "a=EQ^c=1");
 }
+
+TEST_CASE("a copied list filter without its sort order", "[encoded_query]") {
+	// "Copy query" on a list includes how the list is sorted and grouped; that does not change which records match
+	CHECK(WithoutOrdering("") == "");
+	CHECK(WithoutOrdering("active=true") == "active=true");
+	CHECK(WithoutOrdering("active=true^ORDERBYDESCsys_updated_on") == "active=true");
+	CHECK(WithoutOrdering("ORDERBYnumber") == "");
+	CHECK(WithoutOrdering("active=true^GROUPBYpriority^ORDERBYnumber^NQcategory=network^ORDERBYDESCnumber") == "active=true^NQcategory=network");
+	CHECK(WithoutOrdering("short_description=a^^ORDERBYb") == "short_description=a^^ORDERBYb"); // in a value
+	CHECK(WithoutOrdering("a=1^RLQUERYtask_sla.task,>=1^ORDERBYx^ENDRLQUERY") == "a=1^RLQUERYtask_sla.task,>=1^ORDERBYx^ENDRLQUERY");
+	CHECK(WithoutOrdering("a=1^ ORDERBYnumber") == "a=1");
+	CHECK(WithoutOrdering("a=1^NQORDERBYx^b=2") == "a=1^NQb=2"); // the groups stay apart
+	CHECK(WithoutOrdering("a=1^NQGROUPBYx") == "a=1");
+}

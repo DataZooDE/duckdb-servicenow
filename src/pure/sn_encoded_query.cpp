@@ -125,9 +125,17 @@ std::vector<QueryField> QueryFields(const std::string &encoded) {
 	return out;
 }
 
-std::vector<std::string> QueryGroups(const std::string &encoded) {
-	std::vector<std::vector<std::string>> groups(1);
-	std::string block_end; // inside a block about other tables
+namespace {
+
+struct RawTerm {
+	std::string text;   // as written
+	bool block = false; // inside a block about other tables, or its end
+};
+
+//! The terms between single '^', as written ("^^" stays).
+std::vector<RawTerm> RawTerms(const std::string &encoded) {
+	std::vector<RawTerm> out;
+	std::string block_end;
 	size_t start = 0;
 	for (size_t i = 0; i <= encoded.size(); i++) {
 		if (i < encoded.size() && encoded[i] == '^' && i + 1 < encoded.size() && encoded[i + 1] == '^') {
@@ -137,30 +145,67 @@ std::vector<std::string> QueryGroups(const std::string &encoded) {
 		if (i < encoded.size() && encoded[i] != '^') {
 			continue;
 		}
-		auto term = encoded.substr(start, i - start); // as written
+		RawTerm t {encoded.substr(start, i - start), !block_end.empty()};
 		start = i + 1;
-		const auto text = SkipSpace(term);
-		if (!block_end.empty()) {
+		const auto text = SkipSpace(t.text);
+		if (t.block) {
 			block_end = StartsWith(text, block_end.c_str()) ? "" : block_end;
-		} else if (StartsWith(text, "NQ")) {
-			if (groups.size() > 1 || !groups[0].empty()) { // NQ before the first condition joins nothing
-				groups.emplace_back();
-			}
-			term = text.substr(2);
 		} else if (StartsWithAny(text, {"RLQUERY", "SUBQUERY"})) {
 			block_end = StartsWith(text, "R") ? "ENDRLQUERY" : "ENDSUBQUERY";
 		}
-		groups.back().push_back(term);
+		out.push_back(std::move(t));
+	}
+	return out;
+}
+
+std::string Join(const std::vector<std::string> &terms) {
+	std::string out;
+	for (size_t t = 0; t < terms.size(); t++) {
+		out += (t ? "^" : "") + terms[t];
+	}
+	return out;
+}
+
+} // namespace
+
+std::vector<std::string> QueryGroups(const std::string &encoded) {
+	std::vector<std::vector<std::string>> groups(1);
+	for (auto &t : RawTerms(encoded)) {
+		const auto text = SkipSpace(t.text);
+		if (!t.block && StartsWith(text, "NQ")) {
+			if (groups.size() > 1 || !groups[0].empty()) { // NQ before the first condition joins nothing
+				groups.emplace_back();
+			}
+			groups.back().push_back(text.substr(2));
+		} else {
+			groups.back().push_back(t.text);
+		}
 	}
 	std::vector<std::string> out;
 	for (auto &terms : groups) {
-		std::string g;
-		for (size_t t = 0; t < terms.size(); t++) {
-			g += (t ? "^" : "") + terms[t];
-		}
-		out.push_back(g);
+		out.push_back(Join(terms));
 	}
 	return out;
+}
+
+std::string WithoutOrdering(const std::string &encoded) {
+	std::vector<std::string> kept;
+	bool new_group = false; // an NQ in front of a term that goes
+	for (auto &t : RawTerms(encoded)) {
+		auto text = SkipSpace(t.text);
+		const bool nq = !t.block && StartsWith(text, "NQ");
+		if (!t.block && StartsWithAny(SkipSpace(text, nq ? 2 : 0), {"ORDERBY", "GROUPBY"})) {
+			new_group = new_group || nq;
+			continue;
+		}
+		if (new_group && !nq) {
+			kept.push_back("NQ" + text);
+		} else if (!(encoded.empty() && t.text.empty())) {
+			kept.push_back(t.text);
+		}
+		new_group = false;
+	}
+	return Join(kept);
 }
 
 std::string AndEachGroup(const std::string &encoded, const std::string &conditions) {

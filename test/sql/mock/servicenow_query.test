@@ -144,18 +144,20 @@ SELECT * FROM servicenow_query('sn', 'incident', 'activ=true');
 ----
 <REGEX>:.*servicenow_query.*activ.*active.*
 
-statement error
-SELECT * FROM servicenow_query('sn', 'incident', 'active=true^ORDERBYnumber');
+# a filter copied from a list comes with the list's order and grouping: they do not change which records match
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^GROUPBYpriority^ORDERBYDESCsys_updated_on'))
+     = (SELECT list(number ORDER BY number) FROM local WHERE active);
 ----
-<REGEX>:.*servicenow_query: ORDERBYnumber.*ORDER BY.*
+true
+
+query II
+EXPLAIN SELECT number FROM servicenow_query('sn', 'incident', 'active=true^ORDERBYDESCsys_updated_on^NQORDERBYnumber^category=network');
+----
+physical_plan	<REGEX>:.*active=true\^NQcategory=network[^\^].*
 
 statement error
-SELECT * FROM servicenow_query('sn', 'incident', 'active=true^GROUPBYpriority');
-----
-<REGEX>:.*servicenow_query: GROUPBYpriority.*servicenow_aggregate.*
-
-statement error
-SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ');
+SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ	');
 ----
 <REGEX>:.*servicenow_query: group 2 of the encoded query is empty.*
 

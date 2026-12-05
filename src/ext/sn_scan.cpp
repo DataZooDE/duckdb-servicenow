@@ -971,20 +971,11 @@ unique_ptr<FunctionData> QueryBind(ClientContext &context, TableFunctionBindInpu
 	const auto catalog = input.inputs[0].ToString();
 	auto &entry = CatalogTable(context, catalog, input.inputs[1].ToString());
 	auto schema = DescribeTable(context, catalog, duckdb_compat::Str(entry.name));
-	const auto raw = input.inputs[2].ToString();
-	for (auto &f : QueryFields(raw)) { // the scan reads in the order of sys_id; SQL sorts and groups
-		if (StringUtil::StartsWith(f.term, "ORDERBY")) {
-			throw BinderException(string(kQuery) + ": " + f.term + " in encoded_query: the records are read in the order of their sys_id. "
-			                      "Sort with ORDER BY in SQL; with LIMIT, the instance's order is used where that is safe");
-		}
-		if (StringUtil::StartsWith(f.term, "GROUPBY")) {
-			throw BinderException(string(kQuery) + ": " + f.term + " in encoded_query: group with GROUP BY in SQL, or let the instance "
-			                      "count with servicenow_aggregate('" + catalog + "', '" + schema.name + "', query := ..., group_by := [...])");
-		}
-	}
+	// "Copy query" on a list adds how the list is sorted; the scan reads in the order of sys_id, SQL sorts
+	const auto raw = WithoutOrdering(input.inputs[2].ToString());
 	const auto groups = QueryGroups(raw);
 	for (idx_t i = 0; i < groups.size() && !raw.empty(); i++) {
-		if (StringUtil::Replace(StringUtil::Replace(groups[i], " ", ""), "\n", "").empty()) { // an instance would ignore it
+		if (groups[i].find_first_not_of(" \t\r\n") == string::npos) { // an instance would ignore it
 			throw BinderException(string(kQuery) + ": group " + std::to_string(i + 1) + " of the encoded query is empty: write a condition "
 			                      "after each ^NQ, or leave the ^NQ out");
 		}

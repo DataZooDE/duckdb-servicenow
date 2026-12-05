@@ -20,6 +20,9 @@ std::vector<QueryField> QueryFields(const std::string &encoded);
 //! The parts that ^NQ joins with OR, as written. ^NQ inside a block about another table stays in its part.
 std::vector<std::string> QueryGroups(const std::string &encoded);
 
+//! Without ORDERBY, ORDERBYDESC and GROUPBY: they say how a list shows the records, not which.
+std::string WithoutOrdering(const std::string &encoded);
+
 //! `encoded` AND `conditions`: an encoded query has no brackets, so the conditions go into every group.
 std::string AndEachGroup(const std::string &encoded, const std::string &conditions);
 
