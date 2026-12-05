@@ -1,6 +1,6 @@
-# name: test/sql/mock/last_commit.test
+# name: test/sql/servicenow_last_commit.test
 # description: servicenow_last_commit(): the outcome of the last flush on this connection, with the columns of HLD section 10.1; empty until writes exist
-# group: [servicenow_mock]
+# group: [servicenow]
 
 require servicenow
 

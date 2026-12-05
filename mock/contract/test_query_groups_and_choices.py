@@ -31,7 +31,7 @@ def test_a_condition_at_the_end_belongs_to_the_last_group(client, observe):
     in_each = set(ids(client, f"{A}^sys_id>{middle}^NQ{B}^sys_id>{middle}"))
     assert in_each == {i for i in both if i > middle}
     assert at_end == set(ids(client, A)) | {i for i in ids(client, B) if i > middle}
-    observe("A-11.nq_condition_at_end_wrong_records", len(at_end - in_each))
+    observe("A-11.nq_condition_at_end_returns_wrong_records", bool(at_end - in_each))
 
 
 @pytest.mark.assumption("A-11")
