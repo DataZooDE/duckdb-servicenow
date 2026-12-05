@@ -86,7 +86,7 @@ true
 query II
 SELECT count(*) > 1, count(*) = count(DISTINCT regexp_extract(e->>'$.body', 'refresh_token=([^&]*)', 1))
 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
-WHERE e->>'$.path' = '/oauth_token.do' AND e->>'$.body' LIKE 'grant_type=refresh_token%';
+WHERE (e->>'$.path') = '/oauth_token.do' AND (e->>'$.body') LIKE 'grant_type=refresh_token%';
 ----
 true	true
 

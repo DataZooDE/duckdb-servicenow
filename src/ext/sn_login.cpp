@@ -274,6 +274,7 @@ void LoginScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 		           "; only PROVIDER oauth_authorization_code needs a login");
 	}
 	auto instance = ResolveInstance(context, creds);
+	WatchRotations(context);
 	SnClient client(context, creds);
 	const auto redirect_uri = creds.redirect_uri.empty() ? string("http://localhost:65000/") : creds.redirect_uri;
 	Redirect redirect;

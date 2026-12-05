@@ -33,6 +33,8 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 |---|---|
 | `basic` (default) | `INSTANCE`, `USERNAME`, `PASSWORD` |
 | `PROVIDER oauth_client_credentials` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, optional `OAUTH_SCOPE` |
+| `PROVIDER oauth_authorization_code` | `INSTANCE`, `CLIENT_ID`, optional `CLIENT_SECRET` (none for a public client), `REDIRECT_URI` (default `http://localhost:65000/`), `OAUTH_SCOPE`; then `CALL servicenow_login(...)` |
+| `PROVIDER oauth_jwt_bearer` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, `JWT_SUBJECT` (a `user_name`), `JWT_KEY_ID`, `PRIVATE_KEY_PATH` (absolute), optional `OAUTH_SCOPE` |
 
 - **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`).
 - **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. See
@@ -44,6 +46,27 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 - **Rights the user needs:** read access to the tables you query, and to `sys_db_object` and `sys_dictionary`, where the
   column types come from; on recent releases also the roles `snc_platform_rest_api_access` (Table API) and, for a
   password login that is not a "Machine" user, `snc_basic_auth_api_access`. Without the latter, a correct password gets a 401.
+
+**Sign in as yourself** (`oauth_authorization_code`): register an OAuth application on the instance with the redirect URI
+`http://localhost:65000/` (exactly, with the slash), then sign in once in the browser that `servicenow_login` opens:
+
+```sql
+CREATE PERSISTENT SECRET me (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE 'acme', CLIENT_ID '...');
+CALL servicenow_login('me');               -- secret | instance | persisted | stored_in | url
+```
+
+The refresh token is stored in the secret, so later sessions need no login until it expires or is revoked; then every
+query says `CALL servicenow_login('me')`. Without a browser on this machine, `servicenow_login('me', open_browser := false)`
+returns the URL; open it anywhere and finish with `servicenow_login('me', redirect_url := '<the address the browser ended
+on>')`. The login waits `servicenow_login_timeout` seconds (300) and stops on Ctrl-C.
+**DuckDB stores persistent secrets unencrypted** in `~/.duckdb/stored_secrets`; where that matters, use a temporary
+`CREATE SECRET` and log in per session. Run one process at a time with a persistent secret whose refresh tokens rotate:
+each refresh replaces the stored token.
+
+**A service account with a key** (`oauth_jwt_bearer`): DuckDB signs a short JWT (RS256) with `PRIVATE_KEY_PATH` for every
+token; the instance checks it against the certificate in a JWT verifier map (`JWT_KEY_ID`) and issues a token for the user
+`JWT_SUBJECT`. The key file is read through DuckDB's file system (`enable_external_access` applies), checked at
+`CREATE SECRET`, and never stored in the secret; an encrypted key is refused (`openssl pkey -in key.pem -out plain.pem`).
 
 ```sql
 SELECT * FROM servicenow_ping('acme_login');

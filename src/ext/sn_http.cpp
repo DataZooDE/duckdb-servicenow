@@ -86,7 +86,7 @@ struct PersistRotations : public ClientContextState {
 		}
 		for (auto &r : mine) {
 			try {
-				PersistLogin(context, r.secret_name, r.refresh_token, r.login_id);
+				PersistLogin(context, r.secret_name, r.refresh_token, r.login_id, true);
 			} catch (std::exception &e) {
 				// never fails the query: this process keeps the new token; another process may need a new login
 				Printer::Print("servicenow: could not store the new refresh token in secret '" + r.secret_name + "' (" +
@@ -714,7 +714,7 @@ SnClient::Token SnClient::FetchToken(const Credentials &live) {
 					std::lock_guard<std::mutex> guard(token_mutex);
 					refresh_state[key] = next;
 					rotations.push_back({context.db.get(), live.secret_name, live.login_id, next});
-					context.registered_state->GetOrCreate<PersistRotations>("servicenow_persist_rotations");
+					WatchRotations(context); // in time for the next statement if not already watched
 				}
 				return {a.access_token, next, a.expires_in};
 			}
@@ -805,6 +805,10 @@ SnClient::Token SnClient::ExchangeCode(const string &code, const string &code_ve
 	LiveSecrets().Add(a.access_token);
 	LiveSecrets().Add(a.refresh_token);
 	return {a.access_token, a.refresh_token, a.expires_in};
+}
+
+void WatchRotations(ClientContext &context) {
+	context.registered_state->GetOrCreate<PersistRotations>("servicenow_persist_rotations");
 }
 
 void SeedLogin(const Credentials &creds, const string &access_token, const string &refresh_token, int64_t expires_in) {

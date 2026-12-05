@@ -727,6 +727,9 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 	}
 	// One round trip: the instance answers and the credentials work. A secret that waits for servicenow_login attaches
 	// without it: the login may come after ATTACH.
+	if (config.creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE) {
+		WatchRotations(context);
+	}
 	if (config.creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE && config.creds.login_id.empty()) {
 		return make_uniq<SnCatalog>(db, std::move(config));
 	}

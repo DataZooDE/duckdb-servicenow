@@ -136,6 +136,10 @@ private:
 	string last_token;
 };
 
+//! Makes sure refresh tokens that rotate in this context's queries are written back when each statement ends. Call it
+//! before the statements that may refresh (ATTACH, servicenow_login): DuckDB 2.0 runs only the hooks a statement started with.
+void WatchRotations(ClientContext &context);
+
 //! After servicenow_login: the tokens of the new login, so every client of this process uses them at once.
 void SeedLogin(const Credentials &creds, const string &access_token, const string &refresh_token, int64_t expires_in);
 

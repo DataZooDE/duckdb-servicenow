@@ -143,9 +143,13 @@ static unique_ptr<BaseSecret> CreateAuthorizationCode(ClientContext &, CreateSec
 	return std::move(result);
 }
 
-string PersistLogin(ClientContext &context, const string &secret_name, const string &refresh_token, const string &login_id) {
+string PersistLogin(ClientContext &context, const string &secret_name, const string &refresh_token, const string &login_id,
+                    bool statement_ended) {
 	auto &manager = SecretManager::Get(context);
-	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	// in a statement (servicenow_login): its transaction. After a statement ended (rotations are written back then): the
+	// database's system transaction, as a write under the finished one would never become visible.
+	auto transaction = statement_ended ? CatalogTransaction::GetSystemTransaction(*context.db)
+	                                   : CatalogTransaction::GetSystemCatalogTransaction(context);
 	auto entry = manager.GetSecretByName(transaction, secret_name);
 	if (!entry || !entry->secret || entry->secret->GetType() != SECRET_TYPE) {
 		throw InvalidInputException("servicenow: no secret named '" + secret_name + "' of TYPE servicenow");

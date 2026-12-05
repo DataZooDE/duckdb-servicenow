@@ -20,6 +20,9 @@ def main() -> int:
     mock = os.environ["SERVICENOW_MOCK_URL"]
     text = (ROOT / "README.md").read_text()
     blocks = re.findall(r"^```sql\n(.*?)^```", text, re.S | re.M)
+    # a login needs a browser: test/sql/mock/auth_code.test runs the same calls with a stand-in browser
+    interactive = [b for b in blocks if "servicenow_login(" in b]
+    blocks = [b for b in blocks if b not in interactive]
     if "duckdb -unsigned" not in text or not blocks or not re.match(r"LOAD '([^']+)';", blocks[0]):
         print("FAIL: the README must say how to start DuckDB (-unsigned), and its first SQL must LOAD the extension")
         return 1
@@ -43,7 +46,8 @@ def main() -> int:
             if err := session(parts, db):
                 print(f"FAIL: README.md, {name}\n{err}")
                 return 1
-    print(f"README.md: {len(blocks)} SQL blocks ran as one session, and the nightly ones again in a new one")
+    print(f"README.md: {len(blocks)} SQL blocks ran as one session, and the nightly ones again in a new one "
+          f"({len(interactive)} with servicenow_login left to auth_code.test)")
     return 0
 
 
