@@ -118,6 +118,51 @@ static unique_ptr<BaseSecret> CreateJwtBearer(ClientContext &context, CreateSecr
 	return std::move(result);
 }
 
+static unique_ptr<BaseSecret> CreateAuthorizationCode(ClientContext &, CreateSecretInput &input) {
+	Require(input, "client_id", "CLIENT_ID");
+	auto redirect = Opt(input, "redirect_uri");
+	if (redirect.empty()) {
+		redirect = "http://localhost:65000/";
+	}
+	try {
+		ParseRedirect(redirect);
+	} catch (std::invalid_argument &e) {
+		throw InvalidInputException(string("servicenow: ") + e.what());
+	}
+	auto result = NewSecret(input);
+	for (auto key : {"client_id", "client_secret", "oauth_scope"}) {
+		auto v = Opt(input, key);
+		if (!v.empty()) {
+			result->secret_map[key] = Value(v);
+		}
+	}
+	result->secret_map["redirect_uri"] = Value(redirect);
+	result->redact_keys.insert("client_secret");
+	result->redact_keys.insert("refresh_token");
+	result->redact_keys.insert("login_id");
+	return std::move(result);
+}
+
+string PersistLogin(ClientContext &context, const string &secret_name, const string &refresh_token, const string &login_id) {
+	auto &manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	auto entry = manager.GetSecretByName(transaction, secret_name);
+	if (!entry || !entry->secret || entry->secret->GetType() != SECRET_TYPE) {
+		throw InvalidInputException("servicenow: no secret named '" + secret_name + "' of TYPE servicenow");
+	}
+	auto &kv = dynamic_cast<const KeyValueSecret &>(*entry->secret);
+	auto updated = make_uniq<KeyValueSecret>(kv);
+	updated->secret_map["refresh_token"] = Value(refresh_token);
+	updated->secret_map["login_id"] = Value(login_id);
+	updated->redact_keys.insert("refresh_token");
+	updated->redact_keys.insert("login_id");
+	// the same storage and persistence: a temporary secret never lands on disk, a persistent one stays there
+	const auto persist = entry->persist_type;
+	const string storage = entry->storage_mode;
+	manager.RegisterSecret(transaction, std::move(updated), OnCreateConflict::REPLACE_ON_CONFLICT, persist, storage);
+	return storage;
+}
+
 void RegisterSecrets(ExtensionLoader &loader) {
 	SecretType type;
 	type.name = SECRET_TYPE;
@@ -144,6 +189,12 @@ void RegisterSecrets(ExtensionLoader &loader) {
 		jwt.named_parameters[key] = LogicalType::VARCHAR;
 	}
 	loader.RegisterFunction(jwt);
+
+	CreateSecretFunction code = {SECRET_TYPE, "oauth_authorization_code", CreateAuthorizationCode, {}};
+	for (auto key : {"instance", "client_id", "client_secret", "oauth_scope", "redirect_uri"}) {
+		code.named_parameters[key] = LogicalType::VARCHAR;
+	}
+	loader.RegisterFunction(code);
 }
 
 static void PageSizeIsPositive(ClientContext &, SetScope, Value &v) {
@@ -181,6 +232,13 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "How often a request is repeated after 429, 502, 503 or 504, and a read after a dropped connection; at COMMIT, how "
 	                          "often a change that ServiceNow did not run is sent again.", LogicalType::INTEGER,
 	                          Value::INTEGER(5));
+	config.AddExtensionOption("servicenow_login_browser_command",
+	                          "servicenow_login: a program that opens the authorization URL (its only argument) instead of the default "
+	                          "browser. Empty: the default browser.",
+	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption("servicenow_login_timeout",
+	                          "servicenow_login: seconds to wait for the browser's redirect.", LogicalType::INTEGER,
+	                          Value::INTEGER(300));
 	config.AddExtensionOption("servicenow_ca_cert_file",
 	                          "CA bundle for TLS verification (default: SSL_CERT_FILE, else the system store).",
 	                          LogicalType::VARCHAR, Value(""));

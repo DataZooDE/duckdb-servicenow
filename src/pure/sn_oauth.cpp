@@ -10,6 +10,7 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -272,6 +273,76 @@ std::string SecretRegistry::Redact(std::string text) const {
 size_t SecretRegistry::Size() const {
 	std::lock_guard<std::mutex> guard(mutex);
 	return counts.size();
+}
+
+Redirect ParseRedirect(const std::string &uri) {
+	auto bad = [&]() {
+		return std::invalid_argument("REDIRECT_URI must be an http://localhost or http://127.0.0.1 address with a port (got '" + uri +
+		                             "')");
+	};
+	const std::string scheme = "http://";
+	if (uri.compare(0, scheme.size(), scheme) != 0 || uri.find_first_of("?#") != std::string::npos) {
+		throw bad();
+	}
+	auto rest = uri.substr(scheme.size());
+	auto slash = rest.find('/');
+	auto authority = rest.substr(0, slash);
+	Redirect r;
+	r.path = slash == std::string::npos ? "/" : rest.substr(slash);
+	auto colon = authority.rfind(':');
+	if (colon == std::string::npos) {
+		throw bad();
+	}
+	r.host = authority.substr(0, colon);
+	auto port = authority.substr(colon + 1);
+	if ((r.host != "localhost" && r.host != "127.0.0.1") || port.empty() || port.size() > 5 ||
+	    port.find_first_not_of("0123456789") != std::string::npos) {
+		throw bad();
+	}
+	r.port = std::stoi(port);
+	if (r.port < 1 || r.port > 65535) {
+		throw bad();
+	}
+	return r;
+}
+
+std::map<std::string, std::string> RedirectParams(const std::string &url) {
+	std::map<std::string, std::string> out;
+	auto q = url.find('?');
+	if (q == std::string::npos) {
+		return out;
+	}
+	auto query = url.substr(q + 1);
+	query = query.substr(0, query.find('#'));
+	auto decode = [](const std::string &s) {
+		std::string d;
+		for (size_t i = 0; i < s.size(); i++) {
+			if (s[i] == '+') {
+				d += ' ';
+			} else if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+			           std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+				d += static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16));
+				i += 2;
+			} else {
+				d += s[i];
+			}
+		}
+		return d;
+	};
+	size_t start = 0;
+	while (start <= query.size()) {
+		auto end = query.find('&', start);
+		auto pair = query.substr(start, end == std::string::npos ? std::string::npos : end - start);
+		if (!pair.empty()) {
+			auto eq = pair.find('=');
+			out[decode(pair.substr(0, eq))] = eq == std::string::npos ? std::string() : decode(pair.substr(eq + 1));
+		}
+		if (end == std::string::npos) {
+			break;
+		}
+		start = end + 1;
+	}
+	return out;
 }
 
 SecretRegistry &LiveSecrets() {

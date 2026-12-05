@@ -1,5 +1,8 @@
 #include "sn_http.hpp"
 #include "sn_oauth.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/printer.hpp"
+#include "duckdb/main/client_context_state.hpp"
 
 #include "duckdb_compat.hpp"
 #include "sn_proxy.hpp"
@@ -46,6 +49,52 @@ struct CachedToken {
 std::mutex token_mutex;
 std::unordered_map<string, CachedToken> token_cache;
 std::unordered_set<string> token_requests; // credentials a token is being fetched for
+std::unordered_map<string, string> refresh_state; // login identity -> the live refresh token (authorization code)
+
+//! A refresh token that rotated during a query: written into its secret when the statement ends, never from a scan thread.
+struct Rotation {
+	DatabaseInstance *db;
+	string secret_name, login_id, refresh_token;
+};
+std::vector<Rotation> rotations; // under token_mutex
+
+string SqlText(const string &name) {
+	string out = "'";
+	for (char c : name) {
+		out += c == '\'' ? string("''") : string(1, c);
+	}
+	return out + "'";
+}
+
+string LoginAdvice(const string &secret_name) {
+	return "CALL servicenow_login(" + SqlText(secret_name) + ")";
+}
+
+struct PersistRotations : public ClientContextState {
+	void QueryEnd(ClientContext &context) override {
+		vector<Rotation> mine;
+		{
+			std::lock_guard<std::mutex> guard(token_mutex);
+			for (auto it = rotations.begin(); it != rotations.end();) {
+				if (it->db == context.db.get()) {
+					mine.push_back(*it);
+					it = rotations.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
+		for (auto &r : mine) {
+			try {
+				PersistLogin(context, r.secret_name, r.refresh_token, r.login_id);
+			} catch (std::exception &e) {
+				// never fails the query: this process keeps the new token; another process may need a new login
+				Printer::Print("servicenow: could not store the new refresh token in secret '" + r.secret_name + "' (" +
+				               ErrorData(e).RawMessage() + "); this process keeps using it");
+			}
+		}
+	}
+};
 
 //! The login identity a token belongs to (docs/design/phase-11-logins.md §2.1): two users of one OAuth app never share one.
 string TokenKey(ClientContext &context, const Credentials &c) {
@@ -620,9 +669,66 @@ string SnClient::Advice(int status) const {
 	}
 }
 
-SnClient::Token SnClient::FetchToken() {
+SnClient::Token SnClient::FetchToken(const Credentials &live) {
 	const string form_type = "application/x-www-form-urlencoded";
 	QueryParams form;
+	if (live.kind == AuthKind::OAUTH_AUTHORIZATION_CODE) {
+		const auto key = TokenKey(context, live);
+		string refresh;
+		{
+			std::lock_guard<std::mutex> guard(token_mutex);
+			auto it = refresh_state.find(key);
+			refresh = it != refresh_state.end() ? it->second : live.refresh_token;
+		}
+		auto stored = [&]() { // another process may have rotated it and stored the new one
+			auto again = ResolveCredentials(context, live.secret_name);
+			return again.login_id == live.login_id ? again.refresh_token : string();
+		};
+		for (int attempt = 0;; attempt++) {
+			form = {{"grant_type", "refresh_token"}, {"client_id", live.client_id}};
+			if (!live.client_secret.empty()) {
+				form.emplace_back("client_secret", live.client_secret);
+			}
+			form.emplace_back("refresh_token", refresh);
+			HttpResponse r;
+			try {
+				// never resent: the instance may already have rotated it, and the old one would be dead
+				r = Exchange("POST", "/oauth_token.do", QueryString(form), form_type, "", Repeat::NEVER);
+			} catch (IOException &) {
+				auto other = stored();
+				if (attempt == 0 && !other.empty() && other != refresh) {
+					refresh = other;
+					continue;
+				}
+				throw IOException("servicenow: the answer to the refresh of secret " + SqlText(live.secret_name) +
+				                  " was lost, so its refresh token may be used up: " + LoginAdvice(live.secret_name));
+			}
+			if (r.status >= 200 && r.status < 300) {
+				auto a = ParseTokenAnswer(r.body);
+				if (a.access_token.empty()) {
+					throw IOException("ServiceNow's answer to the refresh of secret " + SqlText(live.secret_name) + " has no access_token");
+				}
+				const auto next = a.refresh_token.empty() ? refresh : a.refresh_token; // none: the old one stays
+				LiveSecrets().Add(next);
+				if (next != refresh) {
+					std::lock_guard<std::mutex> guard(token_mutex);
+					refresh_state[key] = next;
+					rotations.push_back({context.db.get(), live.secret_name, live.login_id, next});
+					context.registered_state->GetOrCreate<PersistRotations>("servicenow_persist_rotations");
+				}
+				return {a.access_token, next, a.expires_in};
+			}
+			if (OAuthErrorCode(r.body) == "invalid_grant" && attempt == 0) {
+				auto other = stored();
+				if (!other.empty() && other != refresh) {
+					refresh = other;
+					continue;
+				}
+			}
+			throw IOException("servicenow: the login of secret " + SqlText(live.secret_name) + " expired or was revoked (" +
+			                  DescribeOAuthError(r.body) + "): " + LoginAdvice(live.secret_name));
+		}
+	}
 	if (creds.kind == AuthKind::OAUTH_JWT_BEARER) {
 		const auto pem = ReadCredentialFile(context, "PRIVATE_KEY_PATH", creds.private_key_path);
 		for (int attempt = 0;; attempt++) {
@@ -660,9 +766,9 @@ SnClient::Token SnClient::FetchToken() {
 			return {a.access_token, string(), a.expires_in};
 		}
 	}
-	form = {{"grant_type", "client_credentials"}, {"client_id", creds.client_id}, {"client_secret", creds.client_secret}};
-	if (!creds.oauth_scope.empty()) {
-		form.emplace_back("scope", creds.oauth_scope);
+	form = {{"grant_type", "client_credentials"}, {"client_id", live.client_id}, {"client_secret", live.client_secret}};
+	if (!live.oauth_scope.empty()) {
+		form.emplace_back("scope", live.oauth_scope);
 	}
 	auto r = Exchange("POST", "/oauth_token.do", QueryString(form), form_type, "", Repeat::SAFE);
 	if (r.status < 200 || r.status >= 300) {
@@ -676,11 +782,49 @@ SnClient::Token SnClient::FetchToken() {
 	return {a.access_token, string(), a.expires_in};
 }
 
+SnClient::Token SnClient::ExchangeCode(const string &code, const string &code_verifier, const string &redirect_uri) {
+	LiveSecrets().Add(code);
+	LiveSecrets().Add(code_verifier);
+	QueryParams form = {{"grant_type", "authorization_code"}, {"code", code}, {"redirect_uri", redirect_uri},
+	                    {"client_id", creds.client_id}, {"code_verifier", code_verifier}};
+	if (!creds.client_secret.empty()) {
+		form.emplace_back("client_secret", creds.client_secret);
+	}
+	// an authorization code works once: never resent
+	auto r = Exchange("POST", "/oauth_token.do", QueryString(form), "application/x-www-form-urlencoded", "", Repeat::NEVER);
+	if (r.status < 200 || r.status >= 300) {
+		throw IOException("servicenow_login: the instance refused the login of secret " + SqlText(creds.secret_name) + " (" +
+		                  DescribeOAuthError(r.body) + ")");
+	}
+	auto a = ParseTokenAnswer(r.body);
+	if (a.access_token.empty() || a.refresh_token.empty()) {
+		throw IOException("servicenow_login: the instance's answer for secret " + SqlText(creds.secret_name) +
+		                  " has no " + (a.access_token.empty() ? "access_token" : "refresh_token") +
+		                  "; check that the OAuth application issues refresh tokens");
+	}
+	LiveSecrets().Add(a.access_token);
+	LiveSecrets().Add(a.refresh_token);
+	return {a.access_token, a.refresh_token, a.expires_in};
+}
+
+void SeedLogin(const Credentials &creds, const string &access_token, const string &refresh_token, int64_t expires_in) {
+	const auto key = LoginIdentity({"authorization_code", creds.instance, creds.client_id, creds.login_id, creds.oauth_scope});
+	std::lock_guard<std::mutex> guard(token_mutex);
+	refresh_state[key] = refresh_token;
+	token_cache[key] = {access_token,
+	                    std::chrono::steady_clock::now() + std::chrono::seconds(expires_in > 120 ? expires_in - 60 : expires_in / 2)};
+}
+
 string SnClient::AuthorizationHeader(bool force_refresh) {
 	if (creds.kind == AuthKind::BASIC) {
 		return "Basic " + duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password);
 	}
-	auto key = TokenKey(context, creds);
+	// the secret as it is now: a login may have happened after ATTACH copied the credentials
+	const Credentials live = creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE ? ResolveCredentials(context, creds.secret_name) : creds;
+	if (live.kind == AuthKind::OAUTH_AUTHORIZATION_CODE && live.login_id.empty()) {
+		throw InvalidInputException("servicenow: secret " + SqlText(live.secret_name) + " has no login yet: " + LoginAdvice(live.secret_name));
+	}
+	auto key = TokenKey(context, live);
 	const auto rejected = force_refresh ? last_token : string();
 	while (true) { // one stream fetches a token, the others wait for it
 		{
@@ -707,7 +851,7 @@ string SnClient::AuthorizationHeader(bool force_refresh) {
 			token_requests.erase(key);
 		}
 	} finished {key};
-	auto token = FetchToken();
+	auto token = FetchToken(live);
 	LiveSecrets().Add(token.access_token);
 	last_token = token.access_token;
 	const auto expires_in = token.expires_in;

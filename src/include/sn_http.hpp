@@ -113,7 +113,13 @@ private:
 		string refresh_token;
 		int64_t expires_in;
 	};
-	Token FetchToken();
+	Token FetchToken(const Credentials &live);
+
+public:
+	//! servicenow_login: the authorization code for tokens; once, never resent.
+	Token ExchangeCode(const string &code, const string &code_verifier, const string &redirect_uri);
+
+private:
 
 	ClientContext &context;
 	Credentials creds;
@@ -129,6 +135,9 @@ private:
 	string ca_file;
 	string last_token;
 };
+
+//! After servicenow_login: the tokens of the new login, so every client of this process uses them at once.
+void SeedLogin(const Credentials &creds, const string &access_token, const string &refresh_token, int64_t expires_in);
 
 //! HTTP 403.
 class ForbiddenException : public IOException {

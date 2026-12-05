@@ -1,0 +1,201 @@
+# name: test/sql/mock/auth_code.test
+# description: PROVIDER oauth_authorization_code: servicenow_login (browser, or a pasted redirect), refresh tokens that rotate, errors per stage
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+require-env SERVICENOW_TEST_LOGIN_PORT
+
+require-env SERVICENOW_TEST_BROWSER
+
+require-env SERVICENOW_TEST_BROWSER_TAMPER
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config',
+  '{"redirects": {"mock-public": "http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback"}}');
+
+statement ok
+CREATE SECRET sa (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-public',
+  REDIRECT_URI 'http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback');
+
+statement ok
+ATTACH '' AS sa (TYPE servicenow, SECRET sa);
+
+# before the login: the advice is the call to make
+statement error
+SELECT count(*) FROM sa.incident;
+----
+<REGEX>:.*secret 'sa' has no login yet: CALL servicenow_login\('sa'\).*
+
+statement ok
+SET servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
+
+query III
+SELECT secret, persisted, stored_in FROM servicenow_login('sa');
+----
+sa	true	memory
+
+# the catalog attached before the login uses it at once
+query I
+SELECT count(*) > 0 FROM sa.incident;
+----
+true
+
+# the refresh token is in the secret, redacted
+query II
+SELECT secret_string LIKE '%refresh_token=redacted%', secret_string LIKE '%login_id=redacted%' FROM duckdb_secrets() WHERE name = 'sa';
+----
+true	true
+
+# short-lived access tokens (from here on): every request refreshes, with a refresh token that rotates every time
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"token_ttl": 1}');
+
+query I
+SELECT persisted FROM servicenow_login('sa');
+----
+true
+
+statement ok
+CALL servicenow_refresh_metadata('sa');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) > 0 FROM sa.problem;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM sa.change_request;
+----
+true
+
+# refreshed, and each refresh token used once
+query II
+SELECT count(*) > 1, count(*) = count(DISTINCT regexp_extract(e->>'$.body', 'refresh_token=([^&]*)', 1))
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/oauth_token.do' AND e->>'$.body' LIKE 'grant_type=refresh_token%';
+----
+true	true
+
+# --- revoked on the instance: the advice, never a resent token
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"revoke_refresh": true}');
+
+statement ok
+CALL servicenow_refresh_metadata('sa');
+
+statement error
+SELECT count(*) FROM sa.sys_user;
+----
+<REGEX>:.*the login of secret 'sa' expired or was revoked \(invalid_grant: Invalid refresh token\): CALL servicenow_login\('sa'\).*
+
+# a new login and it works again
+query I
+SELECT persisted FROM servicenow_login('sa');
+----
+true
+
+query I
+SELECT count(*) > 0 FROM sa.sys_user;
+----
+true
+
+# --- without a browser: the URL, then the address the browser ended on
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"token_ttl": 1800}');
+
+statement ok
+SET VARIABLE auth_url = (SELECT url FROM servicenow_login('sa', open_browser := false));
+
+query I
+SELECT getvariable('auth_url') LIKE '${SERVICENOW_MOCK_URL}/oauth_auth.do?response_type=code&client_id=mock-public&%code_challenge_method=S256%';
+----
+true
+
+statement ok
+SET VARIABLE back = servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/follow?url=' || url_encode(getvariable('auth_url')));
+
+query II
+SELECT secret, persisted FROM servicenow_login('sa', redirect_url := getvariable('back'));
+----
+sa	true
+
+# the same redirect again: the pending login is used up
+statement error
+SELECT * FROM servicenow_login('sa', redirect_url := getvariable('back'));
+----
+<REGEX>:.*servicenow_login: no login of secret 'sa' is waiting for a redirect; run servicenow_login\('sa', open_browser := false\) first.*
+
+# a redirect that belongs to another login
+statement ok
+SET VARIABLE auth_url = (SELECT url FROM servicenow_login('sa', open_browser := false));
+
+statement error
+SELECT * FROM servicenow_login('sa', redirect_url := 'http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback?code=abc&state=forged');
+----
+<REGEX>:.*servicenow_login: the redirect does not belong to the login of secret 'sa' \(its state differs\); start again with servicenow_login\('sa'\).*
+
+# --- refusals
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"deny_consent": true}');
+
+statement error
+SELECT * FROM servicenow_login('sa');
+----
+<REGEX>:.*servicenow_login: the instance refused the login of secret 'sa' \(access_denied: The user denied access\).*
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"deny_consent": false}');
+
+# a redirect with a forged state is ignored; the login runs into its time limit
+statement ok
+SET servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER_TAMPER}';
+
+statement ok
+SET servicenow_login_timeout = 3;
+
+statement error
+SELECT * FROM servicenow_login('sa');
+----
+<REGEX>:.*servicenow_login: no redirect reached http://localhost:\d+/callback within 3 seconds.*
+
+statement ok
+SET servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
+
+# a port in use: say so, never another port
+statement ok
+CREATE SECRET sa_busy (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-public',
+  REDIRECT_URI replace('${SERVICENOW_MOCK_URL}', '127.0.0.1', 'localhost') || '/callback');
+
+statement error
+SELECT * FROM servicenow_login('sa_busy');
+----
+<REGEX>:.*servicenow_login: cannot listen on http://localhost:\d+/callback \(the port is in use\); free it, or register another redirect URI with the OAuth application and set REDIRECT_URI.*
+
+statement error
+CREATE SECRET sa_bad (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-public',
+  REDIRECT_URI 'https://example.com/callback');
+----
+<REGEX>:.*servicenow: REDIRECT_URI must be an http://localhost or http://127\.0\.0\.1 address with a port \(got 'https://example\.com/callback'\).*
+
+# only this provider needs a login
+statement ok
+CREATE SECRET sb (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement error
+SELECT * FROM servicenow_login('sb');
+----
+<REGEX>:.*servicenow_login: secret 'sb' uses PROVIDER basic; only PROVIDER oauth_authorization_code needs a login.*

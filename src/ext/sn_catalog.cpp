@@ -725,7 +725,11 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 		throw BinderException("ALLOW_DELETE true needs a writable ATTACH: ATTACH '' AS " + name + " (TYPE servicenow, SECRET " + secret +
 		                      ", READ_ONLY false, ALLOW_DELETE true)");
 	}
-	// One round trip: the instance answers and the credentials work.
+	// One round trip: the instance answers and the credentials work. A secret that waits for servicenow_login attaches
+	// without it: the login may come after ATTACH.
+	if (config.creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE && config.creds.login_id.empty()) {
+		return make_uniq<SnCatalog>(db, std::move(config));
+	}
 	SnClient client(context, config.creds);
 	client.Get(TablePath("sys_db_object"), {{"sysparm_limit", "1"},
 	                                       {"sysparm_fields", "sys_id"},

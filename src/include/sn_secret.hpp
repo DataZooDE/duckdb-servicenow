@@ -31,6 +31,10 @@ struct Credentials {
 //! Throws InvalidInputException naming the option.
 string ReadCredentialFile(ClientContext &context, const string &option, const string &path);
 
+//! Writes a login into its secret through the secret manager, with the secret's own storage (memory or disk). Returns the
+//! storage ("memory", "local_file"). Throws when the secret is gone or cannot be written.
+string PersistLogin(ClientContext &context, const string &secret_name, const string &refresh_token, const string &login_id);
+
 void RegisterSecrets(ExtensionLoader &loader);
 void RegisterSettings(ExtensionLoader &loader);
 

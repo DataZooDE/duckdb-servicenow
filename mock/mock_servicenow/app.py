@@ -717,6 +717,8 @@ def create_app() -> Flask:
                 setattr(ctl, k, float(v))
             if k in ("deny_consent", "rotate_refresh"):
                 setattr(ctl, k, bool(v))
+            if k == "revoke_refresh" and v:
+                ctl.refresh.clear()
             if k == "login_as":
                 ctl.login_as = str(v)
             if k == "jwt_clients":
@@ -728,6 +730,15 @@ def create_app() -> Flask:
             if k == "public_clients":
                 ctl.public_clients.update(v)
         return jsonify({"ok": True})
+
+    @app.get("/__mock/follow")
+    def mock_follow() -> Response:
+        """Where an authorization URL redirects to (the browser step of a headless login), as text."""
+        from urllib.parse import urlsplit
+        target = urlsplit(request.args.get("url", ""))
+        with app.test_request_context(target.path, query_string=target.query):
+            resp = oauth_auth()
+        return Response(resp.headers.get("Location", ""), mimetype="text/plain")
 
     @app.post("/__mock/rules")
     def mock_rules() -> Response:

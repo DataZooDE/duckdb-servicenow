@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -62,6 +63,18 @@ private:
 	std::deque<std::string> forms; // every form of every secret, newest last
 	std::deque<size_t> counts;     // forms per secret, to drop whole secrets
 };
+
+//! A redirect URI the extension can listen on: http, localhost or 127.0.0.1, an explicit port, a path without a query.
+struct Redirect {
+	std::string host;
+	int port = 0;
+	std::string path;
+};
+//! Throws std::invalid_argument.
+Redirect ParseRedirect(const std::string &uri);
+
+//! The decoded query parameters of a URL (a redirect a browser ended on).
+std::map<std::string, std::string> RedirectParams(const std::string &url);
 
 //! The registry of this process.
 SecretRegistry &LiveSecrets();

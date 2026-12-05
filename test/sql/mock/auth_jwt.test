@@ -123,7 +123,7 @@ statement error
 CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
   JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key', PASSWORD 'x');
 ----
-<REGEX>:.*Unknown parameter "password" for secret type "servicenow" with provider "oauth_jwt_bearer".*
+<REGEX>:.*Unknown parameter ["']password["'] for secret type ["']servicenow["'] with provider ["']oauth_jwt_bearer["'].*
 
 # DuckDB's file access rules apply to the key
 statement ok

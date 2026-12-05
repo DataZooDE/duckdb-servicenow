@@ -176,3 +176,25 @@ TEST_CASE("redaction registry: raw, URL-encoded and JSON-escaped forms, bounded"
 	REQUIRE(reg.Size() <= 4);
 	REQUIRE(reg.Redact("x secret-number-9 y") == "x *** y"); // the newest stay
 }
+
+TEST_CASE("redirect URIs: loopback http with a port only", "[oauth]") {
+	auto r = ParseRedirect("http://localhost:65000/");
+	REQUIRE(r.host == "localhost");
+	REQUIRE(r.port == 65000);
+	REQUIRE(r.path == "/");
+	REQUIRE(ParseRedirect("http://127.0.0.1:8080/callback").path == "/callback");
+	REQUIRE(ParseRedirect("http://localhost:8080").path == "/");
+	for (auto bad : {"https://localhost:1/", "http://example.com:80/", "http://localhost/", "http://localhost:0/", "http://localhost:99999/",
+	                 "http://localhost:80x/", "ftp://localhost:1/", "http://localhost:1/a?b=c"}) {
+		REQUIRE_THROWS_WITH(ParseRedirect(bad), ContainsSubstring("must be an http://localhost or http://127.0.0.1 address with a port"));
+	}
+}
+
+TEST_CASE("redirect parameters: the query of the address a browser ended on, decoded", "[oauth]") {
+	auto p = RedirectParams("http://localhost:65000/?code=a%2Bb&state=x%3Dy&error_description=The+user+said+no");
+	REQUIRE(p["code"] == "a+b");
+	REQUIRE(p["state"] == "x=y");
+	REQUIRE(p["error_description"] == "The user said no");
+	REQUIRE(RedirectParams("http://localhost:65000/").empty());
+	REQUIRE(RedirectParams("http://localhost:65000/?code=1#frag")["code"] == "1");
+}

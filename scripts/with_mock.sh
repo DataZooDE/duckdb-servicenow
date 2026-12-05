@@ -28,4 +28,9 @@ export SERVICENOW_TEST_KEYS="$KEYS"
 # the public key as a JSON string, to configure the mock from SQL
 SERVICENOW_TEST_JWT_PUB_JSON="$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' "$KEYS/jwt.pub")"
 export SERVICENOW_TEST_JWT_PUB_JSON
+# servicenow_login tests: a free port for the redirect listener, and stand-in browsers
+SERVICENOW_TEST_LOGIN_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+export SERVICENOW_TEST_LOGIN_PORT
+export SERVICENOW_TEST_BROWSER="$ROOT/scripts/test_browser.sh"
+export SERVICENOW_TEST_BROWSER_TAMPER="$ROOT/scripts/test_browser_tamper.sh"
 "$@"

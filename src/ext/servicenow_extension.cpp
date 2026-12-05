@@ -4,6 +4,7 @@
 #include "sn_version.hpp"
 #include "sn_functions.hpp"
 #include "sn_sync.hpp"
+#include "sn_login.hpp"
 #include "sn_secret.hpp"
 #include "sn_catalog.hpp"
 
@@ -66,6 +67,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	servicenow::RegisterAggregate(loader);
 	servicenow::RegisterFunctions(loader);
 	servicenow::RegisterSync(loader);
+	servicenow::RegisterLogin(loader);
 	servicenow::RegisterOptimizer(loader);
 
 	datazoo::RegisterBannerOption(loader);
