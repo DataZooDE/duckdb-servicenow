@@ -133,6 +133,7 @@ static unique_ptr<BaseSecret> CreateJwtBearer(ClientContext &context, CreateSecr
 		throw InvalidInputException("servicenow: PRIVATE_KEY_PATH '" + path + "': " + e.what());
 	}
 	auto result = NewSecret(input);
+	result->secret_map["private_key_sha256"] = Value(Sha256Hex(pem)); // the token identity, without reading the key per request
 	for (auto key : {"client_id", "client_secret", "oauth_scope", "jwt_subject", "jwt_key_id", "private_key_path"}) {
 		auto v = Opt(input, key);
 		if (!v.empty()) {
@@ -164,8 +165,7 @@ static unique_ptr<BaseSecret> CreateAuthorizationCode(ClientContext &context, Cr
 	}
 	result->secret_map["redirect_uri"] = Value(redirect);
 	result->redact_keys.insert("client_secret");
-	result->redact_keys.insert("refresh_token");
-	result->redact_keys.insert("login_id");
+	result->redact_keys.insert("refresh_token"); // login_id is random and names the login, it is no secret
 	AddClientCertificate(context, input, *result);
 	return std::move(result);
 }
@@ -179,6 +179,11 @@ string PersistLogin(ClientContext &context, const string &secret_name, const str
 		Connection con(*context.db);
 		con.BeginTransaction();
 		try {
+			auto current = ResolveCredentials(*con.context, secret_name);
+			if (current.kind != AuthKind::OAUTH_AUTHORIZATION_CODE || current.login_id != login_id) {
+				con.Rollback();
+				return string(); // a newer login, or the secret was replaced: never write an older login's token into it
+			}
 			auto stored = PersistLogin(*con.context, secret_name, refresh_token, login_id, false, login_user);
 			con.Commit();
 			return stored;
@@ -204,7 +209,6 @@ string PersistLogin(ClientContext &context, const string &secret_name, const str
 		updated->secret_map["login_user"] = Value(*login_user);
 	}
 	updated->redact_keys.insert("refresh_token");
-	updated->redact_keys.insert("login_id");
 	// the same storage and persistence: a temporary secret never lands on disk, a persistent one stays there
 	const auto persist = entry->persist_type;
 	const string storage = entry->storage_mode;
@@ -251,6 +255,17 @@ void RegisterSecrets(ExtensionLoader &loader) {
 	loader.RegisterFunction(code);
 }
 
+static void BrowserCommandIsGlobal(ClientContext &, SetScope scope, Value &v) {
+	if (scope != SetScope::GLOBAL) {
+		throw InvalidInputException("servicenow_login_browser_command starts a program, so it is set for the whole database only: "
+		                            "SET GLOBAL servicenow_login_browser_command = '/absolute/path'");
+	}
+	const auto path = v.IsNull() ? string() : v.ToString();
+	if (!path.empty() && path[0] != '/' && !(path.size() > 2 && path[1] == ':')) {
+		throw InvalidInputException("servicenow_login_browser_command must be an absolute path (got '" + path + "')");
+	}
+}
+
 static void PageSizeIsPositive(ClientContext &, SetScope, Value &v) {
 	if (!v.IsNull() && IntegerValue::Get(v) < 1) {
 		throw InvalidInputException("servicenow_page_size must be at least 1, got " + v.ToString());
@@ -288,8 +303,8 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          Value::INTEGER(5));
 	config.AddExtensionOption("servicenow_login_browser_command",
 	                          "servicenow_login: a program that opens the authorization URL (its only argument) instead of the default "
-	                          "browser. Empty: the default browser.",
-	                          LogicalType::VARCHAR, Value(""));
+	                          "browser; an absolute path, set with SET GLOBAL. Empty: the default browser.",
+	                          LogicalType::VARCHAR, Value(""), BrowserCommandIsGlobal);
 	config.AddExtensionOption("servicenow_login_timeout",
 	                          "servicenow_login: seconds to wait for the browser's redirect.", LogicalType::INTEGER,
 	                          Value::INTEGER(300));
@@ -353,6 +368,7 @@ Credentials ResolveCredentials(ClientContext &context, const string &secret_name
 	c.jwt_subject = Field(kv, "jwt_subject");
 	c.jwt_key_id = Field(kv, "jwt_key_id");
 	c.private_key_path = Field(kv, "private_key_path");
+	c.private_key_sha256 = Field(kv, "private_key_sha256");
 	c.redirect_uri = Field(kv, "redirect_uri");
 	c.refresh_token = Field(kv, "refresh_token");
 	c.login_id = Field(kv, "login_id");

@@ -21,6 +21,7 @@ struct Credentials {
 	string jwt_subject;
 	string jwt_key_id;
 	string private_key_path; // absolute; read through DuckDB's file system when a token is needed, never kept
+	string private_key_sha256; // of the key at CREATE SECRET: part of the token identity
 	// oauth_authorization_code
 	string redirect_uri;
 	string refresh_token; // as stored; the live one is in the token state (sn_http.cpp)
@@ -38,6 +39,8 @@ string ReadCredentialFile(ClientContext &context, const string &option, const st
 
 //! Writes a login into its secret through the secret manager, with the secret's own storage (memory or disk). Returns the
 //! storage ("memory", "local_file"). Throws when the secret is gone or cannot be written.
+//! statement_ended (a rotation written back): only if the secret still holds the login login_id; else nothing is written and
+//! the result is empty (a newer login or a replaced secret wins).
 string PersistLogin(ClientContext &context, const string &secret_name, const string &refresh_token, const string &login_id,
                     bool statement_ended = false, const string *login_user = nullptr);
 

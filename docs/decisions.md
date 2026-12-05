@@ -355,6 +355,28 @@ one persistent secret: the second re-reads the secret on `invalid_grant`, and th
 - Not built yet: the batch resend after an outer 401 waits for the measurement on the instance (§0); until then a 401 on a
   batch stays "nothing ran, not resent", as in Phase 9.
 
+**Crew review 17, phase end** (security and testing on Claude, correctness and usability on Codex). Request changes; 17
+findings, verified in the code where marked, all fixed test-first except F10:
+- F1 (verified): an ATTACH re-read a replaced secret by name and would have sent its credentials to the attached instance.
+  `CheckSameLogin`: kind, instance, client and client certificate must match, else "DETACH and ATTACH it again".
+- F3, F5 (verified): `Exchange` resent a 429 even for single-use requests; a 503 on a refresh read as an expired login; a lost
+  answer left the used refresh token in memory. Now: `Exchange` never repeats `Repeat::NEVER`; the refresh retries a 429
+  itself (it did not run), reports 5xx as "try again later", marks a lost answer's token as used and asks for a new login,
+  and never sends a used refresh token again (`TransportException` says whether anything was sent).
+- F4 (verified): httplib's listener sets `SO_REUSEPORT` by default, so another program could share the callback port; and
+  the `::1` check took a silent program for "no IPv6". Now `SO_REUSEADDR` only (`SO_EXCLUSIVEADDRUSE` on Windows) and a plain
+  TCP connect decides; end-to-end tests with both squatters.
+- F2: a rotation is written back only while the stored secret holds the same login; the newest per login, one at a time;
+  rotations of a closed database are dropped. (No test can force the race; the guard is a few lines.)
+- F6, F7: OAuth error descriptions are redacted and no JSON is built from strings; F9, F11, F12: one identity function in
+  the pure layer (seeding found no token with mTLS), the JWT key's fingerprint stored at `CREATE SECRET`, the token state
+  bounded; F14: the pasted login expires, keeps its redirect URI and gives headless advice; F16: `login_id` is no secret;
+  F13, F17: login suites under ThreadSanitizer with a parallel refresh, firmer end-to-end tests, negative base64url cases.
+- F8, decided here (the review asked the user): `servicenow_login_browser_command` starts a program, so it is set with
+  `SET GLOBAL` only (`lock_configuration` covers it), must be absolute, and nothing runs with `enable_external_access` off.
+- Open: F10, mTLS hands httplib the file paths after reading them through DuckDB's file system; a file swapped in between
+  would be presented. Passing the parsed `X509`/`EVP_PKEY` needs httplib's SSL client in place of the universal one.
+
 **DuckLake as a mirror target** (tested in the stock CLI, `scripts/stock_ducklake.sh`): HLD amendment, a run is **two** snapshots, the
 claim of the target and then everything the run changed; a failed run leaves the mirror unchanged. The officially built `ducklake`
 binary segfaults inside DuckDB's test runner (in `BindDuckLakeScan`, called from the binder the loadable `servicenow` extension carries

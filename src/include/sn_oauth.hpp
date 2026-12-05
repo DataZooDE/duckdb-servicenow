@@ -18,6 +18,16 @@ std::string Base64UrlDecode(const std::string &text);
 //! SHA-256 (hex) over length-prefixed parts: the key of a token state. Two parts can never run into each other.
 std::string LoginIdentity(const std::vector<std::string> &parts);
 
+//! What a token belongs to (docs/design/phase-11-logins.md §2.1). Secrets enter only as their SHA-256.
+struct IdentityInput {
+	std::string provider; // client_credentials | authorization_code | jwt_bearer
+	std::string instance, client_id, client_secret, scope;
+	std::string login_id;                       // authorization_code
+	std::string jwt_subject, jwt_key_id, private_key_sha256; // jwt_bearer
+	std::string client_cert_sha256;             // mTLS, any provider
+};
+std::string TokenIdentity(const IdentityInput &in);
+
 //! SHA-256 (hex) of any bytes, e.g. a key or certificate file, or a client secret.
 std::string Sha256Hex(const std::string &bytes);
 
@@ -44,6 +54,8 @@ TokenAnswer ParseTokenAnswer(const std::string &body);
 
 //! "code: description" for a known OAuth error code, "an OAuth error" for anything else; never the raw body.
 std::string DescribeOAuthError(const std::string &body);
+//! The same for a code and description that arrived as redirect parameters.
+std::string DescribeOAuthError(const std::string &code, const std::string &description);
 //! The known OAuth error code of an answer, or empty.
 std::string OAuthErrorCode(const std::string &body);
 

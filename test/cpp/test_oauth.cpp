@@ -59,6 +59,9 @@ TEST_CASE("base64url: no padding, URL alphabet, round trip", "[oauth]") {
 	for (auto s : {"", "a", "ab", "abc", "\xff\xfe\xfd\xfc", "{\"alg\":\"RS256\"}"}) {
 		REQUIRE(Base64UrlDecode(Base64Url(s)) == s);
 	}
+	REQUIRE_THROWS(Base64UrlDecode("abcde")); // a length of 1 mod 4 encodes nothing
+	REQUIRE_THROWS(Base64UrlDecode("ab+c"));  // the standard alphabet is not base64url
+	REQUIRE_THROWS(Base64UrlDecode("ab=="));  // no padding
 }
 
 TEST_CASE("login identity: SHA-256 over length-prefixed parts", "[oauth]") {
@@ -231,4 +234,52 @@ TEST_CASE("client certificates: a PEM certificate and the key that belongs to it
 	REQUIRE_THROWS_WITH(CheckClientCertificate(cert, other.private_pem), ContainsSubstring("CLIENT_KEY_PATH does not belong to CLIENT_CERT_PATH"));
 	REQUIRE_THROWS_WITH(CheckClientCertificate("junk", key.private_pem), ContainsSubstring("CLIENT_CERT_PATH is not a PEM certificate"));
 	REQUIRE_THROWS_WITH(CheckClientCertificate(cert, "junk"), ContainsSubstring("CLIENT_KEY_PATH is not a PEM private key"));
+}
+
+TEST_CASE("OAuth errors from a redirect: code and description as they come, no JSON involved", "[oauth]") {
+	REQUIRE(DescribeOAuthError("access_denied", "The user said \"no\" \\ twice\nreally") ==
+	        "access_denied: The user said \"no\" \\ twice really");
+	REQUIRE(DescribeOAuthError("access_denied\",\"error\":\"x", "") == "an OAuth error");
+	REQUIRE(DescribeOAuthError("invalid_scope", "") == "invalid_scope");
+}
+
+TEST_CASE("OAuth errors: a description that echoes a live secret is redacted", "[oauth]") {
+	LiveSecrets().Add("rt-1234567890-secret");
+	REQUIRE(DescribeOAuthError(R"({"error":"invalid_grant","error_description":"Rejected refresh_token=rt-1234567890-secret"})") ==
+	        "invalid_grant: Rejected refresh_token=***");
+	REQUIRE(DescribeOAuthError("invalid_grant", "token rt-1234567890-secret is old") == "invalid_grant: token *** is old");
+}
+
+TEST_CASE("token identity: one function for lookup and seeding; mTLS and the login matter, the refresh token does not", "[oauth]") {
+	IdentityInput code;
+	code.provider = "authorization_code";
+	code.instance = "https://acme.service-now.com";
+	code.client_id = "c";
+	code.login_id = "L1";
+	auto key = TokenIdentity(code);
+	REQUIRE(key == TokenIdentity(code));
+	auto other = code;
+	other.login_id = "L2";
+	REQUIRE(TokenIdentity(other) != key); // another login, another user maybe
+	auto mtls = code;
+	mtls.client_cert_sha256 = "ab";
+	REQUIRE(TokenIdentity(mtls) != key);
+	IdentityInput jwt;
+	jwt.provider = "jwt_bearer";
+	jwt.instance = code.instance;
+	jwt.client_id = "c";
+	jwt.jwt_subject = "svc";
+	jwt.private_key_sha256 = "k1";
+	auto jwt2 = jwt;
+	jwt2.private_key_sha256 = "k2";
+	REQUIRE(TokenIdentity(jwt) != TokenIdentity(jwt2));
+	IdentityInput cc;
+	cc.provider = "client_credentials";
+	cc.instance = code.instance;
+	cc.client_id = "c";
+	cc.client_secret = "s1";
+	auto cc2 = cc;
+	cc2.client_secret = "s2";
+	REQUIRE(TokenIdentity(cc) != TokenIdentity(cc2));
+	REQUIRE(TokenIdentity(cc).find("s1") == std::string::npos);
 }

@@ -114,6 +114,9 @@ std::string Base64Url(const std::string &bytes) {
 }
 
 std::string Base64UrlDecode(const std::string &text) {
+	if (text.size() % 4 == 1) {
+		throw std::invalid_argument("not base64url");
+	}
 	std::string out;
 	uint32_t buffer = 0;
 	int bits = 0;
@@ -144,6 +147,18 @@ std::string LoginIdentity(const std::vector<std::string> &parts) {
 		text += std::to_string(part.size()) + ":" + part;
 	}
 	return Sha256Hex(text);
+}
+
+std::string TokenIdentity(const IdentityInput &in) {
+	std::vector<std::string> parts = {in.provider, in.instance, in.client_id, in.scope, in.client_cert_sha256};
+	if (in.provider == "authorization_code") {
+		parts.push_back(in.login_id); // the login, not its refresh token: rotations keep the identity
+	} else if (in.provider == "jwt_bearer") {
+		parts.insert(parts.end(), {Sha256Hex(in.client_secret), in.jwt_subject, in.jwt_key_id, in.private_key_sha256});
+	} else {
+		parts.push_back(Sha256Hex(in.client_secret));
+	}
+	return LoginIdentity(parts);
 }
 
 void CheckPrivateKey(const std::string &private_pem) {
@@ -214,17 +229,30 @@ std::string OAuthErrorCode(const std::string &body) {
 	return std::string();
 }
 
+std::string DescribeOAuthError(const std::string &code, const std::string &description) {
+	bool known = false;
+	for (auto k : kKnownErrors) {
+		known = known || code == k;
+	}
+	if (!known) {
+		return "an OAuth error"; // an unknown code may carry anything
+	}
+	// redacted before it is shortened: a server may echo a token
+	std::string text = LiveSecrets().Redact(description);
+	for (auto &c : text) {
+		if (c == '\n' || c == '\r' || c == '\t') {
+			c = ' ';
+		}
+	}
+	if (text.size() > 200) {
+		text = text.substr(0, 200) + "...";
+	}
+	return text.empty() ? code : code + ": " + text;
+}
+
 std::string DescribeOAuthError(const std::string &body) {
-	auto code = OAuthErrorCode(body);
-	if (code.empty()) {
-		return "an OAuth error";
-	}
 	Doc doc(body);
-	auto description = Str(doc.Get("error_description"));
-	if (description.size() > 200) {
-		description = description.substr(0, 200) + "...";
-	}
-	return description.empty() ? code : code + ": " + description;
+	return DescribeOAuthError(Str(doc.Get("error")), Str(doc.Get("error_description")));
 }
 
 void SecretRegistry::Add(const std::string &secret) {

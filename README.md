@@ -35,6 +35,7 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 | `PROVIDER oauth_client_credentials` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, optional `OAUTH_SCOPE` |
 | `PROVIDER oauth_authorization_code` | `INSTANCE`, `CLIENT_ID`, optional `CLIENT_SECRET` (none for a public client), `REDIRECT_URI` (default `http://localhost:65000/`), `OAUTH_SCOPE`; then `CALL servicenow_login(...)` |
 | `PROVIDER oauth_jwt_bearer` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, `JWT_SUBJECT` (a `user_name`), `JWT_KEY_ID`, `PRIVATE_KEY_PATH` (absolute), optional `OAUTH_SCOPE` |
+| any of them, for mTLS | `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH` (absolute, both or neither; the key must belong to the certificate) |
 
 - **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`).
 - **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. See
@@ -56,9 +57,20 @@ CALL servicenow_login('me');               -- secret | instance | user | persist
 ```
 
 The refresh token is stored in the secret, so later sessions need no login until it expires or is revoked; then every
-query says `CALL servicenow_login('me')`. Without a browser on this machine, `servicenow_login('me', open_browser := false)`
-returns the URL; open it anywhere and finish with `servicenow_login('me', redirect_url := '<the address the browser ended
-on>')`. The login waits `servicenow_login_timeout` seconds (300) and stops on Ctrl-C.
+query says `CALL servicenow_login('me')`. The login waits `servicenow_login_timeout` seconds (300) for the browser and
+stops on Ctrl-C. **Without a browser on this machine** (a server, a notebook), log in in two steps, in the same DuckDB
+process:
+
+```text
+SELECT url FROM servicenow_login('me', open_browser := false);
+-- open the URL in any browser and sign in; it ends on http://localhost:65000/?code=...&state=..., which shows an error
+-- page because nothing listens there: copy that address anyway
+CALL servicenow_login('me', redirect_url := 'http://localhost:65000/?code=...&state=...');
+```
+
+The second step must follow within `servicenow_login_timeout` seconds. A program to open the browser can be set for the
+whole database with `SET GLOBAL servicenow_login_browser_command = '/absolute/path'` (it gets the URL as its only
+argument; never with `enable_external_access` off).
 **DuckDB stores persistent secrets unencrypted** in `~/.duckdb/stored_secrets`; where that matters, use a temporary
 `CREATE SECRET` and log in per session. Run one process at a time with a persistent secret whose refresh tokens rotate:
 each refresh replaces the stored token.
@@ -67,6 +79,9 @@ each refresh replaces the stored token.
 token; the instance checks it against the certificate in a JWT verifier map (`JWT_KEY_ID`) and issues a token for the user
 `JWT_SUBJECT`. The key file is read through DuckDB's file system (`enable_external_access` applies), checked at
 `CREATE SECRET`, and never stored in the secret; an encrypted key is refused (`openssl pkey -in key.pem -out plain.pem`).
+
+**mTLS**: add `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH` to any secret; the certificate is presented on every connection to
+the instance, the token endpoint included.
 
 ```sql
 SELECT * FROM servicenow_ping('acme_login');

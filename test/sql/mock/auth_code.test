@@ -38,7 +38,7 @@ SELECT count(*) FROM sa.incident;
 <REGEX>:.*secret 'sa' has no login yet: CALL servicenow_login\('sa'\).*
 
 statement ok
-SET servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
+SET GLOBAL servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
 
 query IIII
 SELECT secret, "user", persisted, stored_in FROM servicenow_login('sa');
@@ -51,11 +51,12 @@ SELECT count(*) > 0 FROM sa.incident;
 ----
 true
 
-# the refresh token is in the secret, redacted
-query II
-SELECT secret_string LIKE '%refresh_token=redacted%', secret_string LIKE '%login_id=redacted%' FROM duckdb_secrets() WHERE name = 'sa';
+# the refresh token is in the secret, redacted; the login id and user are not secret
+query III
+SELECT secret_string LIKE '%refresh_token=redacted%', secret_string LIKE '%login_id=redacted%', secret_string LIKE '%login_user=admin%'
+FROM duckdb_secrets() WHERE name = 'sa';
 ----
-true	true
+true	false	true
 
 # short-lived access tokens (from here on): every request refreshes, with a refresh token that rotates every time
 statement ok
@@ -81,6 +82,24 @@ query I
 SELECT count(*) > 0 FROM sa.change_request;
 ----
 true
+
+# several streams at once, each needing a token: one refresh at a time, never a token twice
+statement ok
+SET servicenow_max_streams = 4;
+
+statement ok
+SET servicenow_partition_threshold = 0;
+
+query I
+SELECT count(*) > 0 FROM sa.sys_user;
+----
+true
+
+statement ok
+RESET servicenow_max_streams;
+
+statement ok
+RESET servicenow_partition_threshold;
 
 # refreshed, and each refresh token used once
 query II
@@ -178,7 +197,7 @@ SET VARIABLE auth_url = (SELECT url FROM servicenow_login('sa', open_browser := 
 statement error
 SELECT * FROM servicenow_login('sa', redirect_url := 'http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback?code=abc&state=forged');
 ----
-<REGEX>:.*servicenow_login: the redirect does not belong to the login of secret 'sa' \(its state differs\); start again with servicenow_login\('sa'\).*
+<REGEX>:.*servicenow_login: the redirect does not belong to the login of secret 'sa' \(its state differs\); start again with servicenow_login\('sa', open_browser := false\).*
 
 # --- refusals
 statement ok
@@ -194,7 +213,7 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"d
 
 # a redirect with a forged state is ignored; the login runs into its time limit
 statement ok
-SET servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER_TAMPER}';
+SET GLOBAL servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER_TAMPER}';
 
 statement ok
 SET servicenow_login_timeout = 3;
@@ -205,7 +224,7 @@ SELECT * FROM servicenow_login('sa');
 <REGEX>:.*servicenow_login: no redirect reached http://localhost:\d+/callback within 3 seconds.*
 
 statement ok
-SET servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
+SET GLOBAL servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
 
 # a port in use: say so, never another port
 statement ok
@@ -222,6 +241,17 @@ CREATE SECRET sa_bad (TYPE servicenow, PROVIDER oauth_authorization_code, INSTAN
   REDIRECT_URI 'https://example.com/callback');
 ----
 <REGEX>:.*servicenow: REDIRECT_URI must be an http://localhost or http://127\.0\.0\.1 address with a port \(got 'https://example\.com/callback'\).*
+
+# the browser command starts a program: only for the whole database, absolute, and never without external access
+statement error
+SET servicenow_login_browser_command = '/bin/true';
+----
+<REGEX>:.*servicenow_login_browser_command starts a program, so it is set for the whole database only: SET GLOBAL servicenow_login_browser_command = '/absolute/path'.*
+
+statement error
+SET GLOBAL servicenow_login_browser_command = 'firefox';
+----
+<REGEX>:.*servicenow_login_browser_command must be an absolute path \(got 'firefox'\).*
 
 # only this provider needs a login
 statement ok

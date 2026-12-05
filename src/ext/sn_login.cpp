@@ -28,6 +28,9 @@
 #include <unordered_map>
 
 #ifndef _WIN32
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;
@@ -55,6 +58,7 @@ string SqlText(const string &name) {
 //! A login waiting for a pasted redirect (open_browser := false), per secret.
 struct Pending {
 	string instance, client_id, state, verifier, redirect_uri;
+	std::chrono::steady_clock::time_point created;
 };
 std::mutex pending_mutex;
 std::unordered_map<string, Pending> pending;
@@ -157,6 +161,43 @@ void OpenBrowser(ClientContext &context, const string &url) {
 	}
 }
 
+//! Somebody listens on [::1]:port. A plain TCP connect: on loopback the kernel answers at once, whether or not the other
+//! program accepts or speaks HTTP.
+bool ListensOnIpv6Loopback(int port) {
+	auto sock = socket(AF_INET6, SOCK_STREAM, 0);
+#ifdef _WIN32
+	if (sock == INVALID_SOCKET) {
+		return false;
+	}
+#else
+	if (sock < 0) {
+		return false; // no IPv6 here
+	}
+#endif
+	sockaddr_in6 addr {};
+	addr.sin6_family = AF_INET6;
+	addr.sin6_port = htons(static_cast<uint16_t>(port));
+	addr.sin6_addr = in6addr_loopback;
+	const bool connected = connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
+#ifdef _WIN32
+	closesocket(sock);
+#else
+	close(sock);
+#endif
+	return connected;
+}
+
+//! The listener's own socket options: SO_REUSEADDR only. httplib's default adds SO_REUSEPORT, with which another program
+//! could bind the same port and receive the callback.
+void ExclusiveSocket(socket_t sock) {
+	int yes = 1;
+#ifdef _WIN32
+	setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&yes), sizeof(yes));
+#else
+	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#endif
+}
+
 struct Finished {
 	string code;
 	string error; // allowlisted OAuth code and description
@@ -175,12 +216,10 @@ Finished WaitForRedirect(ClientContext &context, SnClient &client, const Redirec
 		const auto got_state = req.get_param_value("state");
 		bool matched;
 		if (req.has_param("error")) {
-			const auto body = "{\"error\":\"" + req.get_param_value("error") + "\",\"error_description\":\"" +
-			                  req.get_param_value("error_description") + "\"}";
 			matched = handler.HandleError(req.get_param_value("error"), req.get_param_value("error_description"), got_state);
 			if (matched) {
 				std::lock_guard<std::mutex> guard(lock);
-				result.error = DescribeOAuthError(body);
+				result.error = DescribeOAuthError(req.get_param_value("error"), req.get_param_value("error_description"));
 			}
 		} else {
 			matched = handler.HandleCallback(req.get_param_value("code"), got_state);
@@ -221,6 +260,7 @@ Finished WaitForRedirect(ClientContext &context, SnClient &client, const Redirec
 	} stop {servers, listeners};
 	auto listen = [&](const char *address) {
 		auto server = make_uniq<duckdb_httplib_openssl::Server>();
+		server->set_socket_options(ExclusiveSocket);
 		server->Get(redirect.path, handle);
 		if (!server->bind_to_port(address, redirect.port)) {
 			return false;
@@ -233,13 +273,8 @@ Finished WaitForRedirect(ClientContext &context, SnClient &client, const Redirec
 	if (!listen("127.0.0.1")) {
 		busy();
 	}
-	if (redirect.host == "localhost" && !listen("::1")) {
-		// no IPv6 here is fine; somebody else on [::1]:port is not
-		duckdb_httplib_openssl::Client probe("::1", redirect.port);
-		probe.set_connection_timeout(0, 300000);
-		if (probe.Get("/")) {
-			busy();
-		}
+	if (redirect.host == "localhost" && !listen("::1") && ListensOnIpv6Loopback(redirect.port)) {
+		busy(); // no IPv6 here is fine; somebody else on [::1]:port is not
 	}
 
 	Printer::Print("servicenow_login: open this address in a browser and sign in, if no browser opens:\n  " + url);
@@ -268,6 +303,11 @@ void LoginScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 		return;
 	}
 	state.done = true;
+	Value external;
+	if (duckdb_compat::TryGetContextSetting(context, "enable_external_access", external) && !external.IsNull() &&
+	    !BooleanValue::Get(external)) {
+		LoginError("enable_external_access is off: no browser is started and no listener opened");
+	}
 	auto creds = ResolveCredentials(context, bind.secret);
 	if (creds.kind != AuthKind::OAUTH_AUTHORIZATION_CODE) {
 		static const char *names[] = {"basic", "oauth_client_credentials", "oauth_authorization_code", "oauth_jwt_bearer"};
@@ -286,35 +326,46 @@ void LoginScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 	}
 
 	string code, verifier;
+	string exchange_redirect = redirect_uri;
 	if (bind.has_redirect) { // the second step without a browser
+		const auto again = "servicenow_login(" + SqlText(bind.secret) + ", open_browser := false)";
 		Pending p;
 		{
 			std::lock_guard<std::mutex> guard(pending_mutex);
 			auto it = pending.find(bind.secret);
 			if (it == pending.end() || it->second.instance != instance.base || it->second.client_id != creds.client_id) {
-				LoginError("no login of secret " + SqlText(bind.secret) +
-				           " is waiting for a redirect; run servicenow_login(" + SqlText(bind.secret) + ", open_browser := false) first");
+				LoginError("no login of secret " + SqlText(bind.secret) + " is waiting for a redirect; run " + again + " first");
 			}
 			p = it->second;
 			pending.erase(it); // used once, whatever happens
 		}
+		const auto limit = IntSetting(context, "servicenow_login_timeout", 300);
+		if (std::chrono::steady_clock::now() - p.created > std::chrono::seconds(limit)) {
+			LoginError("the login of secret " + SqlText(bind.secret) + " waited longer than " + std::to_string(limit) +
+			           " seconds for its redirect; start again with " + again);
+		}
 		auto params = RedirectParams(bind.redirect_url);
+		if (!params.count("state") || (!params.count("code") && !params.count("error"))) {
+			LoginError("the address has no code and state; paste the whole address the browser ended on (it starts with " +
+			           p.redirect_uri + "), or start again with " + again);
+		}
 		erpl_web::OAuth2CallbackHandler handler;
 		handler.SetExpectedState(p.state);
 		if (params.count("error")) {
 			if (!handler.HandleError(params["error"], params["error_description"], params["state"])) {
 				LoginError("the redirect does not belong to the login of secret " + SqlText(bind.secret) +
-				           " (its state differs); start again with servicenow_login(" + SqlText(bind.secret) + ")");
+				           " (its state differs); start again with " + again);
 			}
 			LoginError("the instance refused the login of secret " + SqlText(bind.secret) + " (" +
-			           DescribeOAuthError("{\"error\":\"" + params["error"] + "\",\"error_description\":\"" + params["error_description"] + "\"}") + ")");
+			           DescribeOAuthError(params["error"], params["error_description"]) + ")");
 		}
 		if (!handler.HandleCallback(params["code"], params["state"])) {
 			LoginError("the redirect does not belong to the login of secret " + SqlText(bind.secret) +
-			           " (its state differs); start again with servicenow_login(" + SqlText(bind.secret) + ")");
+			           " (its state differs); start again with " + again);
 		}
 		code = params["code"];
 		verifier = p.verifier;
+		exchange_redirect = p.redirect_uri; // what the code was issued for
 	} else {
 		verifier = erpl_web::OAuth2Utils::GenerateCodeVerifier();
 		const auto flow_state = erpl_web::OAuth2Utils::GenerateState();
@@ -329,7 +380,8 @@ void LoginScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 		if (!bind.open_browser) {
 			{
 				std::lock_guard<std::mutex> guard(pending_mutex);
-				pending[bind.secret] = {instance.base, creds.client_id, flow_state, verifier, redirect_uri};
+				pending[bind.secret] = {instance.base, creds.client_id, flow_state, verifier, redirect_uri,
+				                        std::chrono::steady_clock::now()};
 			}
 			vector<Value> row = {Value(bind.secret), Value(instance.base), Value(), Value::BOOLEAN(false), Value(), Value(url)};
 			for (idx_t i = 0; i < row.size(); i++) {
@@ -345,7 +397,7 @@ void LoginScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 		code = finished.code;
 	}
 
-	auto token = client.ExchangeCode(code, verifier, redirect_uri);
+	auto token = client.ExchangeCode(code, verifier, exchange_redirect);
 	const auto login_id = RandomHex(16);
 	const auto user = client.UserOf(token.access_token); // a mirror belongs to this user
 	auto stored_in = PersistLogin(context, bind.secret, token.refresh_token, login_id, false, &user);

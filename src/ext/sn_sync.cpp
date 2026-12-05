@@ -5,6 +5,7 @@
 #include "sn_catalog.hpp"
 #include "sn_encode.hpp"
 #include "sn_functions.hpp"
+#include "sn_http.hpp"
 #include "sn_secret.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -424,7 +425,9 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 	out.run_id = NewRunId();
 	auto creds = CredentialsOf(context, b.catalog);
 	if (creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE) { // the login as it is now, not as it was at ATTACH
-		creds = ResolveCredentials(context, creds.secret_name);
+		auto now = ResolveCredentials(context, creds.secret_name);
+		CheckSameLogin(creds, now);
+		creds = now;
 	}
 	const string instance = creds.instance, user = Principal(creds);
 	const string key = StringUtil::Lower(b.target_text);

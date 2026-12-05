@@ -1,0 +1,110 @@
+# name: test/sql/mock/auth_code_faults.test
+# description: refresh tokens are used once: a throttled refresh is repeated, a failing instance is not a lost login, a lost answer is, and a replaced secret never reaches the old ATTACH
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+require-env SERVICENOW_MOCK_URL2
+
+require-env SERVICENOW_TEST_LOGIN_PORT
+
+require-env SERVICENOW_TEST_BROWSER
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config',
+  '{"redirects": {"mock-public": "http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback"}, "token_ttl": 1}');
+
+statement ok
+CREATE SECRET sa (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-public',
+  REDIRECT_URI 'http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback');
+
+statement ok
+SET GLOBAL servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
+
+statement ok
+SELECT * FROM servicenow_login('sa');
+
+statement ok
+ATTACH '' AS sa (TYPE servicenow, SECRET sa);
+
+statement ok
+SELECT count(*) FROM sa.incident;
+
+statement ok
+CREATE MACRO grants() AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+  WHERE (e->>'$.path') = '/oauth_token.do');
+
+# --- a throttled refresh did not run: it is repeated, and works
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/oauth_token.do", "status": 429, "headers": {"Retry-After": "0"}, "times": 1}]');
+
+query I
+SELECT count(*) > 0 FROM sa.problem;
+----
+true
+
+# --- an instance that fails is not an expired login
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/oauth_token.do", "status": 503, "times": 1}]');
+
+statement error
+SELECT count(*) FROM sa.change_request;
+----
+<REGEX>:IO Error: servicenow: ServiceNow answered 503 to the refresh of secret 'sa'; try again later\s*
+
+query I
+SELECT count(*) > 0 FROM sa.change_request;
+----
+true
+
+# --- the answer was lost after the instance used the refresh token: a new login, and the used token is never sent again
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/oauth_token.do", "drop": true, "apply": true, "times": 1}]');
+
+statement error
+SELECT count(*) FROM sa.sys_user;
+----
+<REGEX>:.*the answer to the refresh of secret 'sa' was lost, so its refresh token may be used up: CALL servicenow_login\('sa'\).*
+
+statement ok
+SET VARIABLE before = grants();
+
+statement error
+SELECT count(*) FROM sa.sys_user;
+----
+<REGEX>:.*secret 'sa' needs a new login: its last refresh token may be used up: CALL servicenow_login\('sa'\).*
+
+query I
+SELECT grants() = getvariable('before');
+----
+true
+
+query I
+SELECT persisted FROM servicenow_login('sa');
+----
+true
+
+query I
+SELECT count(*) > 0 FROM sa.sys_user;
+----
+true
+
+# --- a secret replaced for another instance never reaches the old ATTACH
+statement ok
+CREATE OR REPLACE SECRET sa (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE '${SERVICENOW_MOCK_URL2}', CLIENT_ID 'mock-public',
+  REDIRECT_URI 'http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback');
+
+statement error
+SELECT count(*) FROM sa.incident;
+----
+<REGEX>:.*servicenow: secret 'sa' changed since ATTACH \(another instance, client, provider or client certificate\); DETACH and ATTACH it again.*

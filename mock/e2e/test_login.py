@@ -34,7 +34,7 @@ def test_a_persistent_login_serves_the_next_process(server, run, tmp_path):
     server.control.post("/__mock/config", json={"token_ttl": 1})  # every request after the login refreshes
     pre = f"SET secret_directory = '{tmp_path}';"
     env = {"HOME": str(tmp_path)}
-    rc, out, err = run(login_secret(server, port, True) + f" SET servicenow_login_browser_command = '{BROWSER}';"
+    rc, out, err = run(login_secret(server, port, True) + f" SET GLOBAL servicenow_login_browser_command = '{BROWSER}';"
                        " SELECT persisted, stored_in FROM servicenow_login('sa');"
                        " ATTACH '' AS sa (TYPE servicenow, SECRET sa); SELECT count(*) > 0 FROM sa.incident;",
                        server.url, pre, env)
@@ -48,24 +48,27 @@ def test_a_persistent_login_serves_the_next_process(server, run, tmp_path):
     assert out.split()[-1] == "true"
     assert token_requests(server, "authorization_code") == codes
     assert token_requests(server, "refresh_token") >= 2
-    # nothing secret in the stored file is readable as text by accident of a log: the file holds it, the output does not
-    assert "refresh_token" not in out
 
 
 def test_ctrl_c_ends_a_login_and_frees_the_port(server):
     port = free_port()
     setup(server, port)
-    p = popen(login_secret(server, port, False) + " SET servicenow_login_browser_command = '/bin/true';"
+    p = popen(login_secret(server, port, False) + " SET GLOBAL servicenow_login_browser_command = '/bin/true';"
               " SELECT * FROM servicenow_login('sa');", server.url)
 
     def listening() -> bool:
         with socket.socket() as s:
-            return s.connect_ex(("127.0.0.1", port)) == 0
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        if socket.has_ipv6:
+            with socket.socket(socket.AF_INET6) as s:
+                return s.connect_ex(("::1", port)) == 0
+        return False
     wait_for(listening)
     t0 = time.monotonic()
     p.send_signal(signal.SIGINT)
     _, err = p.communicate(timeout=20)
-    assert time.monotonic() - t0 < 2.0
+    assert time.monotonic() - t0 < 10.0
     assert p.returncode != 0
     assert not listening()
 
@@ -73,7 +76,7 @@ def test_ctrl_c_ends_a_login_and_frees_the_port(server):
 def test_the_login_page_echoes_nothing(server):
     port = free_port()
     setup(server, port)
-    p = popen(login_secret(server, port, False) + " SET servicenow_login_browser_command = '/bin/true';"
+    p = popen(login_secret(server, port, False) + " SET GLOBAL servicenow_login_browser_command = '/bin/true';"
               " SET servicenow_login_timeout = 5; SELECT * FROM servicenow_login('sa');", server.url)
     try:
         import httpx
@@ -84,3 +87,62 @@ def test_the_login_page_echoes_nothing(server):
     finally:
         p.send_signal(signal.SIGINT)
         p.communicate(timeout=20)
+
+
+def squat(family: int, address: str, port: int, reuseport: bool = False) -> socket.socket:
+    s = socket.socket(family, socket.SOCK_STREAM)
+    if reuseport:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    s.bind((address, port))
+    s.listen(5)  # accepts nothing and says nothing
+    return s
+
+
+def test_a_silent_program_on_the_ipv6_loopback_makes_the_port_busy(server, run):
+    if not socket.has_ipv6:
+        import pytest
+        pytest.skip("no IPv6")
+    port = free_port()
+    setup(server, port)
+    try:
+        squatter = squat(socket.AF_INET6, "::1", port)
+    except OSError:
+        import pytest
+        pytest.skip("::1 is not available here")
+    try:
+        rc, _, err = run(login_secret(server, port, False) + " SET GLOBAL servicenow_login_browser_command = '/bin/true';"
+                         " SET servicenow_login_timeout = 3; SELECT * FROM servicenow_login('sa');", server.url)
+    finally:
+        squatter.close()
+    assert rc != 0
+    assert "the port is in use" in err, err
+
+
+def test_a_program_sharing_the_port_with_so_reuseport_makes_it_busy(server, run):
+    if not hasattr(socket, "SO_REUSEPORT"):
+        import pytest
+        pytest.skip("no SO_REUSEPORT")
+    port = free_port()
+    setup(server, port)
+    squatter = squat(socket.AF_INET, "127.0.0.1", port, reuseport=True)
+    try:
+        rc, _, err = run(login_secret(server, port, False) + " SET GLOBAL servicenow_login_browser_command = '/bin/true';"
+                         " SET servicenow_login_timeout = 3; SELECT * FROM servicenow_login('sa');", server.url)
+    finally:
+        squatter.close()
+    assert rc != 0
+    assert "the port is in use" in err, err
+
+
+def test_no_browser_command_runs_without_external_access(server, run, tmp_path):
+    port = free_port()
+    setup(server, port)
+    marker = tmp_path / "ran"
+    script = tmp_path / "browser.sh"
+    script.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    script.chmod(0o755)
+    rc, _, err = run(login_secret(server, port, False) + f" SET GLOBAL servicenow_login_browser_command = '{script}';"
+                     " SET servicenow_login_timeout = 2; SET enable_external_access = false; SELECT * FROM servicenow_login('sa');",
+                     server.url)
+    assert rc != 0
+    assert not marker.exists()

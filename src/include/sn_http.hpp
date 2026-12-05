@@ -142,8 +142,20 @@ private:
 //! before the statements that may refresh (ATTACH, servicenow_login): DuckDB 2.0 runs only the hooks a statement started with.
 void WatchRotations(ClientContext &context);
 
+//! The secret as it is now must still be the one ATTACH used (kind, instance, client, client certificate): else its
+//! credentials would go to the attached instance. Throws with the advice to ATTACH again.
+void CheckSameLogin(const Credentials &attached, const Credentials &now);
+
 //! After servicenow_login: the tokens of the new login, so every client of this process uses them at once.
 void SeedLogin(const Credentials &creds, const string &access_token, const string &refresh_token, int64_t expires_in);
+
+//! A request that got no answer. nothing_sent: the connection failed before the request went out.
+class TransportException : public IOException {
+public:
+	TransportException(const string &text, bool nothing_sent_p) : IOException(text), nothing_sent(nothing_sent_p) {
+	}
+	bool nothing_sent;
+};
 
 //! HTTP 403.
 class ForbiddenException : public IOException {

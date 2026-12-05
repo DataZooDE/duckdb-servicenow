@@ -50,10 +50,12 @@ std::mutex token_mutex;
 std::unordered_map<string, CachedToken> token_cache;
 std::unordered_set<string> token_requests; // credentials a token is being fetched for
 std::unordered_map<string, string> refresh_state; // login identity -> the live refresh token (authorization code)
+std::unordered_map<string, std::unordered_set<string>> spent; // refresh tokens sent once, per login identity: never again
+std::unordered_set<string> needs_login; // login identities whose last refresh answer was lost
 
 //! A refresh token that rotated during a query: written into its secret when the statement ends, never from a scan thread.
 struct Rotation {
-	DatabaseInstance *db;
+	weak_ptr<DatabaseInstance> db;
 	string secret_name, login_id, refresh_token;
 };
 std::vector<Rotation> rotations; // under token_mutex
@@ -76,7 +78,16 @@ struct PersistRotations : public ClientContextState {
 		{
 			std::lock_guard<std::mutex> guard(token_mutex);
 			for (auto it = rotations.begin(); it != rotations.end();) {
-				if (it->db == context.db.get()) {
+				auto db = it->db.lock();
+				if (!db) { // its database is gone
+					it = rotations.erase(it);
+				} else if (db.get() == context.db.get()) {
+					// only the newest rotation of a login counts
+					mine.erase(std::remove_if(mine.begin(), mine.end(),
+					                          [&](const Rotation &r) {
+						                          return r.secret_name == it->secret_name && r.login_id == it->login_id;
+					                          }),
+					           mine.end());
 					mine.push_back(*it);
 					it = rotations.erase(it);
 				} else {
@@ -84,6 +95,8 @@ struct PersistRotations : public ClientContextState {
 				}
 			}
 		}
+		static std::mutex persisting; // one write-back at a time, in order
+		std::lock_guard<std::mutex> one(persisting);
 		for (auto &r : mine) {
 			try {
 				PersistLogin(context, r.secret_name, r.refresh_token, r.login_id, true);
@@ -97,20 +110,45 @@ struct PersistRotations : public ClientContextState {
 };
 
 //! The login identity a token belongs to (docs/design/phase-11-logins.md §2.1): two users of one OAuth app never share one.
-string TokenKey(ClientContext &context, const Credentials &c) {
-	if (!c.client_cert_sha256.empty()) { // with mTLS the certificate is part of who logs in
-		auto plain = c;
-		plain.client_cert_sha256.clear();
-		return LoginIdentity({"mtls", c.client_cert_sha256, TokenKey(context, plain)});
+string TokenKey(const Credentials &c) {
+	IdentityInput in;
+	in.provider = c.kind == AuthKind::OAUTH_JWT_BEARER           ? "jwt_bearer"
+	              : c.kind == AuthKind::OAUTH_AUTHORIZATION_CODE ? "authorization_code"
+	                                                              : "client_credentials";
+	in.instance = c.instance;
+	in.client_id = c.client_id;
+	in.client_secret = c.client_secret;
+	in.scope = c.oauth_scope;
+	in.login_id = c.login_id;
+	in.jwt_subject = c.jwt_subject;
+	in.jwt_key_id = c.jwt_key_id;
+	in.private_key_sha256 = c.private_key_sha256;
+	in.client_cert_sha256 = c.client_cert_sha256;
+	return TokenIdentity(in);
+}
+
+//! At most this many identities keep a token; expired ones go first. Called under token_mutex.
+void Evict() {
+	constexpr size_t kMaxIdentities = 256;
+	const auto now = std::chrono::steady_clock::now();
+	for (auto it = token_cache.begin(); it != token_cache.end();) {
+		it = it->second.expires <= now && !token_requests.count(it->first) ? token_cache.erase(it) : std::next(it);
 	}
-	switch (c.kind) {
-	case AuthKind::OAUTH_JWT_BEARER:
-		return LoginIdentity({"jwt_bearer", c.instance, c.client_id, Sha256Hex(c.client_secret), c.jwt_subject, c.jwt_key_id,
-		                      Sha256Hex(ReadCredentialFile(context, "PRIVATE_KEY_PATH", c.private_key_path)), c.oauth_scope});
-	case AuthKind::OAUTH_AUTHORIZATION_CODE:
-		return LoginIdentity({"authorization_code", c.instance, c.client_id, c.login_id, c.oauth_scope});
-	default:
-		return LoginIdentity({"client_credentials", c.instance, c.client_id, Sha256Hex(c.client_secret), c.oauth_scope});
+	while (token_cache.size() > kMaxIdentities) {
+		auto oldest = token_cache.begin();
+		for (auto it = token_cache.begin(); it != token_cache.end(); ++it) {
+			if (it->second.expires < oldest->second.expires) {
+				oldest = it;
+			}
+		}
+		token_cache.erase(oldest);
+	}
+	// the refresh state of a login is also in its secret: a dropped entry is read from there again
+	while (refresh_state.size() > kMaxIdentities) {
+		refresh_state.erase(refresh_state.begin());
+	}
+	if (spent.size() > kMaxIdentities) {
+		spent.clear();
 	}
 }
 
@@ -439,20 +477,22 @@ private:
 };
 
 [[noreturn]] void ThrowTransport(const string &method, const string &target, const string &error, bool tls_error,
-                                 int attempts, bool https_read = false) {
+                                 int attempts, bool https_read = false, bool nothing_sent = false) {
 	string text = "ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed" +
 	              (attempts > 1 ? " after " + std::to_string(attempts) + " attempts" : string()) + ": " + error + ". ";
 	if (tls_error) {
-		throw IOException(text + "If the instance or a proxy uses a private CA, name its certificate file in "
-		                         "servicenow_ca_cert_file. If the instance requires a client certificate (mTLS), give the secret "
-		                         "CLIENT_CERT_PATH and CLIENT_KEY_PATH, and check that the instance trusts that certificate");
+		throw TransportException(text + "If the instance or a proxy uses a private CA, name its certificate file in "
+		                                "servicenow_ca_cert_file. If the instance requires a client certificate (mTLS), give the "
+		                                "secret CLIENT_CERT_PATH and CLIENT_KEY_PATH, and check that the instance trusts that certificate",
+		                         true);
 	}
 	// TLS 1.3 refuses a missing client certificate only after the handshake, which looks like a connection that broke
-	throw IOException(text + "Check that the instance is up and reachable from this machine; behind a proxy, set HTTPS_PROXY before starting DuckDB" +
-	                  (method == "GET" ? "; servicenow_max_retries sets how often a read is retried" : "") +
-	                  (https_read ? ". If the instance requires a client certificate (mTLS), give the secret CLIENT_CERT_PATH and "
-	                                "CLIENT_KEY_PATH"
-	                              : ""));
+	throw TransportException(text + "Check that the instance is up and reachable from this machine; behind a proxy, set HTTPS_PROXY before starting DuckDB" +
+	                             (method == "GET" ? "; servicenow_max_retries sets how often a read is retried" : "") +
+	                             (https_read ? ". If the instance requires a client certificate (mTLS), give the secret "
+	                                           "CLIENT_CERT_PATH and CLIENT_KEY_PATH"
+	                                         : ""),
+	                         nothing_sent);
 }
 
 void RequireExternalAccess(ClientContext &context) {
@@ -541,7 +581,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		if (hurried) {
 			left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
 			if (left.count() <= 0) {
-				ThrowTransport(method, target, "no answer in time", false, 1);
+				ThrowTransport(method, target, "no answer in time", false, 1, false, true);
 			}
 		}
 		c.set_connection_timeout(std::min<std::chrono::milliseconds>(left, std::chrono::seconds(30)));
@@ -622,7 +662,8 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			// a read can be repeated; whether a write arrived is unknown
 			if (!repeatable || failure.tls || attempt >= max_retries) {
 				Discard(std::move(lease.client));
-				ThrowTransport(method, target, failure.error, failure.tls, attempt + 1, instance.secure && !failure.connect);
+				ThrowTransport(method, target, failure.error, failure.tls, attempt + 1, instance.secure && !failure.connect,
+				               failure.connect);
 			}
 			Sleep(RetryDelayMs("", attempt));
 			open();
@@ -637,8 +678,9 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 			throw PageTooHeavy {FormatError(ParseError(r.status, Redact(r.body)), method, PathOnlyTarget(target)),
 			                    PageTooHeavy::TIMEOUT};
 		}
-		// 429: refused before anything happened. After the others a write may have been applied.
-		if ((r.status == 429 || (repeatable && (r.status == 502 || r.status == 503 || r.status == 504))) &&
+		// 429: refused before anything happened. After the others a write may have been applied. A single-use request
+		// (a code, a refresh token, a JWT) is never repeated here: its caller decides.
+		if (((r.status == 429 && repeat != Repeat::NEVER) || (repeatable && (r.status == 502 || r.status == 503 || r.status == 504))) &&
 		    IsRetryable(kind) && attempt < max_retries) {
 			Sleep(RetryDelayMs(r.Header("retry-after"), attempt));
 			continue;
@@ -692,18 +734,43 @@ SnClient::Token SnClient::FetchToken(const Credentials &live) {
 	const string form_type = "application/x-www-form-urlencoded";
 	QueryParams form;
 	if (live.kind == AuthKind::OAUTH_AUTHORIZATION_CODE) {
-		const auto key = TokenKey(context, live);
+		const auto key = TokenKey(live);
+		const auto advice = LoginAdvice(live.secret_name);
+		LiveSecrets().Add(live.client_secret);
+		auto stored = [&]() { // the token in the secret, if it belongs to this login and was never sent
+			auto again = ResolveCredentials(context, live.secret_name);
+			std::lock_guard<std::mutex> guard(token_mutex);
+			auto &used = spent[key];
+			return again.login_id == live.login_id && !again.refresh_token.empty() && !used.count(again.refresh_token)
+			           ? again.refresh_token
+			           : string();
+		};
 		string refresh;
 		{
 			std::lock_guard<std::mutex> guard(token_mutex);
 			auto it = refresh_state.find(key);
 			refresh = it != refresh_state.end() ? it->second : live.refresh_token;
+			if (needs_login.count(key) || spent[key].count(refresh)) {
+				refresh.clear();
+			}
 		}
-		auto stored = [&]() { // another process may have rotated it and stored the new one
-			auto again = ResolveCredentials(context, live.secret_name);
-			return again.login_id == live.login_id ? again.refresh_token : string();
+		if (refresh.empty()) { // the last answer was lost: only a newer stored token that was never sent helps
+			refresh = stored();
+			if (refresh.empty()) {
+				throw IOException("servicenow: secret " + SqlText(live.secret_name) +
+				                  " needs a new login: its last refresh token may be used up: " + advice);
+			}
+		}
+		auto spend = [&](const string &token) {
+			std::lock_guard<std::mutex> guard(token_mutex);
+			auto &used = spent[key];
+			if (used.size() > 64) {
+				used.clear();
+			}
+			used.insert(token);
 		};
 		for (int attempt = 0;; attempt++) {
+			LiveSecrets().Add(refresh);
 			form = {{"grant_type", "refresh_token"}, {"client_id", live.client_id}};
 			if (!live.client_secret.empty()) {
 				form.emplace_back("client_secret", live.client_secret);
@@ -711,16 +778,23 @@ SnClient::Token SnClient::FetchToken(const Credentials &live) {
 			form.emplace_back("refresh_token", refresh);
 			HttpResponse r;
 			try {
-				// never resent: the instance may already have rotated it, and the old one would be dead
+				// never resent by Exchange: the instance may already have rotated it, and the old one would be dead
 				r = Exchange("POST", "/oauth_token.do", QueryString(form), form_type, "", Repeat::NEVER);
-			} catch (IOException &) {
-				auto other = stored();
-				if (attempt == 0 && !other.empty() && other != refresh) {
-					refresh = other;
+			} catch (TransportException &e) {
+				if (e.nothing_sent && attempt < max_retries) {
+					Sleep(500L << std::min(attempt, 5));
 					continue;
 				}
+				if (e.nothing_sent) {
+					throw;
+				}
+				spend(refresh);
+				{
+					std::lock_guard<std::mutex> guard(token_mutex);
+					needs_login.insert(key);
+				}
 				throw IOException("servicenow: the answer to the refresh of secret " + SqlText(live.secret_name) +
-				                  " was lost, so its refresh token may be used up: " + LoginAdvice(live.secret_name));
+				                  " was lost, so its refresh token may be used up: " + advice);
 			}
 			if (r.status >= 200 && r.status < 300) {
 				auto a = ParseTokenAnswer(r.body);
@@ -730,22 +804,34 @@ SnClient::Token SnClient::FetchToken(const Credentials &live) {
 				const auto next = a.refresh_token.empty() ? refresh : a.refresh_token; // none: the old one stays
 				LiveSecrets().Add(next);
 				if (next != refresh) {
+					spend(refresh);
 					std::lock_guard<std::mutex> guard(token_mutex);
 					refresh_state[key] = next;
-					rotations.push_back({context.db.get(), live.secret_name, live.login_id, next});
+					rotations.push_back({weak_ptr<DatabaseInstance>(context.db), live.secret_name, live.login_id, next});
 					WatchRotations(context); // in time for the next statement if not already watched
 				}
 				return {a.access_token, next, a.expires_in};
 			}
-			if (OAuthErrorCode(r.body) == "invalid_grant" && attempt == 0) {
-				auto other = stored();
-				if (!other.empty() && other != refresh) {
+			if (r.status == 429 && attempt < max_retries) { // refused before it ran: the same token again
+				Sleep(RetryDelayMs(r.Header("retry-after"), attempt));
+				continue;
+			}
+			const auto code = OAuthErrorCode(r.body);
+			if (code.empty()) { // not an OAuth answer: the instance failed, the login is fine
+				throw IOException("servicenow: ServiceNow answered " + std::to_string(r.status) + " to the refresh of secret " +
+				                  SqlText(live.secret_name) + "; try again later" +
+				                  (r.status == 429 ? " (the instance still limits requests)" : string()));
+			}
+			if (code == "invalid_grant") {
+				spend(refresh);
+				auto other = attempt == 0 ? stored() : string();
+				if (!other.empty() && other != refresh) { // another process rotated it and stored the new one
 					refresh = other;
 					continue;
 				}
 			}
 			throw IOException("servicenow: the login of secret " + SqlText(live.secret_name) + " expired or was revoked (" +
-			                  DescribeOAuthError(r.body) + "): " + LoginAdvice(live.secret_name));
+			                  LiveSecrets().Redact(DescribeOAuthError(r.body)) + "): " + advice);
 		}
 	}
 	if (creds.kind == AuthKind::OAUTH_JWT_BEARER) {
@@ -853,13 +939,24 @@ string SnClient::UserOf(const string &access_token) {
 	}
 }
 
+void CheckSameLogin(const Credentials &attached, const Credentials &now) {
+	if (now.kind != attached.kind || now.instance != attached.instance || now.client_id != attached.client_id ||
+	    now.client_cert_sha256 != attached.client_cert_sha256) {
+		throw InvalidInputException("servicenow: secret " + SqlText(attached.secret_name) +
+		                            " changed since ATTACH (another instance, client, provider or client certificate); DETACH " +
+		                            "and ATTACH it again");
+	}
+}
+
 void WatchRotations(ClientContext &context) {
 	context.registered_state->GetOrCreate<PersistRotations>("servicenow_persist_rotations");
 }
 
 void SeedLogin(const Credentials &creds, const string &access_token, const string &refresh_token, int64_t expires_in) {
-	const auto key = LoginIdentity({"authorization_code", creds.instance, creds.client_id, creds.login_id, creds.oauth_scope});
+	const auto key = TokenKey(creds); // the same identity a lookup computes, mTLS included
 	std::lock_guard<std::mutex> guard(token_mutex);
+	Evict();
+	needs_login.erase(key);
 	refresh_state[key] = refresh_token;
 	token_cache[key] = {access_token,
 	                    std::chrono::steady_clock::now() + std::chrono::seconds(expires_in > 120 ? expires_in - 60 : expires_in / 2)};
@@ -871,10 +968,11 @@ string SnClient::AuthorizationHeader(bool force_refresh) {
 	}
 	// the secret as it is now: a login may have happened after ATTACH copied the credentials
 	const Credentials live = creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE ? ResolveCredentials(context, creds.secret_name) : creds;
+	CheckSameLogin(creds, live);
 	if (live.kind == AuthKind::OAUTH_AUTHORIZATION_CODE && live.login_id.empty()) {
 		throw InvalidInputException("servicenow: secret " + SqlText(live.secret_name) + " has no login yet: " + LoginAdvice(live.secret_name));
 	}
-	auto key = TokenKey(context, live);
+	auto key = TokenKey(live);
 	const auto rejected = force_refresh ? last_token : string();
 	while (true) { // one stream fetches a token, the others wait for it
 		{
@@ -906,6 +1004,7 @@ string SnClient::AuthorizationHeader(bool force_refresh) {
 	last_token = token.access_token;
 	const auto expires_in = token.expires_in;
 	std::lock_guard<std::mutex> guard(token_mutex);
+	Evict();
 	// refresh a minute early so a token never expires mid-request
 	token_cache[key] = {token.access_token,
 	                    std::chrono::steady_clock::now() + std::chrono::seconds(expires_in > 120 ? expires_in - 60 : expires_in / 2)};
