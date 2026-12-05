@@ -103,8 +103,17 @@ private:
 	string Advice(int status) const;
 	Governor::Permit Acquire(const string &method, const string &target, bool login);
 	string AuthorizationHeader(bool force_refresh);
+	//! Whether a request may be sent again after a dropped connection or a 429/502/503/504. By the method: only GET.
+	enum class Repeat { BY_METHOD, SAFE, NEVER };
 	HttpResponse Exchange(const string &method, const string &target, const string &body,
-	                      const string &content_type, const string &authorization);
+	                      const string &content_type, const string &authorization, Repeat repeat = Repeat::BY_METHOD);
+	//! A token from the instance for these credentials (not cached here).
+	struct Token {
+		string access_token;
+		string refresh_token;
+		int64_t expires_in;
+	};
+	Token FetchToken();
 
 	ClientContext &context;
 	Credentials creds;

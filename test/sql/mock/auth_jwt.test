@@ -1,0 +1,136 @@
+# name: test/sql/mock/auth_jwt.test
+# description: PROVIDER oauth_jwt_bearer: a signed assertion per token request, the key read through DuckDB's file system and checked at CREATE SECRET
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+require-env SERVICENOW_TEST_KEYS
+
+require-env SERVICENOW_TEST_JWT_PUB_JSON
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"clients": {"mock-jwt": "jwt-secret"},
+  "jwt_clients": {"mock-jwt": {"public_pem": ${SERVICENOW_TEST_JWT_PUB_JSON}, "kid": "duckdb-1", "secret": true}}}');
+
+statement ok
+CREATE SECRET sj (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', JWT_KEY_ID 'duckdb-1', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
+
+statement ok
+ATTACH '' AS sj (TYPE servicenow, SECRET sj);
+
+statement ok
+CREATE MACRO grants() AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+  WHERE e->>'$.path' = '/oauth_token.do');
+
+query I
+SELECT count(*) > 0 FROM sj.incident;
+----
+true
+
+# one token for many requests
+query II
+SELECT (SELECT count(*) > 0 FROM sj.problem), grants();
+----
+true	1
+
+# the secret shows no secret
+query I
+SELECT secret_string LIKE '%jwt-secret%' FROM duckdb_secrets() WHERE name = 'sj';
+----
+false
+
+# short-lived tokens: every request signs a new assertion (the mock refuses a jti it has seen)
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"token_ttl": 1}');
+
+statement ok
+CALL servicenow_refresh_metadata('sj');
+
+query I
+SELECT count(*) > 0 FROM sj.change_request;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM sj.sys_user;
+----
+true
+
+# --- a key the instance does not know: the advice names what to check
+statement ok
+CREATE SECRET sj_wrong (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', JWT_KEY_ID 'duckdb-1', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/other.key');
+
+statement error
+SELECT * FROM servicenow_ping('sj_wrong');
+----
+<REGEX>:.*ServiceNow refused the JWT of secret 'sj_wrong' \(access_denied: Invalid JWT signature\)\. Check that JWT_KEY_ID names the certificate of PRIVATE_KEY_PATH in the instance's JWT verifier map, and that JWT_SUBJECT is a user's user_name.*
+
+# a subject that is no user
+statement ok
+CREATE SECRET sj_nobody (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'no.such.user', JWT_KEY_ID 'duckdb-1', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
+
+statement error
+SELECT * FROM servicenow_ping('sj_nobody');
+----
+<REGEX>:.*ServiceNow refused the JWT of secret 'sj_nobody' \(access_denied: No user with this user_name\).*
+
+# --- checked at CREATE SECRET, never kept in the secret
+statement error
+CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', PRIVATE_KEY_PATH 'jwt.key');
+----
+<REGEX>:.*servicenow: PRIVATE_KEY_PATH must be an absolute path \(got 'jwt\.key'\).*
+
+statement error
+CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/missing.key');
+----
+<REGEX>:.*servicenow: cannot read PRIVATE_KEY_PATH '.*missing\.key'.*
+
+statement error
+CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/encrypted.key');
+----
+<REGEX>:.*servicenow: PRIVATE_KEY_PATH '.*encrypted\.key': the private key is encrypted; decrypt it with: openssl pkey -in <file> -out <file>.*
+
+statement error
+CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.pub');
+----
+<REGEX>:.*servicenow: PRIVATE_KEY_PATH '.*jwt\.pub': the file is not a PEM private key.*
+
+statement error
+CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
+----
+<REGEX>:.*servicenow: JWT_SUBJECT is required for provider oauth_jwt_bearer \(the user_name of the user the tokens act as\).*
+
+# an option of another provider
+statement error
+CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key', PASSWORD 'x');
+----
+<REGEX>:.*Unknown parameter "password" for secret type "servicenow" with provider "oauth_jwt_bearer".*
+
+# DuckDB's file access rules apply to the key
+statement ok
+SET enable_external_access = false;
+
+statement error
+CREATE SECRET locked (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
+----
+<REGEX>:.*servicenow: cannot read PRIVATE_KEY_PATH .*(external access|disabled|Permission).*

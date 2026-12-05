@@ -1,7 +1,9 @@
 #include "sn_secret.hpp"
+#include "sn_oauth.hpp"
 #include "sn_write.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
@@ -71,6 +73,51 @@ static unique_ptr<BaseSecret> CreateClientCredentials(ClientContext &, CreateSec
 	return std::move(result);
 }
 
+string ReadCredentialFile(ClientContext &context, const string &option, const string &path) {
+	if (path.empty() || !(path[0] == '/' || (path.size() > 2 && path[1] == ':' && (path[2] == '\\' || path[2] == '/')))) {
+		throw InvalidInputException("servicenow: " + option + " must be an absolute path (got '" + path + "')");
+	}
+	try {
+		auto &fs = FileSystem::GetFileSystem(context);
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+		auto size = handle->GetFileSize();
+		if (size > 1024 * 1024) {
+			throw InvalidInputException("the file is larger than 1 MB");
+		}
+		string data(static_cast<size_t>(size), '\0');
+		handle->Read(&data[0], static_cast<idx_t>(size));
+		return data;
+	} catch (std::exception &e) {
+		ErrorData error(e);
+		throw InvalidInputException("servicenow: cannot read " + option + " '" + path + "': " + error.RawMessage());
+	}
+}
+
+static unique_ptr<BaseSecret> CreateJwtBearer(ClientContext &context, CreateSecretInput &input) {
+	Require(input, "client_id", "CLIENT_ID");
+	if (Opt(input, "jwt_subject").empty()) {
+		throw InvalidInputException(
+		    "servicenow: JWT_SUBJECT is required for provider oauth_jwt_bearer (the user_name of the user the tokens act as)");
+	}
+	Require(input, "private_key_path", "PRIVATE_KEY_PATH");
+	const auto path = Opt(input, "private_key_path");
+	const auto pem = ReadCredentialFile(context, "PRIVATE_KEY_PATH", path);
+	try {
+		CheckPrivateKey(pem);
+	} catch (std::invalid_argument &e) {
+		throw InvalidInputException("servicenow: PRIVATE_KEY_PATH '" + path + "': " + e.what());
+	}
+	auto result = NewSecret(input);
+	for (auto key : {"client_id", "client_secret", "oauth_scope", "jwt_subject", "jwt_key_id", "private_key_path"}) {
+		auto v = Opt(input, key);
+		if (!v.empty()) {
+			result->secret_map[key] = Value(v);
+		}
+	}
+	result->redact_keys.insert("client_secret");
+	return std::move(result);
+}
+
 void RegisterSecrets(ExtensionLoader &loader) {
 	SecretType type;
 	type.name = SECRET_TYPE;
@@ -91,6 +138,12 @@ void RegisterSecrets(ExtensionLoader &loader) {
 	// never `scope`: DuckDB reserves SCOPE for the secret's path scope
 	cc.named_parameters["oauth_scope"] = LogicalType::VARCHAR;
 	loader.RegisterFunction(cc);
+
+	CreateSecretFunction jwt = {SECRET_TYPE, "oauth_jwt_bearer", CreateJwtBearer, {}};
+	for (auto key : {"instance", "client_id", "client_secret", "oauth_scope", "jwt_subject", "jwt_key_id", "private_key_path"}) {
+		jwt.named_parameters[key] = LogicalType::VARCHAR;
+	}
+	loader.RegisterFunction(jwt);
 }
 
 static void PageSizeIsPositive(ClientContext &, SetScope, Value &v) {
@@ -180,7 +233,17 @@ Credentials ResolveCredentials(ClientContext &context, const string &secret_name
 	c.instance = Field(kv, "instance");
 	if (kv.GetProvider() == "oauth_client_credentials") {
 		c.kind = AuthKind::OAUTH_CLIENT_CREDENTIALS;
+	} else if (kv.GetProvider() == "oauth_jwt_bearer") {
+		c.kind = AuthKind::OAUTH_JWT_BEARER;
+	} else if (kv.GetProvider() == "oauth_authorization_code") {
+		c.kind = AuthKind::OAUTH_AUTHORIZATION_CODE;
 	}
+	c.jwt_subject = Field(kv, "jwt_subject");
+	c.jwt_key_id = Field(kv, "jwt_key_id");
+	c.private_key_path = Field(kv, "private_key_path");
+	c.redirect_uri = Field(kv, "redirect_uri");
+	c.refresh_token = Field(kv, "refresh_token");
+	c.login_id = Field(kv, "login_id");
 	c.username = Field(kv, "username");
 	c.password = Field(kv, "password");
 	c.client_id = Field(kv, "client_id");

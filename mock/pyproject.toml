@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Wire-compatible ServiceNow REST API mock for duckdb-servicenow tests"
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=51.0.1",
     "duckdb>=1.5.4",
     "flask>=3.1.0",
 ]

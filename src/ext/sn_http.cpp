@@ -1,4 +1,5 @@
 #include "sn_http.hpp"
+#include "sn_oauth.hpp"
 
 #include "duckdb_compat.hpp"
 #include "sn_proxy.hpp"
@@ -46,9 +47,17 @@ std::mutex token_mutex;
 std::unordered_map<string, CachedToken> token_cache;
 std::unordered_set<string> token_requests; // credentials a token is being fetched for
 
-string Fingerprint(const Credentials &c) {
-	return c.instance + "|" + c.client_id + "|" + std::to_string(std::hash<string> {}(c.client_secret)) + "|" +
-	       c.oauth_scope;
+//! The login identity a token belongs to (docs/design/phase-11-logins.md §2.1): two users of one OAuth app never share one.
+string TokenKey(ClientContext &context, const Credentials &c) {
+	switch (c.kind) {
+	case AuthKind::OAUTH_JWT_BEARER:
+		return LoginIdentity({"jwt_bearer", c.instance, c.client_id, Sha256Hex(c.client_secret), c.jwt_subject, c.jwt_key_id,
+		                      Sha256Hex(ReadCredentialFile(context, "PRIVATE_KEY_PATH", c.private_key_path)), c.oauth_scope});
+	case AuthKind::OAUTH_AUTHORIZATION_CODE:
+		return LoginIdentity({"authorization_code", c.instance, c.client_id, c.login_id, c.oauth_scope});
+	default:
+		return LoginIdentity({"client_credentials", c.instance, c.client_id, Sha256Hex(c.client_secret), c.oauth_scope});
+	}
 }
 
 string EnvOr(const char *name) {
@@ -455,10 +464,11 @@ void SnClient::Sleep(long ms) {
 }
 
 HttpResponse SnClient::Exchange(const string &method, const string &target, const string &body,
-                                const string &content_type, const string &authorization) {
+                                const string &content_type, const string &authorization, Repeat repeat) {
 	const auto key = PoolKey(instance, creds, ca_file);
-	// what may be sent twice: reads, and the request for a token. Anything else gets a connection of its own.
-	const bool repeatable = method == "GET" || target == "/oauth_token.do";
+	// what may be sent twice: reads, and what the caller says is safe (the client credentials grant). Anything else gets a
+	// connection of its own: an authorization code, a refresh token or a JWT id works once.
+	const bool repeatable = repeat == Repeat::SAFE || (repeat == Repeat::BY_METHOD && method == "GET");
 	const bool login = target == "/oauth_token.do";
 	const bool page = report_heavy && method == "GET";
 	const bool hurried = deadline != std::chrono::steady_clock::time_point();
@@ -579,7 +589,7 @@ string SnClient::Redact(const string &text) const {
 	    creds.password, creds.client_secret, UrlEncode(creds.password), UrlEncode(creds.client_secret), last_token,
 	    JsonEscaped(creds.password), JsonEscaped(creds.client_secret),
 	    duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password)};
-	return RedactSecrets(text, secrets);
+	return LiveSecrets().Redact(RedactSecrets(text, secrets));
 }
 
 string SnClient::Advice(int status) const {
@@ -610,11 +620,67 @@ string SnClient::Advice(int status) const {
 	}
 }
 
+SnClient::Token SnClient::FetchToken() {
+	const string form_type = "application/x-www-form-urlencoded";
+	QueryParams form;
+	if (creds.kind == AuthKind::OAUTH_JWT_BEARER) {
+		const auto pem = ReadCredentialFile(context, "PRIVATE_KEY_PATH", creds.private_key_path);
+		for (int attempt = 0;; attempt++) {
+			JwtRequest req;
+			req.client_id = creds.client_id;
+			req.subject = creds.jwt_subject;
+			req.key_id = creds.jwt_key_id;
+			string assertion;
+			try {
+				assertion = MakeAssertion(req, pem);
+			} catch (std::exception &e) {
+				throw InvalidInputException("servicenow: PRIVATE_KEY_PATH '" + creds.private_key_path + "': " + e.what());
+			}
+			LiveSecrets().Add(assertion);
+			form = {{"grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"}, {"client_id", creds.client_id}};
+			if (!creds.client_secret.empty()) {
+				form.emplace_back("client_secret", creds.client_secret);
+			}
+			form.emplace_back("assertion", assertion);
+			// never resent: a JWT id works once. A busy instance gets a new assertion.
+			auto r = Exchange("POST", "/oauth_token.do", QueryString(form), form_type, "", Repeat::NEVER);
+			if ((r.status == 429 || r.status == 502 || r.status == 503 || r.status == 504) && attempt < max_retries) {
+				Sleep(500L << std::min(attempt, 5));
+				continue;
+			}
+			if (r.status < 200 || r.status >= 300) {
+				throw IOException("ServiceNow refused the JWT of secret '" + creds.secret_name + "' (" + DescribeOAuthError(r.body) +
+				                  "). Check that JWT_KEY_ID names the certificate of PRIVATE_KEY_PATH in the instance's JWT "
+				                  "verifier map, and that JWT_SUBJECT is a user's user_name");
+			}
+			auto a = ParseTokenAnswer(r.body);
+			if (a.access_token.empty()) {
+				throw IOException("ServiceNow's answer to the JWT of secret '" + creds.secret_name + "' has no access_token");
+			}
+			return {a.access_token, string(), a.expires_in};
+		}
+	}
+	form = {{"grant_type", "client_credentials"}, {"client_id", creds.client_id}, {"client_secret", creds.client_secret}};
+	if (!creds.oauth_scope.empty()) {
+		form.emplace_back("scope", creds.oauth_scope);
+	}
+	auto r = Exchange("POST", "/oauth_token.do", QueryString(form), form_type, "", Repeat::SAFE);
+	if (r.status < 200 || r.status >= 300) {
+		throw IOException(FormatError(ParseError(r.status, Redact(r.body)), "POST", "/oauth_token.do") + Advice(r.status));
+	}
+	auto a = ParseTokenAnswer(r.body);
+	if (a.access_token.empty()) {
+		throw IOException("ServiceNow token response from " + instance.base + "/oauth_token.do has no access_token. Check that "
+		                  "CLIENT_ID belongs to an OAuth client on this instance that allows the client credentials grant");
+	}
+	return {a.access_token, string(), a.expires_in};
+}
+
 string SnClient::AuthorizationHeader(bool force_refresh) {
 	if (creds.kind == AuthKind::BASIC) {
 		return "Basic " + duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password);
 	}
-	auto key = Fingerprint(creds);
+	auto key = TokenKey(context, creds);
 	const auto rejected = force_refresh ? last_token : string();
 	while (true) { // one stream fetches a token, the others wait for it
 		{
@@ -641,42 +707,15 @@ string SnClient::AuthorizationHeader(bool force_refresh) {
 			token_requests.erase(key);
 		}
 	} finished {key};
-	QueryParams form = {{"grant_type", "client_credentials"},
-	                    {"client_id", creds.client_id},
-	                    {"client_secret", creds.client_secret}};
-	if (!creds.oauth_scope.empty()) {
-		form.emplace_back("scope", creds.oauth_scope);
-	}
-	auto r = Exchange("POST", "/oauth_token.do", QueryString(form), "application/x-www-form-urlencoded", "");
-	if (r.status < 200 || r.status >= 300) {
-		throw IOException(FormatError(ParseError(r.status, Redact(r.body)), "POST", "/oauth_token.do") + Advice(r.status));
-	}
-	auto doc = yyjson_read(r.body.data(), r.body.size(), 0);
-	string token;
-	long expires_in = 1800;
-	if (doc) {
-		auto root = yyjson_doc_get_root(doc);
-		auto t = yyjson_obj_get(root, "access_token");
-		if (t && yyjson_is_str(t)) {
-			token = yyjson_get_str(t);
-		}
-		auto e = yyjson_obj_get(root, "expires_in");
-		if (e && yyjson_is_num(e)) {
-			expires_in = static_cast<long>(yyjson_get_num(e));
-		} else if (e && yyjson_is_str(e)) {
-			expires_in = std::atol(yyjson_get_str(e));
-		}
-		yyjson_doc_free(doc);
-	}
-	if (token.empty()) {
-		throw IOException("ServiceNow token response from " + instance.base + "/oauth_token.do has no access_token. Check that CLIENT_ID belongs to an OAuth client on this instance that allows the client "
-		                  "credentials grant");
-	}
-	last_token = token;
+	auto token = FetchToken();
+	LiveSecrets().Add(token.access_token);
+	last_token = token.access_token;
+	const auto expires_in = token.expires_in;
 	std::lock_guard<std::mutex> guard(token_mutex);
 	// refresh a minute early so a token never expires mid-request
-	token_cache[key] = {token, std::chrono::steady_clock::now() + std::chrono::seconds(expires_in > 120 ? expires_in - 60 : expires_in / 2)};
-	return "Bearer " + token;
+	token_cache[key] = {token.access_token,
+	                    std::chrono::steady_clock::now() + std::chrono::seconds(expires_in > 120 ? expires_in - 60 : expires_in / 2)};
+	return "Bearer " + token.access_token;
 }
 
 HttpResponse SnClient::SendRaw(const string &method, const string &path, const QueryParams &query, const string &body,

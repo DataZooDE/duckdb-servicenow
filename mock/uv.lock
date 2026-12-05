@@ -439,6 +439,7 @@ name = "mock-servicenow"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "duckdb" },
     { name = "flask" },
 ]
@@ -452,6 +453,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=51.0.1" },
     { name = "duckdb", specifier = ">=1.5.4" },
     { name = "flask", specifier = ">=3.1.0" },
 ]

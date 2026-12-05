@@ -1,0 +1,178 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+#include "sn_oauth.hpp"
+
+using namespace duckdb::servicenow;
+using Catch::Matchers::ContainsSubstring;
+
+namespace {
+
+//! A fresh 2048-bit RSA key as PEM (private) and the public key as PEM.
+struct TestKey {
+	std::string private_pem, public_pem;
+};
+
+TestKey MakeKey() {
+	std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_RSA_gen(2048), EVP_PKEY_free);
+	REQUIRE(key);
+	auto to_pem = [&](bool priv) {
+		std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), BIO_free);
+		if (priv) {
+			PEM_write_bio_PrivateKey(bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr);
+		} else {
+			PEM_write_bio_PUBKEY(bio.get(), key.get());
+		}
+		char *data = nullptr;
+		auto n = BIO_get_mem_data(bio.get(), &data);
+		return std::string(data, static_cast<size_t>(n));
+	};
+	return {to_pem(true), to_pem(false)};
+}
+
+bool Verify(const std::string &public_pem, const std::string &input, const std::string &signature) {
+	std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new_mem_buf(public_pem.data(), static_cast<int>(public_pem.size())), BIO_free);
+	std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+	std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+	EVP_DigestVerifyInit(ctx.get(), nullptr, EVP_sha256(), nullptr, key.get());
+	return EVP_DigestVerify(ctx.get(), reinterpret_cast<const unsigned char *>(signature.data()), signature.size(),
+	                        reinterpret_cast<const unsigned char *>(input.data()), input.size()) == 1;
+}
+
+} // namespace
+
+TEST_CASE("base64url: no padding, URL alphabet, round trip", "[oauth]") {
+	REQUIRE(Base64Url("") == "");
+	REQUIRE(Base64Url("f") == "Zg");
+	REQUIRE(Base64Url("fo") == "Zm8");
+	REQUIRE(Base64Url("foo") == "Zm9v");
+	REQUIRE(Base64Url(std::string("\xfb\xff\xfe", 3)) == "-__-");
+	for (auto s : {"", "a", "ab", "abc", "\xff\xfe\xfd\xfc", "{\"alg\":\"RS256\"}"}) {
+		REQUIRE(Base64UrlDecode(Base64Url(s)) == s);
+	}
+}
+
+TEST_CASE("login identity: SHA-256 over length-prefixed parts", "[oauth]") {
+	auto a = LoginIdentity({"authorization_code", "https://acme.service-now.com", "client", "login-alice", ""});
+	auto b = LoginIdentity({"authorization_code", "https://acme.service-now.com", "client", "login-bob", ""});
+	REQUIRE(a.size() == 64); // hex
+	REQUIRE(a != b);         // two users of one OAuth app never share a token
+	REQUIRE(a == LoginIdentity({"authorization_code", "https://acme.service-now.com", "client", "login-alice", ""}));
+	// length prefixes: moving a character between parts changes the key
+	REQUIRE(LoginIdentity({"ab", "c"}) != LoginIdentity({"a", "bc"}));
+	REQUIRE(LoginIdentity({"a", ""}) != LoginIdentity({"a"}));
+}
+
+TEST_CASE("JWT assertion: header, claims, RS256 signature, a new jti each time", "[oauth]") {
+	auto key = MakeKey();
+	JwtRequest req;
+	req.client_id = "cid-123";
+	req.subject = "svc.duckdb";
+	req.key_id = "duckdb-1";
+	req.now = 1765000000;
+	auto first = MakeAssertion(req, key.private_pem);
+	auto second = MakeAssertion(req, key.private_pem);
+	REQUIRE(first != second); // jti differs
+
+	auto dot1 = first.find('.'), dot2 = first.rfind('.');
+	REQUIRE(dot1 != std::string::npos);
+	REQUIRE(dot2 > dot1);
+	auto header = Base64UrlDecode(first.substr(0, dot1));
+	auto claims = Base64UrlDecode(first.substr(dot1 + 1, dot2 - dot1 - 1));
+	auto signature = Base64UrlDecode(first.substr(dot2 + 1));
+	REQUIRE(header == "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"duckdb-1\"}");
+	REQUIRE_THAT(claims, ContainsSubstring("\"iss\":\"cid-123\""));
+	REQUIRE_THAT(claims, ContainsSubstring("\"sub\":\"svc.duckdb\""));
+	REQUIRE_THAT(claims, ContainsSubstring("\"aud\":\"cid-123\""));
+	REQUIRE_THAT(claims, ContainsSubstring("\"iat\":1764999970")); // 30 s back: a slow local clock is no failure
+	REQUIRE_THAT(claims, ContainsSubstring("\"exp\":1765000300")); // 5 minutes
+	REQUIRE_THAT(claims, ContainsSubstring("\"jti\":\""));
+	REQUIRE(claims.find("nbf") == std::string::npos);
+	REQUIRE(Verify(key.public_pem, first.substr(0, dot2), signature));
+	REQUIRE_FALSE(Verify(MakeKey().public_pem, first.substr(0, dot2), signature));
+}
+
+TEST_CASE("JWT assertion: claims are JSON-escaped; no kid without a key id", "[oauth]") {
+	auto key = MakeKey();
+	JwtRequest req;
+	req.client_id = "c\"1";
+	req.subject = "a\\b";
+	req.now = 1765000000;
+	auto a = MakeAssertion(req, key.private_pem);
+	auto dot1 = a.find('.');
+	REQUIRE(Base64UrlDecode(a.substr(0, dot1)) == "{\"alg\":\"RS256\",\"typ\":\"JWT\"}");
+	auto claims = Base64UrlDecode(a.substr(dot1 + 1, a.rfind('.') - dot1 - 1));
+	REQUIRE_THAT(claims, ContainsSubstring("\"iss\":\"c\\\"1\""));
+	REQUIRE_THAT(claims, ContainsSubstring("\"sub\":\"a\\\\b\""));
+}
+
+TEST_CASE("private keys: an encrypted, broken or non-RSA key is refused with advice", "[oauth]") {
+	JwtRequest req;
+	req.client_id = "c";
+	req.subject = "s";
+	REQUIRE_THROWS_WITH(MakeAssertion(req, "not a key"),
+	                    ContainsSubstring("is not a PEM private key"));
+	auto key = MakeKey();
+	REQUIRE_NOTHROW(CheckPrivateKey(key.private_pem));
+	REQUIRE_THROWS_WITH(CheckPrivateKey(key.public_pem), ContainsSubstring("is not a PEM private key"));
+	REQUIRE_THROWS_WITH(CheckPrivateKey("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"),
+	                    ContainsSubstring("is encrypted; decrypt it with: openssl pkey -in <file> -out <file>"));
+	std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ec(EVP_EC_gen("P-256"), EVP_PKEY_free);
+	std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), BIO_free);
+	PEM_write_bio_PrivateKey(bio.get(), ec.get(), nullptr, nullptr, 0, nullptr, nullptr);
+	char *data = nullptr;
+	auto n = BIO_get_mem_data(bio.get(), &data);
+	REQUIRE_THROWS_WITH(CheckPrivateKey(std::string(data, static_cast<size_t>(n))), ContainsSubstring("is not an RSA key"));
+}
+
+TEST_CASE("token answers: access token, refresh token, expiry; a missing refresh token stays missing", "[oauth]") {
+	auto a = ParseTokenAnswer(R"({"access_token":"AT1","refresh_token":"RT2","scope":"useraccount","token_type":"Bearer","expires_in":1799})");
+	REQUIRE(a.access_token == "AT1");
+	REQUIRE(a.refresh_token == "RT2");
+	REQUIRE(a.expires_in == 1799);
+	auto b = ParseTokenAnswer(R"({"access_token":"AT1","expires_in":"1800"})");
+	REQUIRE(b.refresh_token.empty());
+	REQUIRE(b.expires_in == 1800);
+	REQUIRE(ParseTokenAnswer(R"({"access_token":"AT1"})").expires_in == 1800);
+	REQUIRE(ParseTokenAnswer("not json").access_token.empty());
+}
+
+TEST_CASE("OAuth errors: only known codes, the description bounded, nothing else echoed", "[oauth]") {
+	REQUIRE(DescribeOAuthError(R"({"error":"invalid_grant","error_description":"refresh token expired"})") ==
+	        "invalid_grant: refresh token expired");
+	REQUIRE(DescribeOAuthError(R"({"error":"access_denied"})") == "access_denied");
+	REQUIRE(OAuthErrorCode(R"({"error":"invalid_grant"})") == "invalid_grant");
+	// an unknown code is not repeated (it may carry anything)
+	REQUIRE(DescribeOAuthError(R"({"error":"RT-abc123secret"})") == "an OAuth error");
+	REQUIRE(OAuthErrorCode(R"({"error":"RT-abc123secret"})").empty());
+	REQUIRE(DescribeOAuthError("<html>login</html>") == "an OAuth error");
+	auto long_text = std::string(2000, 'x');
+	REQUIRE(DescribeOAuthError("{\"error\":\"invalid_client\",\"error_description\":\"" + long_text + "\"}").size() < 300);
+}
+
+TEST_CASE("redaction registry: raw, URL-encoded and JSON-escaped forms, bounded", "[oauth]") {
+	SecretRegistry reg(4);
+	reg.Add("a+b/c=d\"e");
+	auto text = std::string("raw a+b/c=d\"e url a%2Bb%2Fc%3Dd%22e json a+b\\/c=d\\\"e or a+b/c=d\\\"e");
+	auto out = reg.Redact(text);
+	REQUIRE(out.find("a+b/c=d") == std::string::npos);
+	REQUIRE(out.find("a%2Bb") == std::string::npos);
+	REQUIRE_THAT(out, ContainsSubstring("raw *** url *** json"));
+	reg.Add(""); // never redacts everything
+	REQUIRE(reg.Redact("abc") == "abc");
+	reg.Add("ab"); // too short to be a secret worth a registry entry
+	REQUIRE(reg.Redact("abc") == "abc");
+	for (int i = 0; i < 10; i++) {
+		reg.Add("secret-number-" + std::to_string(i));
+	}
+	REQUIRE(reg.Size() <= 4);
+	REQUIRE(reg.Redact("x secret-number-9 y") == "x *** y"); // the newest stay
+}

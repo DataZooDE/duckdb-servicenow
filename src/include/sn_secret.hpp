@@ -6,7 +6,7 @@ namespace duckdb {
 class ExtensionLoader;
 namespace servicenow {
 
-enum class AuthKind { BASIC, OAUTH_CLIENT_CREDENTIALS };
+enum class AuthKind { BASIC, OAUTH_CLIENT_CREDENTIALS, OAUTH_AUTHORIZATION_CODE, OAUTH_JWT_BEARER };
 
 struct Credentials {
 	string secret_name;
@@ -17,7 +17,19 @@ struct Credentials {
 	string client_id;
 	string client_secret;
 	string oauth_scope;
+	// oauth_jwt_bearer
+	string jwt_subject;
+	string jwt_key_id;
+	string private_key_path; // absolute; read through DuckDB's file system when a token is needed, never kept
+	// oauth_authorization_code
+	string redirect_uri;
+	string refresh_token; // as stored; the live one is in the token state (sn_http.cpp)
+	string login_id;      // random, not secret: names the login across refresh-token rotations
 };
+
+//! A key or certificate file read through DuckDB's file system (so enable_external_access and allowed paths apply).
+//! Throws InvalidInputException naming the option.
+string ReadCredentialFile(ClientContext &context, const string &option, const string &path);
 
 void RegisterSecrets(ExtensionLoader &loader);
 void RegisterSettings(ExtensionLoader &loader);

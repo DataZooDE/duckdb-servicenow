@@ -51,6 +51,17 @@ class Control:
     clients: dict[str, str] = field(default_factory=lambda: {"mock-client": "mock-secret"})
     client_users: dict[str, str] = field(default_factory=lambda: {"mock-client": "admin"})
     refresh: dict[str, tuple[str, str]] = field(default_factory=dict)  # token -> (client, user)
+    # authorization code (RFC 6749 + PKCE): public clients need no secret; each client has exactly one redirect URI
+    public_clients: set[str] = field(default_factory=lambda: {"mock-public"})
+    redirects: dict[str, str] = field(default_factory=lambda: {"mock-public": "http://localhost:65000/",
+                                                               "mock-client": "http://localhost:65000/"})
+    codes: dict[str, dict[str, str]] = field(default_factory=dict)
+    login_as: str = "admin"  # the user who "consents" in the mock's browser step
+    deny_consent: bool = False
+    rotate_refresh: bool = True  # a refresh returns a new refresh token, and the old one is dead
+    # JWT bearer: client -> {"public_pem", "kid" (optional), "secret": bool}
+    jwt_clients: dict[str, dict[str, Any]] = field(default_factory=dict)
+    jti_seen: set[str] = field(default_factory=set)
     rules: list[dict[str, Any]] = field(default_factory=list)
     acls: list[dict[str, Any]] = field(default_factory=list)
     row_acls: list[dict[str, Any]] = field(default_factory=list)  # {table, hide: encoded query}
@@ -559,12 +570,74 @@ def create_app() -> Flask:
                         "unserviced_requests": []})
 
     # ------------------------------------------------------------ oauth
-    def _token_response(client_id: str, user: str) -> Response:
+    def _token_response(client_id: str, user: str, refresh: str | None = None) -> Response:
         access = auth.issue(user, ttl=ctl.token_ttl)
-        refresh = secrets.token_urlsafe(32)
+        refresh = refresh or secrets.token_urlsafe(32)
         ctl.refresh[refresh] = (client_id, user)
         return jsonify({"access_token": access, "refresh_token": refresh, "scope": "useraccount",
                         "token_type": "Bearer", "expires_in": ctl.token_ttl})
+
+    def _b64url_decode(text: str) -> bytes:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+    def _jwt_user(client_id: str, assertion: str) -> str:
+        """The user of a valid assertion, or an error text starting with '!'."""
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        conf = ctl.jwt_clients.get(client_id)
+        if conf is None:
+            return "!no JWT verifier for this client"
+        try:
+            h, c, sig = assertion.split(".")
+            header, claims = json.loads(_b64url_decode(h)), json.loads(_b64url_decode(c))
+            key = serialization.load_pem_public_key(conf["public_pem"].encode())
+            key.verify(_b64url_decode(sig), f"{h}.{c}".encode(), padding.PKCS1v15(), hashes.SHA256())
+        except InvalidSignature:
+            return "!Invalid JWT signature"
+        except Exception as e:  # noqa: BLE001
+            return f"!Malformed JWT: {type(e).__name__}"
+        now = time.time()
+        if header.get("alg") != "RS256":
+            return "!JWT alg must be RS256"
+        if conf.get("kid") and header.get("kid") != conf["kid"]:
+            return "!No key for this kid"
+        if claims.get("iss") != client_id or claims.get("aud") != client_id:
+            return "!JWT iss/aud mismatch"
+        if not isinstance(claims.get("exp"), int) or claims["exp"] < now:
+            return "!JWT expired"
+        if not isinstance(claims.get("iat"), int) or claims["iat"] > now + 5:
+            return "!JWT issued in the future"
+        jti = claims.get("jti")
+        if not jti or jti in ctl.jti_seen:
+            return "!JWT jti reused"
+        ctl.jti_seen.add(jti)
+        user = claims.get("sub", "")
+        if user not in auth.users:
+            return "!No user with this user_name"
+        return user
+
+    @app.get("/oauth_auth.do")
+    def oauth_auth() -> Response:
+        a = request.args
+        client_id, redirect, state = a.get("client_id", ""), a.get("redirect_uri", ""), a.get("state", "")
+        if client_id not in ctl.public_clients and client_id not in ctl.clients:
+            return _oauth_error(400, "invalid_client", "Unknown client")
+        if ctl.redirects.get(client_id) != redirect:  # compared exactly, as ServiceNow does
+            return _oauth_error(400, "invalid_request", "redirect_uri does not match the registered one")
+        if a.get("response_type") != "code" or a.get("code_challenge_method") != "S256" or not a.get("code_challenge"):
+            return _oauth_error(400, "invalid_request", "PKCE with S256 is required")
+        sep = "&" if "?" in redirect else "?"
+        if ctl.deny_consent:
+            target = f"{redirect}{sep}{urlencode({'error': 'access_denied', 'error_description': 'The user denied access', 'state': state})}"
+        else:
+            code = secrets.token_urlsafe(24)
+            ctl.codes[code] = {"client": client_id, "user": ctl.login_as, "redirect": redirect,
+                               "challenge": a["code_challenge"]}
+            target = f"{redirect}{sep}{urlencode({'code': code, 'state': state})}"
+        resp = Response(status=302)
+        resp.headers["Location"] = target
+        return resp
 
     def _oauth_error(status: int, error: str, desc: str) -> Response:
         resp = jsonify({"error": error, "error_description": desc})
@@ -575,9 +648,30 @@ def create_app() -> Flask:
     def oauth_token() -> Response:
         f = request.form
         client_id = f.get("client_id", "")
-        if ctl.clients.get(client_id) != f.get("client_secret") or not client_id:
-            return _oauth_error(401, "access_denied", "Client authentication failed")
         grant = f.get("grant_type")
+        public = client_id in ctl.public_clients and grant in ("authorization_code", "refresh_token") and not f.get("client_secret")
+        jwt_open = grant == "urn:ietf:params:oauth:grant-type:jwt-bearer" and not ctl.jwt_clients.get(client_id, {}).get("secret", True)
+        if not public and not jwt_open and (ctl.clients.get(client_id) != f.get("client_secret") or not client_id):
+            return _oauth_error(401, "access_denied", "Client authentication failed")
+        if grant == "authorization_code":
+            entry = ctl.codes.pop(f.get("code", ""), None)  # a code works once
+            if entry is None or entry["client"] != client_id:
+                return _oauth_error(400, "invalid_grant", "Invalid authorization code")
+            if entry["redirect"] != f.get("redirect_uri"):
+                return _oauth_error(400, "invalid_grant", "redirect_uri does not match")
+            verifier = f.get("code_verifier", "").encode()
+            import hashlib
+            if base64.urlsafe_b64encode(hashlib.sha256(verifier).digest()).rstrip(b"=").decode() != entry["challenge"]:
+                return _oauth_error(400, "invalid_grant", "PKCE verification failed")
+            return _token_response(client_id, entry["user"])
+        if grant == "urn:ietf:params:oauth:grant-type:jwt-bearer":
+            user = _jwt_user(client_id, f.get("assertion", ""))
+            if user.startswith("!"):
+                return _oauth_error(401, "access_denied", user[1:])
+            resp = _token_response(client_id, user)
+            body = resp.get_json()
+            ctl.refresh.pop(body.pop("refresh_token"), None)  # the JWT grant issues no refresh token
+            return jsonify(body)
         if grant == "password":
             if auth.users.get(f.get("username", "")) != f.get("password") or not f.get("username"):
                 return _oauth_error(401, "access_denied", "Invalid user credentials")
@@ -585,10 +679,14 @@ def create_app() -> Flask:
         if grant == "client_credentials":
             return _token_response(client_id, ctl.client_users.get(client_id, "admin"))
         if grant == "refresh_token":
-            entry = ctl.refresh.pop(f.get("refresh_token", ""), None)
+            old = f.get("refresh_token", "")
+            entry = ctl.refresh.get(old)
             if entry is None or entry[0] != client_id:
-                return _oauth_error(401, "access_denied", "Invalid refresh token")
-            return _token_response(client_id, entry[1])
+                return _oauth_error(401, "invalid_grant", "Invalid refresh token")
+            if ctl.rotate_refresh:
+                ctl.refresh.pop(old, None)
+                return _token_response(client_id, entry[1])
+            return _token_response(client_id, entry[1], refresh=old)
         return _oauth_error(400, "unsupported_grant_type", f"Grant type {grant} is not supported by the mock")
 
     # ------------------------------------------------------------ control
@@ -617,6 +715,18 @@ def create_app() -> Flask:
                 setattr(ctl, k, int(v))
             if k in ("fixed_ms", "cell_ms"):
                 setattr(ctl, k, float(v))
+            if k in ("deny_consent", "rotate_refresh"):
+                setattr(ctl, k, bool(v))
+            if k == "login_as":
+                ctl.login_as = str(v)
+            if k == "jwt_clients":
+                ctl.jwt_clients = dict(v)
+            if k == "clients":  # {"id": "secret"}, added to the defaults
+                ctl.clients.update(v)
+            if k == "redirects":
+                ctl.redirects.update(v)
+            if k == "public_clients":
+                ctl.public_clients.update(v)
         return jsonify({"ok": True})
 
     @app.post("/__mock/rules")
