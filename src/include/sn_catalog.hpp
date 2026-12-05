@@ -16,6 +16,9 @@ Credentials CredentialsOf(ClientContext &context, const string &catalog);
 //! The ServiceNow schema of a table of an attached catalog. Throws if `catalog` is not one.
 TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table);
 
+//! The catalog entry of a table of an attached catalog, loaded. Throws if there is none.
+TableCatalogEntry &CatalogTable(ClientContext &context, const string &catalog, const string &table);
+
 //! The text field that a reference to table `name` of the same catalog shows; "" if that is not certain. Never fails.
 string ShownField(ClientContext &context, TableCatalogEntry &table, const string &name);
 

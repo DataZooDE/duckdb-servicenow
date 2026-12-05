@@ -793,14 +793,18 @@ Credentials CredentialsOf(ClientContext &context, const string &catalog) {
 	return GetSnCatalog(context, catalog).Config().creds;
 }
 
-TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table) {
+TableCatalogEntry &CatalogTable(ClientContext &context, const string &catalog, const string &table) {
 	auto &sn = GetSnCatalog(context, catalog);
 	auto entry = sn.Main().Table(context, StringUtil::Lower(table));
 	if (!entry) {
 		throw CatalogException("ServiceNow table '" + table + "' does not exist on " + sn.Config().creds.instance +
 		                       ", or this user may not see it");
 	}
-	return entry->sn;
+	return *entry;
+}
+
+TableSchema DescribeTable(ClientContext &context, const string &catalog, const string &table) {
+	return CatalogTable(context, catalog, table).Cast<SnTable>().sn;
 }
 
 string ShownField(ClientContext &context, TableCatalogEntry &table, const string &name) {

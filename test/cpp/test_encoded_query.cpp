@@ -68,3 +68,40 @@ TEST_CASE("any text is survived", "[encoded_query]") {
 		QueryFields(text);
 	}
 }
+
+static std::string Groups(const std::string &encoded) {
+	std::string out;
+	for (auto &g : QueryGroups(encoded)) {
+		out += "[" + g + "]";
+	}
+	return out;
+}
+
+TEST_CASE("the groups of a query that ^NQ joins with OR", "[encoded_query]") {
+	CHECK(Groups("") == "[]");
+	CHECK(Groups("active=true") == "[active=true]");
+	CHECK(Groups("a=1^ORb=2^NQc=3") == "[a=1^ORb=2][c=3]");
+	CHECK(Groups("a=1^NQ b=2^ NQc=3") == "[a=1][ b=2][c=3]");
+	CHECK(Groups("a=x^^NQb=2") == "[a=x^^NQb=2]");       // a '^' in a value
+	CHECK(Groups("a=x^^^NQb=2") == "[a=x^^][b=2]");       // a value that ends with '^'
+	CHECK(Groups("a=1^NQ") == "[a=1][]");                 // an empty group is reported, not dropped
+	CHECK(Groups("NQa=1") == "[a=1]");                    // NQ in front of the first condition joins nothing
+	CHECK(Groups("a=1^RLQUERYtask_sla.task,>=1^stage=x^NQstage=y^ENDRLQUERY^NQb=2") ==
+	      "[a=1^RLQUERYtask_sla.task,>=1^stage=x^NQstage=y^ENDRLQUERY][b=2]");
+}
+
+TEST_CASE("a condition for the whole query goes into every group", "[encoded_query]") {
+	// ^NQ starts a new query that is OR'ed with the ones before: a condition at the end belongs to the last group only
+	// (on an instance, 2026-12-05: sys_id>X at the end returned 18 records where 9 were right)
+	CHECK(AndEachGroup("", "c=1") == "c=1");
+	CHECK(AndEachGroup("a=1", "") == "a=1");
+	CHECK(AndEachGroup("a=1", "c=1") == "a=1^c=1");
+	CHECK(AndEachGroup("a=1^NQb=2", "c=1^d=2") == "a=1^c=1^d=2^NQb=2^c=1^d=2");
+	CHECK(AndEachGroup("a=1^ORb=2^NQe=3", "c=1") == "a=1^ORb=2^c=1^NQe=3^c=1"); // OR binds tighter than ^
+	CHECK(AndEachGroup("a=x^^NQb=2", "c=1") == "a=x^^NQb=2^c=1");
+	CHECK(AndEachGroup("a=1^EQ", "c=1") == "a=1^c=1"); // EQ ends a query: what follows it would be ignored
+	CHECK(AndEachGroup("a=1^EQ^NQb=2^EQ", "c=1") == "a=1^c=1^NQb=2^c=1");
+	CHECK(AndEachGroup("a=x^^^EQ", "c=1") == "a=x^^^c=1");  // a value that ends with '^', then EQ
+	CHECK(AndEachGroup("a=x^^EQ", "c=1") == "a=x^^EQ^c=1"); // the value is "x^EQ"
+	CHECK(AndEachGroup("a=EQ", "c=1") == "a=EQ^c=1");
+}

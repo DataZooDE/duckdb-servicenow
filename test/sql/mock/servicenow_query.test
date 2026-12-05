@@ -1,0 +1,175 @@
+# name: test/sql/mock/servicenow_query.test
+# description: servicenow_query(): a hand-written encoded query, read like the table itself; ^NQ groups across pages, streams and pushdown
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE MACRO log(tbl) AS (SELECT coalesce(string_agg((e->>'$.args.sysparm_query'), ' | ' ORDER BY (e->>'$.ts')::DOUBLE), 'nothing')
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE e->>'$.path' = '/api/now/table/' || tbl);
+
+statement ok
+CREATE MACRO requests(prefix) AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE starts_with(e->>'$.path', prefix));
+
+statement ok
+CREATE TABLE local AS SELECT * FROM sn.incident;
+
+# the same columns and types as the table
+query I
+SELECT (SELECT list((column_name, column_type)) FROM (DESCRIBE SELECT * FROM servicenow_query('sn', 'incident', 'active=true')))
+     = (SELECT list((column_name, column_type)) FROM (DESCRIBE sn.incident));
+----
+true
+
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^priority=1'))
+     = (SELECT list(number ORDER BY number) FROM local WHERE active AND priority.value = '1');
+----
+true
+
+# an empty query is the whole table
+query I
+SELECT count(*) = (SELECT count(*) FROM local) FROM servicenow_query('sn', 'incident', '');
+----
+true
+
+# ^NQ: OR of whole queries. The key of the next page must go into each of them, or the first group is read again from the start
+statement ok
+SET servicenow_page_size = 3;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^priority=1^NQcategory=network^ORpriority=5'))
+     = (SELECT list(number ORDER BY number) FROM local WHERE (active AND priority.value = '1') OR category.value = 'network' OR priority.value = '5');
+----
+true
+
+query I
+SELECT bool_and(q = '' OR regexp_matches(q, '^active=true\^priority=1\^sys_id>[0-9a-f]+\^NQcategory=network\^ORpriority=5\^sys_id>[0-9a-f]+\^ORDERBYsys_id$')
+              OR q = 'active=true^priority=1^NQcategory=network^ORpriority=5^ORDERBYsys_id')
+FROM (SELECT unnest(string_split(log('incident'), ' | ')) AS q);
+----
+true
+
+# a WHERE on the result is sent too, into each group
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^NQcategory=network') WHERE priority.value = '3')
+     = (SELECT list(number ORDER BY number) FROM local WHERE (active OR category.value = 'network') AND priority.value = '3');
+----
+true
+
+query II
+EXPLAIN SELECT number FROM servicenow_query('sn', 'incident', 'active=true^NQcategory=network') WHERE priority.value = '3';
+----
+physical_plan	<REGEX>:.*active=true\^priority=3\^NQcategory=network\^priority=3.*
+
+# several streams: their key ranges go into each group as well
+statement ok
+SET servicenow_max_streams = 4;
+
+statement ok
+SET servicenow_partition_threshold = 0;
+
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'priority=2^NQpriority=4'))
+     = (SELECT list(number ORDER BY number) FROM local WHERE priority.value IN ('2', '4'));
+----
+true
+
+statement ok
+RESET servicenow_max_streams;
+
+statement ok
+RESET servicenow_partition_threshold;
+
+statement ok
+RESET servicenow_page_size;
+
+# first rows and LIMIT, as on the table
+query I
+SELECT (SELECT list(number) FROM (SELECT number FROM servicenow_query('sn', 'incident', 'priority=1^NQpriority=2') ORDER BY sys_updated_on DESC, number LIMIT 4))
+     = (SELECT list(number) FROM (SELECT number FROM local WHERE priority.value IN ('1', '2') ORDER BY sys_updated_on DESC, number LIMIT 4));
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT number FROM servicenow_query('sn', 'incident', 'active=true^NQactive=false') LIMIT 7);
+----
+7
+
+# counted by the instance when that is switched on: the same query in each group
+statement ok
+SET servicenow_aggregate_pushdown = true;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) = (SELECT count(*) FROM local WHERE (active AND priority.value = '1') OR category.value = 'network')
+FROM servicenow_query('sn', 'incident', 'active=true^priority=1^NQcategory=network');
+----
+true
+
+query II
+SELECT requests('/api/now/stats/incident'), requests('/api/now/table/incident');
+----
+1	0
+
+statement ok
+RESET servicenow_aggregate_pushdown;
+
+# what the instance would ignore or apply differently is an error before anything is sent
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'activ=true');
+----
+<REGEX>:.*servicenow_query.*activ.*active.*
+
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'active=true^ORDERBYnumber');
+----
+<REGEX>:.*servicenow_query: ORDERBYnumber.*ORDER BY.*
+
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'active=true^GROUPBYpriority');
+----
+<REGEX>:.*servicenow_query: GROUPBYpriority.*servicenow_aggregate.*
+
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'active=true^NQ');
+----
+<REGEX>:.*servicenow_query: group 2 of the encoded query is empty.*
+
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', NULL);
+----
+<REGEX>:.*servicenow_query: the catalog, the table and the encoded query must not be NULL.*
+
+statement error
+SELECT * FROM servicenow_query('sn', 'incidnt', 'active=true');
+----
+<REGEX>:.*ServiceNow table 'incidnt' does not exist.*
+
+statement error
+SELECT * FROM servicenow_query('memory', 'incident', 'active=true');
+----
+<REGEX>:.*memory.*not.*ServiceNow.*

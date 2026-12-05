@@ -125,5 +125,66 @@ std::vector<QueryField> QueryFields(const std::string &encoded) {
 	return out;
 }
 
+std::vector<std::string> QueryGroups(const std::string &encoded) {
+	std::vector<std::vector<std::string>> groups(1);
+	std::string block_end; // inside a block about other tables
+	size_t start = 0;
+	for (size_t i = 0; i <= encoded.size(); i++) {
+		if (i < encoded.size() && encoded[i] == '^' && i + 1 < encoded.size() && encoded[i + 1] == '^') {
+			i++; // a '^' in a value
+			continue;
+		}
+		if (i < encoded.size() && encoded[i] != '^') {
+			continue;
+		}
+		auto term = encoded.substr(start, i - start); // as written
+		start = i + 1;
+		const auto text = SkipSpace(term);
+		if (!block_end.empty()) {
+			block_end = StartsWith(text, block_end.c_str()) ? "" : block_end;
+		} else if (StartsWith(text, "NQ")) {
+			if (groups.size() > 1 || !groups[0].empty()) { // NQ before the first condition joins nothing
+				groups.emplace_back();
+			}
+			term = text.substr(2);
+		} else if (StartsWithAny(text, {"RLQUERY", "SUBQUERY"})) {
+			block_end = StartsWith(text, "R") ? "ENDRLQUERY" : "ENDSUBQUERY";
+		}
+		groups.back().push_back(term);
+	}
+	std::vector<std::string> out;
+	for (auto &terms : groups) {
+		std::string g;
+		for (size_t t = 0; t < terms.size(); t++) {
+			g += (t ? "^" : "") + terms[t];
+		}
+		out.push_back(g);
+	}
+	return out;
+}
+
+std::string AndEachGroup(const std::string &encoded, const std::string &conditions) {
+	if (encoded.empty() || conditions.empty()) {
+		return encoded + conditions;
+	}
+	std::string out;
+	for (auto &group : QueryGroups(encoded)) {
+		auto g = group; // without a final EQ, which ends a query: what follows it would be ignored
+		if (SkipSpace(g) == "EQ") {
+			g.clear();
+		} else if (g.size() > 3 && g.compare(g.size() - 2, 2, "EQ") == 0) {
+			size_t carets = 0; // "^^" is a '^' in a value
+			while (carets < g.size() - 2 && g[g.size() - 3 - carets] == '^') {
+				carets++;
+			}
+			if (carets % 2 == 1) {
+				g.resize(g.size() - 3);
+			}
+		}
+		out += (out.empty() ? "" : "^NQ") + (g.empty() ? conditions : g + "^" + conditions);
+	}
+	return out;
+}
+
 } // namespace servicenow
 } // namespace duckdb

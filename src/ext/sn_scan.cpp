@@ -1,6 +1,9 @@
 #include "sn_scan.hpp"
 #include "sn_catalog.hpp"
 #include "sn_decode.hpp"
+#include "sn_encoded_query.hpp"
+#include "sn_fields.hpp"
+#include "sn_functions.hpp"
 #include "sn_expression.hpp"
 #include "sn_http.hpp"
 #include "sn_meta.hpp"
@@ -103,6 +106,13 @@ struct ScanBind : public TableFunctionData {
 	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
 	std::set<string> conditions; // the parts of both queries: DuckDB may offer a filter it keeps more than once
 	string optional_query; // narrows the result further where the instance allows it; DuckDB checks these filters in any case
+	string raw_query;      // servicenow_query(): written by the user; ^NQ groups get every other condition each
+	idx_t groups = 1;      // of raw_query
+
+	//! The encoded query for `conditions` on top of the user's.
+	string Within(const string &conditions) const {
+		return AndEachGroup(raw_query, conditions);
+	}
 };
 
 string And(const string &a, const string &b) {
@@ -182,8 +192,11 @@ void FetchPage(const ScanBind &bind, ScanState &state, Stream &stream, idx_t lim
 	const idx_t page_size = state.page_size;
 	limit = limit == 0 ? page_size : MinValue(limit, page_size);
 	auto path = TablePath(bind.schema.name);
-	QueryParams params = {{"sysparm_query", (state.query.empty() ? string() : state.query + "^") +
-	                                            RangeQuery(stream.range, stream.cursor.last_sys_id) + "ORDERBYsys_id"},
+	auto keys = RangeQuery(stream.range, stream.cursor.last_sys_id);
+	if (!keys.empty()) {
+		keys.pop_back(); // its '^'
+	}
+	QueryParams params = {{"sysparm_query", And(bind.Within(And(state.query, keys)), "ORDERBYsys_id")},
 	                      {"sysparm_display_value", state.mode == DisplayMode::ALL       ? "all"
 	                                                : state.mode == DisplayMode::DISPLAY ? "true"
 	                                                                                     : "false"},
@@ -275,7 +288,7 @@ string TopBound(ClientContext &context, const ScanBind &bind, const string &quer
 		for (auto limit : {MaxValue<idx_t>(kFirstTopRows, bind.top_rows * 2), kMoreTopRows}) {
 			ResultDoc page;
 			auto r = GetRows(client, TablePath(bind.schema.name),
-			                 {{"sysparm_query", And(query, c.name + "ISNOTEMPTY^ORDERBY" + (bind.top_desc ? "DESC" : "") + c.name)},
+			                 {{"sysparm_query", And(bind.Within(And(query, c.name + "ISNOTEMPTY")), "ORDERBY" + string(bind.top_desc ? "DESC" : "") + c.name)},
 			                  {"sysparm_display_value", "false"},
 			                  {"sysparm_exclude_reference_link", "true"},
 			                  {"sysparm_no_count", "true"},
@@ -349,14 +362,14 @@ void Plan(ClientContext &context, const ScanBind &bind, ScanState &state) {
 		}
 	} catch (ForbiddenException &e) {
 		if (bind.optional_query.empty()) {
-			ExplainForbiddenField(e, bind.creds, bind.schema.name, bind.pushed_query);
+			ExplainForbiddenField(e, bind.creds, bind.schema.name, bind.Within(bind.pushed_query));
 			throw;
 		}
 		state.query = bind.pushed_query;
 		try {
 			FetchPage(bind, state, stream, bind.first_page);
 		} catch (ForbiddenException &again) {
-			ExplainForbiddenField(again, bind.creds, bind.schema.name, bind.pushed_query);
+			ExplainForbiddenField(again, bind.creds, bind.schema.name, bind.Within(bind.pushed_query));
 			throw;
 		}
 	}
@@ -836,13 +849,13 @@ void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData
 		return ShownField(context, *bind.entry, table);
 	};
 	vector<Translation> parts, optional;
-	idx_t bytes = UrlEncode(And(bind.pushed_query, bind.optional_query)).size();
+	idx_t bytes = UrlEncode(bind.Within(And(bind.pushed_query, bind.optional_query))).size();
 	for (idx_t i = 0; i < filters.size();) {
 		Pred p;
 		Translation t;
 		if (ToPred(*filters[i], get, bind, p)) {
 			t = Translate(p, bind.schema, display_of);
-			auto size = UrlEncode(t.query).size() + 3; // and the '^' in front
+			auto size = (UrlEncode(t.query).size() + 3) * bind.groups; // and the '^' in front, in each group
 			if (t.pushed != Pushed::REFUSED && bind.conditions.count(t.query)) {
 				t.query.clear(); // is sent already
 			} else if (bytes + size > kMaxQueryBytes) {
@@ -867,14 +880,14 @@ void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData
 //! and each condition sent narrows it.
 unique_ptr<NodeStatistics> Cardinality(ClientContext &, const FunctionData *bind_data) {
 	auto &bind = bind_data->Cast<ScanBind>();
-	return make_uniq<NodeStatistics>(And(bind.pushed_query, bind.optional_query).empty() ? 100000 : 10000);
+	return make_uniq<NodeStatistics>(bind.Within(And(bind.pushed_query, bind.optional_query)).empty() ? 100000 : 10000);
 }
 
 InsertionOrderPreservingMap<string> ToString(TableFunctionToStringInput &input) {
 	InsertionOrderPreservingMap<string> result;
 	auto &bind = input.bind_data->Cast<ScanBind>();
 	result["Table"] = bind.schema.name;
-	auto query = And(bind.pushed_query, bind.optional_query);
+	auto query = bind.Within(And(bind.pushed_query, bind.optional_query));
 	result["Encoded Query"] = query.empty() ? "none (reads the whole table)" : query;
 	if (bind.top_rows > 0) {
 		result["First Rows"] = std::to_string(bind.top_rows) + " by " + bind.schema.columns[bind.top].name + (bind.top_desc ? " DESC" : "");
@@ -945,7 +958,72 @@ void FailuresScan(ClientContext &, TableFunctionInput &input, DataChunk &output)
 }
 } // namespace
 
+namespace {
+const char *const kQuery = "servicenow_query";
+
+unique_ptr<FunctionData> QueryBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                   duckdb_compat::BindNames &names) {
+	for (auto &v : input.inputs) {
+		if (v.IsNull()) {
+			throw BinderException(string(kQuery) + ": the catalog, the table and the encoded query must not be NULL");
+		}
+	}
+	const auto catalog = input.inputs[0].ToString();
+	auto &entry = CatalogTable(context, catalog, input.inputs[1].ToString());
+	auto schema = DescribeTable(context, catalog, duckdb_compat::Str(entry.name));
+	const auto raw = input.inputs[2].ToString();
+	for (auto &f : QueryFields(raw)) { // the scan reads in the order of sys_id; SQL sorts and groups
+		if (StringUtil::StartsWith(f.term, "ORDERBY")) {
+			throw BinderException(string(kQuery) + ": " + f.term + " in encoded_query: the records are read in the order of their sys_id. "
+			                      "Sort with ORDER BY in SQL; with LIMIT, the instance's order is used where that is safe");
+		}
+		if (StringUtil::StartsWith(f.term, "GROUPBY")) {
+			throw BinderException(string(kQuery) + ": " + f.term + " in encoded_query: group with GROUP BY in SQL, or let the instance "
+			                      "count with servicenow_aggregate('" + catalog + "', '" + schema.name + "', query := ..., group_by := [...])");
+		}
+	}
+	const auto groups = QueryGroups(raw);
+	for (idx_t i = 0; i < groups.size() && !raw.empty(); i++) {
+		if (StringUtil::Replace(StringUtil::Replace(groups[i], " ", ""), "\n", "").empty()) { // an instance would ignore it
+			throw BinderException(string(kQuery) + ": group " + std::to_string(i + 1) + " of the encoded query is empty: write a condition "
+			                      "after each ^NQ, or leave the ^NQ out");
+		}
+	}
+	FieldResolver(context, kQuery, catalog, schema).CheckQuery(raw, "encoded_query");
+	auto data = MakeScanBind(context, CredentialsOf(context, catalog), schema, entry);
+	auto &bind = static_cast<ScanBind &>(*data);
+	bind.raw_query = raw;
+	bind.groups = groups.size();
+	vector<string> column_names;
+	for (auto &c : entry.GetColumns().Logical()) {
+		column_names.push_back(duckdb_compat::Str(c.Name()));
+		types.push_back(c.Type());
+	}
+	duckdb_compat::AssignBindNames(names, column_names);
+	return data;
+}
+} // namespace
+
 void RegisterScanFunctions(ExtensionLoader &loader) {
+	{
+		TableFunction query(kQuery, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, Scan, QueryBind, InitGlobal,
+		                    InitLocal);
+		ForbidSerialization(query);
+		query.projection_pushdown = true;
+		query.pushdown_complex_filter = PushdownComplexFilter;
+		query.cardinality = Cardinality;
+		query.to_string = ToString;
+		CreateTableFunctionInfo query_info(Named(query, {"catalog", "table", "encoded_query"}));
+		FunctionDescription d;
+		d.parameter_names = {"catalog", "table", "encoded_query"};
+		d.description = "servicenow_query(catalog, table, encoded_query): the records of an encoded query, with the columns of the table. "
+		                "Fields and operators the instance would ignore are an error. ^NQ is OR; a WHERE on the result applies to "
+		                "all of it.";
+		d.examples = {"SELECT number, priority.display FROM servicenow_query('sn', 'incident', 'active=true^priority=1^NQcategory=network')"};
+		d.categories = {"servicenow"};
+		query_info.descriptions.push_back(std::move(d));
+		loader.RegisterFunction(std::move(query_info));
+	}
 	TableFunction fn("servicenow_conversion_failures", {}, FailuresScan, FailuresBind, FailuresInit);
 	CreateTableFunctionInfo info(fn);
 	FunctionDescription d;
@@ -971,7 +1049,7 @@ ScanSource ExactSource(const FunctionData &bind_data) {
 		out.schema = &bind->schema;
 		out.creds = &bind->creds;
 		out.catalog = duckdb_compat::Str(bind->entry->ParentCatalog().GetName());
-		out.query = bind->pushed_query;
+		out.query = bind->Within(bind->pushed_query);
 	}
 	return out;
 }
@@ -979,7 +1057,7 @@ ScanSource ExactSource(const FunctionData &bind_data) {
 bool HintTopRows(FunctionData &bind_data, idx_t column, bool descending, idx_t rows) {
 	auto bind = dynamic_cast<ScanBind *>(&bind_data);
 	if (!bind || !bind->pushdown || column >= bind->schema.columns.size() || rows == 0 || rows > kMaxTopRows ||
-	    UrlEncode(bind->pushed_query).size() > kMaxQueryBytes || !bind->optional_query.empty()) {
+	    UrlEncode(bind->Within(bind->pushed_query)).size() > kMaxQueryBytes || !bind->optional_query.empty()) {
 		return false;
 	}
 	auto &c = bind->schema.columns[column];

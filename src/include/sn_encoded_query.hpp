@@ -17,5 +17,11 @@ struct QueryField {
 //! subqueries, text search) is left out: these are for the instance to judge. Anything else that cannot be read is reported.
 std::vector<QueryField> QueryFields(const std::string &encoded);
 
+//! The parts that ^NQ joins with OR, as written. ^NQ inside a block about another table stays in its part.
+std::vector<std::string> QueryGroups(const std::string &encoded);
+
+//! `encoded` AND `conditions`: an encoded query has no brackets, so the conditions go into every group.
+std::string AndEachGroup(const std::string &encoded, const std::string &conditions);
+
 } // namespace servicenow
 } // namespace duckdb
