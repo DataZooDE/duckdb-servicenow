@@ -77,6 +77,27 @@ SELECT * FROM servicenow_request('sn', 'GET', '/api/now/%2e%2e/login.do');
 ----
 <REGEX>:.*servicenow_request: the path must not contain.*
 
+# paths a server in front of the instance may resolve to another one (Tomcat reads '..;' as '..')
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/..;/login.do');
+----
+<REGEX>:.*servicenow_request: the path must not contain.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/%252e%252e/login.do');
+----
+<REGEX>:.*servicenow_request: the path must not contain.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/.%2E/login.do');
+----
+<REGEX>:.*servicenow_request: the path must not contain.*
+
+statement error
+SELECT * FROM servicenow_request('sn', 'GET', '/api/now/table/incident/%2');
+----
+<REGEX>:.*servicenow_request: the path has a broken escape.*
+
 statement error
 SELECT * FROM servicenow_request('sn', 'GET', '/api/now/table/incident?sysparm_limit=1');
 ----
@@ -207,9 +228,56 @@ statement ok
 SET servicenow_max_retries = 0;
 
 statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "status": 503, "text": "Wartung für alle", "encoding": "latin-1", "times": 1}]');
+
+query II
+SELECT status, body->>'$' FROM servicenow_request('sn', 'GET', '/api/now/table/incident');
+----
+503	Wartung für alle
+
+statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "status": 503, "text": "<html>maintenance</html>", "times": 1}]');
 
 query II
 SELECT status, body->>'$' FROM servicenow_request('sn', 'GET', '/api/now/table/incident');
 ----
 503	<html>maintenance</html>
+
+statement ok
+RESET servicenow_max_retries;
+
+# a 401 to a write is not answered by sending it again with a new token: it may have run
+statement ok
+CREATE SECRET sn_oauth (TYPE servicenow, PROVIDER oauth_client_credentials, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-client', CLIENT_SECRET 'mock-secret');
+
+statement ok
+ATTACH '' AS sno (TYPE servicenow, SECRET sn_oauth, READ_ONLY false);
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/incident", "method": "POST", "status": 401, "times": 1}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT status FROM servicenow_request('sno', 'POST', '/api/now/table/incident', body := '{"short_description": "401", "correlation_id": "duckdb-sn-test:request"}');
+----
+401
+
+query I
+SELECT sent('POST', '/api/now/table/incident');
+----
+1
+
+# each mention of the call in a query is a call of its own
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+WITH r AS (SELECT * FROM servicenow_request('snw', 'POST', '/api/now/table/incident', body := '{"short_description": "cte", "correlation_id": "duckdb-sn-test:request"}'))
+SELECT * FROM r UNION ALL SELECT * FROM r;
+
+query I
+SELECT sent('POST', '/api/now/table/incident');
+----
+1

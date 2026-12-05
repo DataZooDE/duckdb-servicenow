@@ -73,3 +73,12 @@ TEST_CASE("secrets are cut out of server text", "[error][security]") {
 	CHECK(RedactSecrets("abc", {"", "abc"}) == "abc");
 	CHECK(RedactSecrets("*** stays", {"****"}) == "*** stays");
 }
+
+TEST_CASE("a secret as it appears inside a JSON string", "[error]") {
+	// servicenow_request returns bodies as they came: an instance that echoes a password escapes it
+	CHECK(JsonEscaped("plain") == "plain");
+	CHECK(JsonEscaped("pa\"ss\\word") == "pa\\\"ss\\\\word");
+	CHECK(JsonEscaped("a\nb\tc") == "a\\nb\\tc");
+	CHECK(JsonEscaped(std::string("x\x01y", 3)) == "x\\u0001y");
+	CHECK(RedactSecrets("{\"echo\": \"pa\\\"ss\\\\word\"}", {JsonEscaped("pa\"ss\\word")}) == "{\"echo\": \"***\"}");
+}

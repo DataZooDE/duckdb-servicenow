@@ -91,6 +91,53 @@ SELECT count(*) FROM servicenow_choices('sn', 'incident', 'number');
 ----
 0
 
+# an instance may cap the page size: the list is read to its end, never cut off
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 4}');
+
+query II
+SELECT count(*), min(defined_on) FROM servicenow_choices('sn', 'incident', 'state');
+----
+6	incident
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"no_link": 1}');
+
+statement error
+SELECT * FROM servicenow_choices('sn', 'incident', 'state');
+----
+<REGEX>:.*servicenow_choices: the instance has 12 entries for incident.state in sys_choice but did not say where the ones after 4 are \(no Link header\).*
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 10000, "no_link": 0}');
+
+# all languages come: a report picks one, or each ticket is counted once per language
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+query I
+SELECT status FROM servicenow_request('snw', 'POST', '/api/now/table/sys_choice',
+  body := '{"name": "incident", "element": "state", "value": "1", "label": "Neu", "language": "de", "sequence": "1"}');
+----
+201
+
+query II
+SELECT language, label FROM servicenow_choices('sn', 'incident', 'state') WHERE value = '1' ORDER BY language;
+----
+de	Neu
+en	New
+
+query I
+SELECT count(*) = (SELECT count(*) FROM sn.incident WHERE state.value = '1')
+FROM servicenow_choices('sn', 'incident', 'state') c JOIN sn.incident i ON i.state.value = c.value WHERE c.language = 'en' AND c.value = '1';
+----
+true
+
+statement error
+SELECT * FROM servicenow_choices('sn', 'incident', 'priority.display');
+----
+<REGEX>:.*servicenow_choices: priority.display is SQL. Name the field, 'priority', and select value and label from the result.*
+
 statement error
 SELECT * FROM servicenow_choices('sn', 'incident', 'priorty');
 ----

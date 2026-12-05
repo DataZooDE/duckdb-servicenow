@@ -32,5 +32,8 @@ long RetryDelayMs(const std::string &retry_after, int attempt);
 //! Replaces every occurrence of the secrets by "***". Secrets shorter than 4 characters are ignored.
 std::string RedactSecrets(std::string text, const std::vector<std::string> &secrets);
 
+//! `text` as the inside of a JSON string, escaped as JSON writers do.
+std::string JsonEscaped(const std::string &text);
+
 } // namespace servicenow
 } // namespace duckdb

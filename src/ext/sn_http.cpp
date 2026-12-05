@@ -575,6 +575,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 string SnClient::Redact(const string &text) const {
 	std::vector<std::string> secrets = {
 	    creds.password, creds.client_secret, UrlEncode(creds.password), UrlEncode(creds.client_secret), last_token,
+	    JsonEscaped(creds.password), JsonEscaped(creds.client_secret),
 	    duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password)};
 	return RedactSecrets(text, secrets);
 }
@@ -680,7 +681,8 @@ HttpResponse SnClient::SendRaw(const string &method, const string &path, const Q
                                const string &content_type) {
 	auto target = query.empty() ? path : path + "?" + QueryString(query);
 	auto r = Exchange(method, target, body, content_type, AuthorizationHeader(false));
-	if (r.status == 401 && creds.kind != AuthKind::BASIC) {
+	// a refused token: again with a new one, unless the request may have done something
+	if (r.status == 401 && creds.kind != AuthKind::BASIC && method == "GET") {
 		r = Exchange(method, target, body, content_type, AuthorizationHeader(true));
 	}
 	return r;

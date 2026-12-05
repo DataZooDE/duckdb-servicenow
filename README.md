@@ -169,13 +169,15 @@ every record.
 
 **`servicenow_choices(catalog, table, field)`** lists a dropdown's entries as a form of the table shows them: `value`, `label`,
 `sequence`, `inactive`, `dependent_value`, `language`, and `defined_on`. A table may have a list of its own for a field it inherits
-(`incident` has one for `state`); otherwise the list of the nearest table it extends counts (`task` for `priority`).
+(`incident` has one for `state`); otherwise the list of the nearest table it extends counts (`task` for `priority`). Every language
+comes, and a dependent list (`subcategory`) has one entry per value of the field it depends on: pick one language, and
+`dependent_value` too, before you join, or each ticket is counted more than once.
 
 ```sql
 SELECT c.label AS state, count(i.number) AS tickets                       -- also states without tickets
 FROM servicenow_choices('sn', 'incident', 'state') c
 LEFT JOIN sn.incident i ON i.state.value = c.value AND i.active
-WHERE NOT c.inactive
+WHERE NOT c.inactive AND c.language = 'en'
 GROUP BY c.sequence, c.label ORDER BY c.sequence;
 ```
 
@@ -192,7 +194,8 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 - The path starts with `/api/`; the query string goes into `params`, which are encoded for you.
 - `POST`, `PUT` and `PATCH` need an `ATTACH ... (READ_ONLY false)`, `DELETE` also `ALLOW_DELETE true`. They are sent once, when the
   query runs, not at `COMMIT`; `ROLLBACK` does not undo them. `EXPLAIN` sends nothing.
-- A request that failed on the way is not repeated if it could change something: check before you send it again.
+- A request that failed on the way, or that the instance answered with 401, is not repeated if it could change something: check
+  before you send it again. Each mention of the call in a query is a call of its own.
 
 ## Large tables and nightly loads
 

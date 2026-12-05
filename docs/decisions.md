@@ -156,6 +156,27 @@ appended once returned 18 records, 9 of them wrong); `ORDERBY` anywhere orders a
   exception; `Set-Cookie` is not returned; the answer passes the same redaction as error texts.
 - **`servicenow_last_commit()`**: the HLD section 10.1 columns, empty until Phase 9 writes.
 
+**Crew review 9, the code** (correctness and usability on Claude and Codex, security on Codex; testing failed on a quota error). Measured on the
+instance before fixing: an empty term, `EQ` anywhere and a leading `NQ` change nothing; a bare `NQ` is ignored and what follows is ANDed;
+`a^^b` is a `^` in the value of `a` (`active=true^^priority=1` matched the inactive records). Fixed, test first:
+
+| Finding | Done |
+|---|---|
+| A trailing `^` (also what is left of `x^ORDERBYy^`) made the scan's own conditions part of the last value (`^^`): page keys, ranges, filters | The query is normalized once at bind: no empty terms, no `EQ`, no leading `NQ`; a bare `NQ` is an error |
+| `EQ` was taken to end a query, and stripped only at the very end | Measured: it does not; it is dropped anywhere |
+| `servicenow_choices` read one page; an instance that caps the page size would cut the list | It follows the Link header, with a count (without one there is none), and fails if a proxy drops it |
+| `servicenow_request` let `/api/..;/x` (Tomcat) and `%252e` through | `;`, `%25`, segments that start with `.` and broken escapes are refused |
+| A 401 to a write with an OAuth secret sent the write again with a new token | Only reads are repeated after a 401 |
+| The README's choices example counted tickets once per language | It filters a language and says why |
+| `priority.display` as the field of `servicenow_choices` gave advice for `servicenow_aggregate` | Its own text |
+| A body or header in Latin-1 failed | Read as Latin-1 |
+| A password echoed inside JSON escaped was not redacted | Its JSON form is redacted too |
+| A long query with many groups failed at run time with a 414 | At bind, counting the page key in each group |
+| The log check accepted an empty query; Top-N on a raw query was not shown to run | Both asserted |
+
+Answered open question: DuckDB 2.0.1 and 1.5.6 run a CTE that is used twice once, so a write in it is sent once; each mention outside a CTE
+is a call of its own (README).
+
 ## Open
 
 

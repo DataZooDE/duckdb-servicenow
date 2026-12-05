@@ -139,7 +139,7 @@ def create_app() -> Flask:
             if "body" in f:  # a 2xx whose body is not the expected one
                 return Response(json.dumps(f["body"]), status=f.get("status", 200), mimetype="application/json")
             if "text" in f:  # a page of a proxy or of a hibernating instance
-                return Response(f["text"], status=f.get("status", 200), mimetype="text/html")
+                return Response(f["text"].encode(f.get("encoding", "utf-8")), status=f.get("status", 200), mimetype="text/html")
             if f.get("close_before"):
                 request.environ["werkzeug.socket"].shutdown(2)
                 return Response(status=204)
