@@ -1,0 +1,79 @@
+# name: test/sql/stories/process_owner.test
+# description: STORY: a process owner pastes a filter copied from a ServiceNow list, labels a report with the state list, and calls an API the catalog does not cover
+# group: [servicenow_stories]
+# Compares ServiceNow answers with the same question asked another way, so it holds on any instance.
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_STORY_URL
+
+require-env SERVICENOW_STORY_USER
+
+require-env SERVICENOW_STORY_PASSWORD
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_STORY_URL}', USERNAME '${SERVICENOW_STORY_USER}', PASSWORD '${SERVICENOW_STORY_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+# the filter from the list "open P1/P2 tickets, or anything about the network", copied with "Copy query" (it brings the list's sort along)
+statement ok
+CREATE TABLE watched AS SELECT number, state, priority, category
+FROM servicenow_query('sn', 'incident', 'active=true^priority=1^ORpriority=2^NQcategory=network^ORDERBYDESCsys_updated_on');
+
+query I
+SELECT (SELECT list(number ORDER BY number) FROM watched) = (SELECT list(number ORDER BY number) FROM sn.incident
+  WHERE (active AND priority.value IN ('1', '2')) OR category.value = 'network');
+----
+true
+
+# narrowed in SQL: still sent to the instance, and still both halves of the filter
+query I
+SELECT (SELECT list(number ORDER BY number) FROM servicenow_query('sn', 'incident', 'active=true^priority=1^ORpriority=2^NQcategory=network') WHERE NOT active)
+     = (SELECT list(number ORDER BY number) FROM watched w JOIN sn.incident i USING (number) WHERE NOT i.active);
+----
+true
+
+# a typo in the pasted filter is caught: ServiceNow would ignore the condition and return every ticket
+statement error
+SELECT * FROM servicenow_query('sn', 'incident', 'active=true^priorty=1');
+----
+<REGEX>:.*servicenow_query: table incident has no field 'priorty' \(in encoded_query\)\. Did you mean 'priority'\?.*
+
+# the report lists every state of the process, also those with no ticket, in the order the form shows them
+statement ok
+CREATE TABLE report AS SELECT c.sequence, c.label AS state, count(w.number) AS tickets
+FROM servicenow_choices('sn', 'incident', 'state') c LEFT JOIN watched w ON w.state.value = c.value
+WHERE NOT c.inactive AND c.language = 'en' GROUP BY ALL;
+
+query I
+SELECT sum(tickets) = (SELECT count(*) FROM watched) FROM report;
+----
+true
+
+query I
+SELECT bool_and(r.state = w.state.display) FROM watched w JOIN report r ON r.state = w.state.display;
+----
+true
+
+# and one call the catalog has no table for: a single ticket by its sys_id, through the Table API itself
+statement ok
+SET VARIABLE one = (SELECT sys_id FROM sn.incident ORDER BY number LIMIT 1);
+
+query II
+SELECT status, body->>'$.result.number' = (SELECT min(number) FROM sn.incident)
+FROM servicenow_request('sn', 'GET', '/api/now/table/incident/' || getvariable('one'), params := MAP {'sysparm_fields': 'number'});
+----
+200	true
+
+# changing something that way needs an ATTACH that may write
+statement error
+SELECT * FROM servicenow_request('sn', 'PATCH', '/api/now/table/incident/' || getvariable('one'), body := '{"urgency": "1"}');
+----
+<REGEX>:.*servicenow_request: 'sn' is attached read-only.*READ_ONLY false.*
