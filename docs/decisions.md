@@ -311,6 +311,31 @@ that several items of review 14 were not built as recorded; all findings were fi
   `INSERT` is `unknown`.
 - `reconcile_every` was fixed at 7 days; Phase 11 made it a parameter (the user's decision, NULL = never). DuckLake as a target is not tested here (the extension is not installed).
 
+## Phase 11, logins (2026-12-05)
+
+**Crew review 16, design** (design and correctness on Claude, security and usability on Codex). Request changes; all 17 findings
+taken into `docs/design/phase-11-logins.md`. Verified in the code: ATTACH copies the credentials once, so a refresh token written later
+never reaches an attached catalog (tokens move into a process-wide state per login identity); every `/oauth_token.do` request counted
+as repeatable, which would resend a used authorization code or a rotated refresh token (explicit `Repeat`); the planned token key could
+not tell two users of one OAuth app apart, and today's key hashes the client secret with `std::hash` (SHA-256 over a login identity);
+a mirror's owner is the user name or client id, which merges users of one app (a principal per provider). Also taken: key and
+certificate files through DuckDB's `FileSystem`; mTLS on every connection; loopback rules (exact redirect URI, bind before the URL,
+one callback, 5 minutes, Ctrl-C, no fallback port); a login without a browser; options per provider with a secretless path; errors per
+provider and stage; a redaction registry; JWT `iat` 30 s back, a new `jti` per request, `aud` = client id only.
+
+Resolved disagreements: a batch is resent after a 401 only on the outer call, only for OAuth, and only if the instance shows that an
+outer 401 runs nothing; rotated refresh tokens are written synchronously only by `servicenow_login`, during queries best-effort after
+the statement; the redirect URI is an option, default `http://localhost:65000/`.
+
+Decided here, without a question to the user: `datazoo-oauth2` supplies PKCE, `state` and the authorization URL; its listener (60 s,
+not interruptible) is replaced by a small one in the extension, and the library stays unchanged. No lock file for several processes on
+one persistent secret: the second re-reads the secret on `invalid_grant`, and the README says one refreshing process at a time.
+`reconcile_every := 0` is allowed (compares every run); the review proposed refusing it.
+
+Found while building `reconcile_every`: every NULL argument of `servicenow_sync` is skipped before it is read, so `reconcile_every :=
+NULL` silently meant the default; and two first runs on one target sometimes ended in DuckDB's raw "write-write conflict" or "duplicate
+key", and a conflict on the keyed `CREATE TABLE` could fall back to a state table without its key. Both fixed test-first.
+
 ## CI costs (2026-12-05, decided by the user)
 
 No sanitizers and no scheduled runs in CI: ASan, UBSan, LeakSanitizer and ThreadSanitizer (`make sanitize`, `make tsan`) and the
