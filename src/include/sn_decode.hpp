@@ -1,5 +1,5 @@
 #pragma once
-// Wire cells -> DuckDB values (HLD section 6).
+// Wire cells -> DuckDB values.
 #include "duckdb.hpp"
 #include "sn_metadata.hpp"
 

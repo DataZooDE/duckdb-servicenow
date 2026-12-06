@@ -116,7 +116,7 @@ bool StatsField(const Expression &e, LogicalOperator &child, const ScanSource &s
 }
 
 //! Aggregate -> [projections that pass columns on] -> scan, with every condition applied exactly by the instance, becomes one
-//! request to the Aggregate API. Only what it can represent completely (docs/design/phase-7-aggregates-topn.md, section 2).
+//! request to the Aggregate API. Only what it can represent completely (docs/design/aggregates-topn.md).
 unique_ptr<LogicalOperator> ToStats(ClientContext &context, LogicalAggregate &agg) {
 	if (agg.expressions.empty() || agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty()) {
 		return nullptr;

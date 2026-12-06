@@ -1,5 +1,5 @@
 #pragma once
-// Pure: how many requests one instance gets at a time (docs/design/phase-6-parallel-scans.md section 4).
+// Pure: how many requests one instance gets at a time (docs/design/parallel-scans.md).
 // Times are milliseconds of any monotonic clock. Not synchronised: the caller holds its lock.
 #include <cstdint>
 #include <set>

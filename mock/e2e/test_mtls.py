@@ -1,4 +1,4 @@
-"""mTLS: a client certificate on every connection, the token endpoint included (docs/design/phase-11-logins.md §1.3)."""
+"""mTLS: a client certificate on every connection, the token endpoint included (docs/design/logins.md)."""
 
 from __future__ import annotations
 

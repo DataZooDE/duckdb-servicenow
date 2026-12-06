@@ -1,5 +1,5 @@
 // OAuth helpers without DuckDB: login identities, JWT bearer assertions, token answers, OAuth errors and the redaction registry
-// (docs/design/phase-11-logins.md §1.2, §2.1, §3).
+// (docs/design/logins.md).
 #pragma once
 
 #include <cstdint>
@@ -18,7 +18,7 @@ std::string Base64UrlDecode(const std::string &text);
 //! SHA-256 (hex) over length-prefixed parts: the key of a token state. Two parts can never run into each other.
 std::string LoginIdentity(const std::vector<std::string> &parts);
 
-//! What a token belongs to (docs/design/phase-11-logins.md §2.1). Secrets enter only as their SHA-256.
+//! What a token belongs to (docs/design/logins.md). Secrets enter only as their SHA-256.
 struct IdentityInput {
 	std::string provider; // client_credentials | authorization_code | jwt_bearer
 	std::string instance, client_id, client_secret, scope;

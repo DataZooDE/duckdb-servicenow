@@ -1,4 +1,4 @@
-"""servicenow_login across processes and signals (docs/design/phase-11-logins.md §1.1, §2.3)."""
+"""servicenow_login across processes and signals (docs/design/logins.md)."""
 
 from __future__ import annotations
 

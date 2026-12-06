@@ -1,5 +1,5 @@
 #pragma once
-// Pure: ServiceNow internal types -> column kinds, and wire-value decoders (HLD section 6).
+// Pure: ServiceNow internal types -> column kinds, and wire-value decoders.
 #include <cstdint>
 #include <string>
 #include <vector>

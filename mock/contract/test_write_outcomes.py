@@ -1,4 +1,4 @@
-"""What the flush of staged writes rests on (docs/design/phase-9-writes.md): a write the instance does not store is still answered
+"""What the flush of staged writes rests on (docs/design/writes.md): a write the instance does not store is still answered
 2xx, a DELETE of a missing record is a 404, and a Batch API answer accounts for every sub-request. Only tagged records are touched."""
 
 from __future__ import annotations

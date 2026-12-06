@@ -24,5 +24,5 @@ pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "mock_only: needs the mock's control endpoints",
-    "assumption(id): the HLD assumption (A-x) this behaviour encodes; verified against a PDI",
+    "assumption(id): the API assumption (A-x, docs/assumptions.md) this behaviour encodes; verified against a developer instance",
 ]

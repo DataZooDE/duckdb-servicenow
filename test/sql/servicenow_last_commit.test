@@ -1,5 +1,5 @@
 # name: test/sql/servicenow_last_commit.test
-# description: servicenow_last_commit(): the outcome of the last flush on this connection, with the columns of HLD section 10.1 and verification; empty before a COMMIT has written
+# description: servicenow_last_commit(): the outcome of the last flush on this connection, with its documented columns and verification; empty before a COMMIT has written
 # group: [servicenow]
 
 require servicenow

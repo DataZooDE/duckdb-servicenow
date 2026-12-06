@@ -1,4 +1,4 @@
-"""What the import_set and ire write routes rest on (A-17, A-18; docs/design/phase-10-mirror-governed-writes.md §6).
+"""What the import_set and ire write routes rest on (A-17, A-18; docs/design/mirror-governed-writes.md).
 
 Needs the objects of design §5 on the instance (staging table u_imp_duckdb_incident with its transform map, the data source DuckDB);
 skipped where they are missing. Only tagged incidents and CIs named duckdb-sn-test-* are created, and deleted again."""

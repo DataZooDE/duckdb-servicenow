@@ -109,7 +109,7 @@ struct PersistRotations : public ClientContextState {
 	}
 };
 
-//! The login identity a token belongs to (docs/design/phase-11-logins.md §2.1): two users of one OAuth app never share one.
+//! The login identity a token belongs to (docs/design/logins.md): two users of one OAuth app never share one.
 string TokenKey(const Credentials &c) {
 	IdentityInput in;
 	in.provider = c.kind == AuthKind::OAUTH_JWT_BEARER           ? "jwt_bearer"

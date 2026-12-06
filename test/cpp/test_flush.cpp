@@ -232,7 +232,7 @@ TEST_CASE("a rejected change: its record's later changes and the children of a r
 	        ": Operation Failed (Error during insert of incident (Caller is mandatory)). See servicenow_last_commit().");
 }
 
-TEST_CASE("the HLD's text when only rejections", "[flush]") {
+TEST_CASE("the documented text when only rejections", "[flush]") {
 	std::vector<Change> changes;
 	for (int i = 0; i < 50; i++) {
 		changes.push_back(Update(i));

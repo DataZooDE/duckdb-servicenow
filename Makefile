@@ -37,7 +37,7 @@ unit_test: release
 mock_test:
 	cd mock && uv run --locked pytest -q
 
-# The HLD assumptions A-1 ... A-23 as executable tests (mock/contract/README.md).
+# The API assumptions (docs/assumptions.md) as executable tests (mock/contract/README.md).
 .PHONY: mock_contract pdi_contract
 mock_contract:
 	cd mock && uv run --locked pytest contract -q -rs --target=mock

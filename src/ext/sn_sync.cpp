@@ -1,5 +1,5 @@
 // servicenow_sync: an incremental mirror of a ServiceNow table into a table of any attached DuckDB database
-// (docs/design/phase-10-mirror-governed-writes.md §1). One run = SQL on an internal connection, one transaction on the target.
+// (docs/design/mirror-governed-writes.md). One run = SQL on an internal connection, one transaction on the target.
 #include "sn_sync.hpp"
 
 #include "sn_catalog.hpp"

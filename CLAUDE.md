@@ -21,7 +21,8 @@
 
 ## Mock
 - `mock/` is a wire-compatible ServiceNow mock (Flask + DuckDB). Every behaviour that encodes an
-  HLD assumption carries `@pytest.mark.assumption("A-x")` and is checked against a PDI.
+  API assumption (`docs/assumptions.md`) carries `@pytest.mark.assumption("A-x")` and is checked against a ServiceNow
+  developer instance (PDI).
 - Strict mode (default; header `X-Mock-Strict: false` disables) returns 400 for unknown fields or
   operators in `sysparm_query`. A real instance drops them silently, which would hide pushdown bugs.
 - Control endpoints: `POST /__mock/reset`, `GET|DELETE /__mock/requests`.
@@ -36,18 +37,17 @@
 ## Definition of done
 - Work outside-in: the end-user SQL story in `test/sql/stories/` is the first red test. Stories read
   like a user's session (secret, ATTACH, explore, query, write, read back) with realistic data.
-- A phase is done when its stories pass on both DuckDB lines, through the loadable extension in a
-  stock CLI, **and against the PDI**. Without PDI credentials it is "mock-verified, PDI open".
+- A feature is done when its stories pass on both DuckDB lines, through the loadable extension in a
+  stock CLI, **and against a PDI**. Without PDI credentials it is "mock-verified, PDI open".
 - Every error a user can trigger in a story is asserted with its full text. README examples run as
   tests.
 - Any bug found by the PDI, a sanitizer, fuzzing or a review gets a red test first.
-- Sanitizers (`make sanitize`, `make tsan`) and fuzzing (`scripts/run_fuzz.sh`) run locally at every phase end. CI has no
-  scheduled runs and no sanitizers: CI minutes cost money (the user, 2026-12-05).
+- Sanitizers (`make sanitize`, `make tsan`) and fuzzing (`scripts/run_fuzz.sh`) run locally before a feature is done and
+  before a release. CI has no scheduled runs and no sanitizers: CI minutes cost money.
 
-## Crew reviews
-- `agent-crew` (review mode) before Phases 6, 7 and 9 (design) and at each phase end (code quality,
-  security); a UX round (SQL surface, error messages, docs) at the end of the test-hardening work
-  and of Phases 8 and 9.
-- Run it in a separate git worktree without `.env`; never put PDI output into a brief.
-- Verify each finding against the code. Record decisions and rejected findings in
-  `docs/decisions.md`. No open critical or high finding at phase end.
+## Reviews
+- Larger features get a design review before code and a review of the code before they are done, from several angles
+  (correctness, security, usability of the SQL surface and error texts, tests).
+- Reviewers work on a copy without `.env`; never put instance output into a review request.
+- Verify each finding against the code. Record the resulting design decisions, with their reasons, in `docs/decisions.md`.
+  No open critical or high finding when a feature is done.

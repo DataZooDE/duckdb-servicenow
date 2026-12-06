@@ -1,4 +1,4 @@
-# Contract suite: the HLD assumptions A-1 … A-23, executable
+# Contract suite: the API assumptions of docs/assumptions.md, executable
 
 The same tests run against the mock and a real instance (PDI):
 

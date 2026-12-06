@@ -1,5 +1,5 @@
 #pragma once
-// Pure: when a keyset scan is finished, and what the next request asks for (HLD section 8).
+// Pure: when a keyset scan is finished, and what the next request asks for.
 #include <cstdint>
 #include <string>
 

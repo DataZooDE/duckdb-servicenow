@@ -1,5 +1,5 @@
 #pragma once
-// Pure: predicates -> encoded query, exact-or-refuse (HLD section 7.2).
+// Pure: predicates -> encoded query, exact-or-refuse.
 //
 // Every translated predicate is one of
 //   EXACT     the instance returns exactly the rows DuckDB would keep: the filter is claimed;

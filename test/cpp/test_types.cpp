@@ -3,7 +3,7 @@
 
 using namespace duckdb::servicenow;
 
-TEST_CASE("internal types map to kinds (HLD section 6)", "[types]") {
+TEST_CASE("internal types map to kinds", "[types]") {
 	struct Case {
 		const char *type;
 		bool choices;

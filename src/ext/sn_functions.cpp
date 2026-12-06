@@ -1,4 +1,4 @@
-// servicenow_choices, servicenow_request, servicenow_last_commit: functions that are not a table of the catalog (HLD section 5.3).
+// servicenow_choices, servicenow_request, servicenow_last_commit: functions that are not a table of the catalog.
 #include "sn_catalog.hpp"
 #include "sn_secret.hpp"
 #include "sn_decode.hpp"
@@ -318,7 +318,7 @@ unique_ptr<FunctionData> RequestBindFn(ClientContext &context, TableFunctionBind
 			bind->params.emplace_back(kv[0].ToString(), kv[1].ToString());
 		}
 	}
-	// as for tables (BR-6, BR-45): the request is sent when the query runs, not when it commits
+	// as for tables: the request is sent when the query runs, not when it commits
 	if (m != "GET" && !access.writable) {
 		RequestError("'" + catalog + "' is attached read-only. A " + m + " changes the instance; attach it once more for writing: ATTACH '' AS " +
 		             catalog + "_write (TYPE servicenow, SECRET " + bind->creds.secret_name + ", READ_ONLY false). The request is sent when the "
@@ -441,7 +441,7 @@ InsertionOrderPreservingMap<string> RequestToString(TableFunctionToStringInput &
 
 // --- servicenow_last_commit() ---------------------------------------------------------------------
 
-//! The outcome log of HLD section 10.1: one row per change the last writing COMMIT of this connection sent or held back.
+//! The outcome log: one row per change the last writing COMMIT of this connection sent or held back.
 struct LastCommitState : public GlobalTableFunctionState {
 	string instance;
 	std::vector<Change> changes; // a copy, taken when the query runs (a prepared statement binds once)

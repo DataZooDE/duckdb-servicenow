@@ -2,7 +2,7 @@
 # description: STORY: an integrator feeds SAP order status into ServiceNow through the customer's import set, mirrors the incidents into a local database run after run, and registers a computer through IRE
 # group: [servicenow_stories]
 # Touches only records it creates (correlation ids and CI names with a per-run tag) and deletes them at the end. Needs the staging
-# table u_imp_duckdb_incident with its transform map and the data source DuckDB (docs/design/phase-10-mirror-governed-writes.md §5).
+# table u_imp_duckdb_incident with its transform map and the data source DuckDB (docs/design/mirror-governed-writes.md).
 
 require servicenow
 

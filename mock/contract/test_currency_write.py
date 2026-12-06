@@ -1,4 +1,4 @@
-"""A-26: how the Table API takes a currency value (docs/design/phase-11-logins.md §7). On the instance only: the mock follows
+"""A-26: how the Table API takes a currency value (docs/design/writes.md, docs/assumptions.md). On the instance only: the mock follows
 what this shows. Tagged alm_asset records (asset_tag duckdb-sn-test:...), deleted at the end."""
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
 # name: test/sql/mock/attach.test
-# description: ATTACH TYPE servicenow, lazy table metadata, HLD section 6 types, INCLUDE listing
+# description: ATTACH TYPE servicenow, lazy table metadata, column types, INCLUDE listing
 # group: [servicenow_mock]
 
 require servicenow
@@ -44,7 +44,7 @@ ATTACH path is not the instance of the secret. Leave it empty
 statement ok
 ATTACH '' AS sn (TYPE servicenow, SECRET 'sn', INCLUDE ['incident', 'cmdb_ci*']);
 
-# read-only unless READ_ONLY false is given (BR-6)
+# read-only unless READ_ONLY false is given
 query I
 SELECT servicenow_attach_writable('sn');
 ----
@@ -65,7 +65,7 @@ SELECT count(*) > 0 FROM (DESCRIBE sn.problem);
 ----
 true
 
-# inherited task fields come first, the table's own after; types per HLD section 6
+# inherited task fields come first, the table's own after; types as in the README
 query II
 SELECT column_name, column_type FROM (DESCRIBE sn.incident)
 WHERE column_name IN ('sys_id', 'number', 'priority', 'active', 'opened_at', 'assigned_to', 'watch_list',

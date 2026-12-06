@@ -1,5 +1,5 @@
 // ATTACH '<instance>' AS sn (TYPE servicenow, SECRET sn, ...): an instance as a DuckDB catalog
-// (HLD section 5.2). One schema, `main`; a table's entry is built from the dictionary on first
+// One schema, `main`; a table's entry is built from the dictionary on first
 // lookup. Shape follows duckdb-sharepoint's catalog, which compiles against both DuckDB lines.
 #include "sn_catalog.hpp"
 #include "sn_decode.hpp"
@@ -719,7 +719,7 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 			                      "names the instance: ATTACH '' AS " + name + " (TYPE servicenow, SECRET " + secret + ")");
 		}
 	}
-	// BR-6: read-only unless the ATTACH says otherwise.
+	// read-only unless the ATTACH says otherwise
 	config.writable = explicit_access && !db.IsReadOnly();
 	if (config.allow_delete && !config.writable) {
 		throw BinderException("ALLOW_DELETE true needs a writable ATTACH: ATTACH '' AS " + name + " (TYPE servicenow, SECRET " + secret +

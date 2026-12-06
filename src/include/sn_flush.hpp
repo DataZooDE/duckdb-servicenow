@@ -1,6 +1,6 @@
 #pragma once
 // The flush of staged changes at COMMIT: which changes go into which Batch API call, what each answer means for each change, and
-// what COMMIT says. Pure: the executor in src/ext sends the requests (docs/design/phase-9-writes.md §5).
+// what COMMIT says. Pure: the executor in src/ext sends the requests (docs/design/writes.md).
 #include <cstddef>
 #include <deque>
 #include <functional>

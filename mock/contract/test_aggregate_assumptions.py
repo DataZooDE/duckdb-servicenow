@@ -1,5 +1,5 @@
 """A-2, A-14: what the Aggregate API does where several answers were possible, and what Top-N, dropdown and .display
-pushdown rest on (docs/design/phase-7-aggregates-topn.md)."""
+pushdown rest on (docs/design/aggregates-topn.md)."""
 
 from __future__ import annotations
 

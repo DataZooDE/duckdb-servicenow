@@ -1,5 +1,5 @@
 # name: test/sql/mock/spike_s3_struct_pushdown.test
-# description: S-3: the struct children a query reads choose sysparm_display_value (HLD section 7.1)
+# description: S-3: the struct children a query reads choose sysparm_display_value
 # group: [servicenow_mock]
 
 require servicenow

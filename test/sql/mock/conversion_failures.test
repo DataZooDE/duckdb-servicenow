@@ -1,5 +1,5 @@
 # name: test/sql/mock/conversion_failures.test
-# description: an unparseable wire value is NULL and logged, the scan continues (HLD section 7.3)
+# description: an unparseable wire value is NULL and logged, the scan continues
 # group: [servicenow_mock]
 
 require servicenow

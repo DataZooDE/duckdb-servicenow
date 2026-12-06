@@ -1,7 +1,7 @@
 # name: test/sql/mock/explain.test
 # description: EXPLAIN shows (the superset string filter stays as a DuckDB Filter above the scan)
 # The plan renderer differs between 1.5 and 2.0, hence the alternations.
-# EXPLAIN shows the ServiceNow table and the encoded query a scan sends (BR-62)
+# EXPLAIN shows the ServiceNow table and the encoded query a scan sends
 # group: [servicenow_mock]
 
 require servicenow

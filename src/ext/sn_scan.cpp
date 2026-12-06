@@ -49,7 +49,7 @@ namespace servicenow {
 namespace {
 
 constexpr idx_t kMaxLoggedFailures = 10000;
-// several streams (docs/design/phase-6-parallel-scans.md)
+// several streams (docs/design/parallel-scans.md)
 constexpr double kMinRestMs = 4000;
 constexpr double kMinPages = 3;
 constexpr idx_t kRangesPerStream = 4;
@@ -97,13 +97,13 @@ struct ScanBind : public TableFunctionData {
 	idx_t page_size = 0;  // 0: by the number of columns requested
 	idx_t first_page = 0; // rows of the first page when a LIMIT needs no more; 0: a normal page
 	idx_t max_streams = 1;
-	idx_t top_rows = 0; // ORDER BY the column `top` ... LIMIT top_rows (docs/design/phase-7-aggregates-topn.md); 0: no
+	idx_t top_rows = 0; // ORDER BY the column `top` ... LIMIT top_rows (docs/design/aggregates-topn.md); 0: no
 	idx_t top = 0;
 	bool top_desc = false;
 	int64_t threshold = -1; // rows; -1: by the time that remains
 	bool pushdown = true;
 	optional_ptr<TableCatalogEntry> entry; // the catalog table, for UPDATE/DELETE binding
-	string pushed_query; // encoded query from the WHERE clause (HLD section 7.2), without the keyset part
+	string pushed_query; // encoded query from the WHERE clause, without the keyset part
 	std::set<string> conditions; // the parts of both queries: DuckDB may offer a filter it keeps more than once
 	string optional_query; // narrows the result further where the instance allows it; DuckDB checks these filters in any case
 	string raw_query;      // servicenow_query(): written by the user; ^NQ groups get every other condition each
@@ -119,7 +119,7 @@ string And(const string &a, const string &b) {
 	return a.empty() || b.empty() ? a + b : a + "^" + b;
 }
 
-//! RAW: sysparm_display_value=false, DISPLAY: true, ALL: all (HLD section 7.1).
+//! RAW: sysparm_display_value=false, DISPLAY: true, ALL: all.
 enum class DisplayMode { RAW, DISPLAY, ALL };
 
 //! One key range being read, page by page.

@@ -1,5 +1,5 @@
 #pragma once
-// INSERT, UPDATE and DELETE on an attached instance: staged per transaction, sent at COMMIT (docs/design/phase-9-writes.md).
+// INSERT, UPDATE and DELETE on an attached instance: staged per transaction, sent at COMMIT (docs/design/writes.md).
 #include "duckdb.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "sn_flush.hpp"

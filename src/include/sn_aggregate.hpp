@@ -1,6 +1,6 @@
 #pragma once
 // The Aggregate API (/api/now/stats/<table>) as a table function and as a replacement for SQL aggregates
-// (docs/design/phase-7-aggregates-topn.md).
+// (docs/design/aggregates-topn.md).
 #include "duckdb.hpp"
 #include "sn_metadata.hpp"
 #include "sn_secret.hpp"

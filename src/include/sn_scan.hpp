@@ -1,5 +1,5 @@
 #pragma once
-// servicenow_scan: the table function behind a catalog table (HLD sections 7 and 8).
+// servicenow_scan: the table function behind a catalog table.
 #include "duckdb.hpp"
 #include "sn_metadata.hpp"
 #include "sn_secret.hpp"

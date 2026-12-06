@@ -151,7 +151,7 @@ SELECT * FROM servicenow_request('memory', 'GET', '/api/now/table/incident');
 ----
 <REGEX>:.*not a ServiceNow catalog.*
 
-# writes need READ_ONLY false, deletes ALLOW_DELETE too, as for tables (BR-6, BR-45)
+# writes need READ_ONLY false, deletes ALLOW_DELETE too, as for tables
 statement error
 SELECT * FROM servicenow_request('sn', 'POST', '/api/now/table/incident', body := '{"short_description": "x"}');
 ----

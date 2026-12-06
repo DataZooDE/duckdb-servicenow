@@ -1,5 +1,5 @@
 #pragma once
-// Pure: cutting the sys_id key space into ranges for parallel streams (docs/design/phase-6-parallel-scans.md).
+// Pure: cutting the sys_id key space into ranges for parallel streams (docs/design/parallel-scans.md).
 #include <cstdint>
 #include <deque>
 #include <string>

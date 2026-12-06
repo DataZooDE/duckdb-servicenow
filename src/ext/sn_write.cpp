@@ -1,4 +1,4 @@
-// INSERT, UPDATE and DELETE on an attached instance (docs/design/phase-9-writes.md): the sinks stage each statement, the
+// INSERT, UPDATE and DELETE on an attached instance (docs/design/writes.md): the sinks stage each statement, the
 // transaction keeps what its statements staged, and COMMIT sends it with the Batch API.
 #include "sn_write.hpp"
 

@@ -1,5 +1,5 @@
 // servicenow_login: PKCE, state and the authorization URL come from datazoo-oauth2; the loopback listener is here, so the wait
-// can be interrupted and bounded (docs/design/phase-11-logins.md §1.1).
+// can be interrupted and bounded (docs/design/logins.md).
 #include "sn_login.hpp"
 
 #include "sn_functions.hpp"

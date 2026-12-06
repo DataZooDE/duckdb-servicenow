@@ -3,8 +3,12 @@
 A DuckDB extension that attaches a ServiceNow instance as a SQL catalog: every table your user may read
 becomes a SQL table, and filters run on the instance where possible.
 
-**Status:** reads, and `INSERT`, `UPDATE` and `DELETE` on the Table API (sent at `COMMIT`). Tested on DuckDB 2.0.1 and 1.5.6
-against a mock ServiceNow, and on 2.0.1 against a real instance (a developer instance).
+**Status:** reads with filter pushdown and parallel streams; `INSERT`, `UPDATE` and `DELETE` (sent at `COMMIT`), also through
+import sets and IRE; an incremental mirror into any DuckDB database, DuckLake included; logins with a password, OAuth client
+credentials, a browser sign-in (authorization code) or a JWT, optionally with a client certificate. Tested on DuckDB 2.0.1 and
+1.5.6 against a mock ServiceNow, and against a real ServiceNow developer instance.
+
+How it works inside: [docs/architecture.md](docs/architecture.md); why it behaves as it does: [docs/decisions.md](docs/decisions.md).
 
 ## Load it
 
@@ -431,7 +435,9 @@ make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 | Pure logic, property tests (Catch2) | `test/cpp/` |
 | SQL against the mock | `test/sql/mock/` |
 | End-user stories | `test/sql/stories/` |
-| TLS, proxies, cancellation through a stock CLI | `mock/e2e/` |
+| TLS, mTLS, proxies, cancellation, logins through a stock CLI | `mock/e2e/` |
+| Mirror into DuckLake through a stock CLI | `scripts/stock_ducklake.sh` |
+| Against a real instance | `test/sql/pdi/` |
 | API assumptions, mock and real instance | `mock/contract/` |
 | ServiceNow mock (Flask + DuckDB) | `mock/` |
 

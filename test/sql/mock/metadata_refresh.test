@@ -1,5 +1,5 @@
 # name: test/sql/mock/metadata_refresh.test
-# description: a field added on the instance after ATTACH: servicenow_refresh_metadata and the TTL (BR-15)
+# description: a field added on the instance after ATTACH: servicenow_refresh_metadata and the TTL
 # group: [servicenow_mock]
 
 require servicenow
