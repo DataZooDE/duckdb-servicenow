@@ -12,8 +12,18 @@ How it works inside: [docs/architecture.md](docs/architecture.md); why it behave
 
 ## Load it
 
-There is no published build yet. Build it (see [below](#build-and-test)), start the DuckDB CLI of the version you built
-against (the `duckdb` submodule) in the repository directory with `duckdb -unsigned`, and load the file:
+Builds for DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64) are published on DataZoo's
+extension repository. These builds are not signed, so start DuckDB with `duckdb -unsigned`:
+
+```text
+INSTALL servicenow FROM 'http://get.erpl.io';
+LOAD servicenow;
+```
+
+A release in DuckDB's community extensions (`INSTALL servicenow FROM community`) is under review.
+
+To build it yourself (see [below](#build-and-test)), start the DuckDB CLI of the version you built against (the `duckdb`
+submodule) in the repository directory with `duckdb -unsigned`, and load the file:
 
 ```sql
 LOAD 'build/release/extension/servicenow/servicenow.duckdb_extension';

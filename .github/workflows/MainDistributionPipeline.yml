@@ -24,6 +24,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # a release must report the version of its tag (servicenow_version() is a literal in src/pure/sn_version.cpp)
+  version-matches-tag:
+    name: Version matches the tag
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          want="${GITHUB_REF_NAME#v}"
+          grep -q "return \"$want\";" src/pure/sn_version.cpp || { echo "src/pure/sn_version.cpp does not say $want"; exit 1; }
+
   build-v1-5:
     name: Build (v1.5.6)
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v1.5-variegata
@@ -63,12 +74,12 @@ jobs:
 
   deploy-v1-5:
     name: Deploy (v1.5.6)
-    needs: [build-v1-5, smoke-v1-5]
+    needs: [build-v1-5, smoke-v1-5, version-matches-tag]
     # never past a failed smoke test; nothing ships half a matrix
     permissions:
       id-token: write
       contents: read
-    if: ${{ !cancelled() && needs.smoke-v1-5.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    if: ${{ !cancelled() && needs.smoke-v1-5.result == 'success' && needs.version-matches-tag.result != 'failure' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     uses: ./.github/workflows/_extension_deploy.yml
     secrets: inherit
     with:
@@ -82,12 +93,12 @@ jobs:
 
   deploy-v2-0:
     name: Deploy (v2.0.1)
-    needs: [build-v2-0, smoke-v2-0]
+    needs: [build-v2-0, smoke-v2-0, version-matches-tag]
     # never past a failed smoke test; nothing ships half a matrix
     permissions:
       id-token: write
       contents: read
-    if: ${{ !cancelled() && needs.smoke-v2-0.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    if: ${{ !cancelled() && needs.smoke-v2-0.result == 'success' && needs.version-matches-tag.result != 'failure' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     uses: ./.github/workflows/_extension_deploy.yml
     secrets: inherit
     with:
