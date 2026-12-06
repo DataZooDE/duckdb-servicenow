@@ -10,3 +10,4 @@ test/sql/pdi/live/
 vcpkg_installed/
 duckdb_unittest_tempdir/
 mock/contract/observed/mock.json
+.secrets/

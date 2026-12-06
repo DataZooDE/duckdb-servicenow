@@ -41,4 +41,9 @@ with it on every run.
 | A-21, A-23 | OAuth client credentials, 429 with Retry-After | mock only | pass | not provokable |
 | A-17 (Phase 10) | Import Set API transforms at once and answers per transform map (`status`, target `sys_id`); coalesce updates; the Batch API accepts it | `test_governed_routes.py` | pass | pass (2026-12-05, staging table `u_imp_duckdb_incident` set up for the tests) |
 | A-18 (Phase 10) | IRE answers per item (`operation`, `sysId`, `errors` only when there are some); missing identifiers: `MISSING_MATCHING_ATTRIBUTES` + `ABANDONED`; a given `sys_id` updates exactly that CI; the Batch API accepts it | `test_governed_routes.py` | pass | pass (2026-12-05) |
-| A-13, A-22 | Quotas, JWT bearer | listed as skipped | – | not verifiable here |
+| A-13 | Quotas | listed as skipped | – | not verifiable here |
+| A-22 (Phase 11) | JWT bearer: RS256 assertion, `iss` = `aud` = client id, `sub` = `user_name`, `kid` in a verifier map | `auth_jwt.test` | pass | open: refused without the client secret (`access_denied`); measured again once the secret of `DuckDB JWT test` is in `.env` |
+| A-25 (Phase 11) | Authorization code with PKCE for a public client (no secret); `sys_id=javascript:gs.getUserID()` names the user of a token | `auth_code.test`, by hand on the instance | pass | pass (2026-12-06, consent given once in the user's browser) |
+| A-26 (Phase 11) | How the Table API takes a currency value | `test_currency_write.py` | – | open: the test user may not insert `alm_asset` (403) |
+| A-27 (Phase 11) | A refresh does not replace the refresh token | by hand: the stored secret is unchanged after a refresh in a new process | rotates (worst case) | pass (2026-12-06): no rotation |
+| A-28 (Phase 11) | With a read role, `sys_audit_delete` is fully visible to the test user | `integrator_governed.test` (`deletes_by = 'audit'`) | pass | pass (2026-12-06, 972 of 972 rows) |

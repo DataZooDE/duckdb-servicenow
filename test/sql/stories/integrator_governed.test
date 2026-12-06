@@ -78,18 +78,19 @@ SELECT updated FROM servicenow_sync('sn', 'incident', target := 'local.main.late
 ----
 1
 
-# one incident is deleted in ServiceNow; the next run removes it (from the audit, or by comparing where the audit is hidden)
+# one incident is deleted in ServiceNow; the next run removes it from sys_audit_delete (the test user may read it: the role
+# duckdb_audit_reader on the developer instance)
 statement ok
 ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
 
 statement ok
 DELETE FROM snd.incident WHERE correlation_id = getvariable('tag') || ':4500012347';
 
-query I
-SELECT deleted FROM servicenow_sync('sn', 'incident', target := 'local.main.late_deliveries', query := getvariable('query'),
+query II
+SELECT deleted, deletes_by FROM servicenow_sync('sn', 'incident', target := 'local.main.late_deliveries', query := getvariable('query'),
   fields := ['number', 'short_description', 'correlation_id', 'caller_id']);
 ----
-1
+1	audit
 
 # the mirror equals the instance, row by row
 query I

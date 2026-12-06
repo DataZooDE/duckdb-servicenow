@@ -377,6 +377,14 @@ findings, verified in the code where marked, all fixed test-first except F10:
 - Open: F10, mTLS hands httplib the file paths after reading them through DuckDB's file system; a file swapped in between
   would be presented. Passing the parsed `X509`/`EVP_PKEY` needs httplib's SSL client in place of the universal one.
 
+**On the developer instance (2026-12-06, approved by the user):** the public OAuth application `DuckDB test` (PKCE, redirect
+`http://localhost:65000/`); for JWT the certificate `DuckDB JWT test` (generated locally, the key in the ignored `.secrets/`),
+the JWT application `DuckDB JWT test` (`user_field` `user_name`, jti checked) and its verifier map (`kid duckdb-1`); the role
+`duckdb_audit_reader` with one read ACL on `sys_audit_delete`, granted to `svc_duckdb`. The consent for `DuckDB test` was given
+once in the user's browser session (as admin). Measured: a refresh does not replace the refresh token (A-27), so one refreshing
+process per secret is no limit on this instance; the JWT grant needs the application's client secret (A-22, open until the user
+has copied it into `.env`).
+
 **DuckLake as a mirror target** (tested in the stock CLI, `scripts/stock_ducklake.sh`): HLD amendment, a run is **two** snapshots, the
 claim of the target and then everything the run changed; a failed run leaves the mirror unchanged. The officially built `ducklake`
 binary segfaults inside DuckDB's test runner (in `BindDuckLakeScan`, called from the binder the loadable `servicenow` extension carries
