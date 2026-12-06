@@ -1,0 +1,51 @@
+# name: test/sql/pdi/auth_jwt.test
+# description: JWT bearer on the developer instance (A-22): the application 'DuckDB JWT test', its verifier map (kid duckdb-1) and the test certificate
+# group: [servicenow_pdi]
+
+require servicenow
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_JWT_CLIENT_ID
+
+require-env SERVICENOW_PDI_JWT_CLIENT_SECRET
+
+require-env SERVICENOW_PDI_JWT_KEY
+
+statement ok
+CREATE SECRET j (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_PDI_URL}', CLIENT_ID '${SERVICENOW_PDI_JWT_CLIENT_ID}',
+  CLIENT_SECRET '${SERVICENOW_PDI_JWT_CLIENT_SECRET}', JWT_SUBJECT '${SERVICENOW_PDI_USER}', JWT_KEY_ID 'duckdb-1',
+  PRIVATE_KEY_PATH '${SERVICENOW_PDI_JWT_KEY}');
+
+statement ok
+ATTACH '' AS j (TYPE servicenow, SECRET j);
+
+# the tokens act as JWT_SUBJECT: the same rows the test user sees with its password
+query I
+SELECT count(*) > 0 FROM j.incident WHERE active;
+----
+true
+
+# a subject that is no user
+statement ok
+CREATE SECRET j_nobody (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_PDI_URL}', CLIENT_ID '${SERVICENOW_PDI_JWT_CLIENT_ID}',
+  CLIENT_SECRET '${SERVICENOW_PDI_JWT_CLIENT_SECRET}', JWT_SUBJECT 'duckdb-sn-test-no-such-user', JWT_KEY_ID 'duckdb-1',
+  PRIVATE_KEY_PATH '${SERVICENOW_PDI_JWT_KEY}');
+
+statement error
+SELECT * FROM servicenow_ping('j_nobody');
+----
+<REGEX>:.*ServiceNow refused the JWT of secret 'j_nobody'.*JWT_SUBJECT.*
+
+# a key id the verifier map does not know
+statement ok
+CREATE SECRET j_kid (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_PDI_URL}', CLIENT_ID '${SERVICENOW_PDI_JWT_CLIENT_ID}',
+  CLIENT_SECRET '${SERVICENOW_PDI_JWT_CLIENT_SECRET}', JWT_SUBJECT '${SERVICENOW_PDI_USER}', JWT_KEY_ID 'no-such-kid',
+  PRIVATE_KEY_PATH '${SERVICENOW_PDI_JWT_KEY}');
+
+statement error
+SELECT * FROM servicenow_ping('j_kid');
+----
+<REGEX>:.*ServiceNow refused the JWT of secret 'j_kid'.*JWT_KEY_ID.*

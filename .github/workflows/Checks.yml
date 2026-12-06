@@ -94,6 +94,10 @@ jobs:
           SERVICENOW_PDI_URL: ${{ secrets.SERVICENOW_PDI_URL }}
           SERVICENOW_PDI_USER: ${{ secrets.SERVICENOW_PDI_USER }}
           SERVICENOW_PDI_PASSWORD: ${{ secrets.SERVICENOW_PDI_PASSWORD }}
+          # optional: without them the JWT test on the instance is left out
+          SERVICENOW_PDI_JWT_CLIENT_ID: ${{ secrets.SERVICENOW_PDI_JWT_CLIENT_ID }}
+          SERVICENOW_PDI_JWT_CLIENT_SECRET: ${{ secrets.SERVICENOW_PDI_JWT_CLIENT_SECRET }}
+          SERVICENOW_PDI_JWT_KEY_PEM: ${{ secrets.SERVICENOW_PDI_JWT_KEY_PEM }}
         run: |
           make pdi_contract
           scripts/run_pdi_sql_tests.sh

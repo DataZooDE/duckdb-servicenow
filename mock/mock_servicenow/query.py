@@ -50,6 +50,19 @@ class Compiled:
         return ", ".join(parts + ["sys_id"])
 
 
+# reference currency USD; EUR as measured on a PDI (12.50 EUR read back as 13.5013, 2026-12-06)
+RATES = {"USD": 1.0, "EUR": 1.080104}
+
+
+def currency_amount(raw: str) -> float:
+    """'12.5' (the instance's currency) or 'EUR;12.5', in the reference currency; anything else is 0, as an instance stores it."""
+    code, _, amount = raw.rpartition(";")
+    try:
+        return round(float(amount) * RATES.get(code or "USD", 1.0), 4)
+    except ValueError:
+        return 0.0
+
+
 def convert(f: registry.Field, raw: str) -> Any:
     t = f.internal_type
     try:
@@ -64,7 +77,9 @@ def convert(f: registry.Field, raw: str) -> Any:
             return int((dt.datetime.fromisoformat(raw) - dt.datetime(1970, 1, 1)).total_seconds())
         if t in ("integer", "longint", "glide_duration"):
             return int(raw)
-        if t in ("decimal", "float", "currency"):
+        if t == "currency":
+            return currency_amount(raw)
+        if t in ("decimal", "float"):
             return float(raw)
         if t in registry.TEMPORAL:
             m = _DATEGEN.match(raw)

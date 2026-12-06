@@ -120,6 +120,10 @@ string ReadCredentialFile(ClientContext &context, const string &option, const st
 
 static unique_ptr<BaseSecret> CreateJwtBearer(ClientContext &context, CreateSecretInput &input) {
 	Require(input, "client_id", "CLIENT_ID");
+	if (Opt(input, "client_secret").empty()) { // measured (A-22): without it the instance answers access_denied
+		throw InvalidInputException("servicenow: CLIENT_SECRET is required for provider oauth_jwt_bearer (the client secret of the "
+		                            "JWT application; ServiceNow's JWT grant needs it with the assertion)");
+	}
 	if (Opt(input, "jwt_subject").empty()) {
 		throw InvalidInputException(
 		    "servicenow: JWT_SUBJECT is required for provider oauth_jwt_bearer (the user_name of the user the tokens act as)");

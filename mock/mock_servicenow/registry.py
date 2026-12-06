@@ -30,7 +30,7 @@ STORAGE = {
     "boolean": "BOOLEAN",
     "decimal": "DOUBLE",
     "float": "DOUBLE",
-    "currency": "DECIMAL(18,2)",
+    "currency": "DECIMAL(18,4)",  # an instance reads back converted amounts with 4 decimals (A-26)
     "glide_date_time": "TIMESTAMP",
     "due_date": "TIMESTAMP",
     "glide_date": "DATE",

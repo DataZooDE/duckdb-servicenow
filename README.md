@@ -211,8 +211,10 @@ SELECT op, sys_id, status, verification, error_message FROM servicenow_last_comm
   up to `servicenow_batch_size` (50) changes per call. `ROLLBACK`, a statement that fails and a closed connection send nothing of
   theirs. A transaction does not see its own changes: reads go to the instance.
 - **Only the columns you name are sent.** ServiceNow's defaults and business rules decide the others; `NULL` clears a field.
-  `work_notes` and `comments` add a journal entry. Date-times are sent in UTC, in whole seconds. Currency fields cannot be
-  written yet.
+  `work_notes` and `comments` add a journal entry. Date-times are sent in UTC, in whole seconds. Currency fields take
+  `{'amount': 12.5, 'currency': 'EUR'}`, or `'currency': NULL` for the instance's currency. The instance reads them back
+  converted to its reference currency (`price.amount` of 12.50 EUR may be 13.50, with `currency` NULL), so they are not
+  verified; `fx_currency_instance` holds the amount as entered.
 - **References, choices and lists are structs** here too: `{'value': '<sys_id>'}`, `{'value': '2'}`,
   `{'value': ['<sys_id>', ...]}`, or what a form shows: `{'display': 'Beth Anglin'}`, `{'display': '2 - Medium'}`. A name is
   looked up before anything is sent, compared as ServiceNow compares names; none or several matches are an error. A plain string such as `'46d44a...'`

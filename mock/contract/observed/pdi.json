@@ -71,7 +71,25 @@
     "active",
     "impact"
   ],
-  "A-26.alm_asset.insert": 403,
+  "A-26.bad.raw": "0",
+  "A-26.bad.status": 201,
+  "A-26.eur.display": "$13.5013",
+  "A-26.eur.fx": {
+    "amount": "12.5",
+    "currency": "EUR",
+    "reference_amount": "13.5013",
+    "reference_currency": "USD"
+  },
+  "A-26.eur.raw": "13.5013",
+  "A-26.plain.display": "$12.50",
+  "A-26.plain.fx": {
+    "amount": "12.5",
+    "currency": "USD",
+    "reference_amount": "12.5",
+    "reference_currency": "USD"
+  },
+  "A-26.plain.raw": "12.5",
+  "A-26.usd.raw": "7",
   "A-3.unserviced_key_present": true,
   "A-7.has_currency_prefix": false,
   "A-9.=.case_insensitive": true,

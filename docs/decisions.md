@@ -383,7 +383,10 @@ the JWT application `DuckDB JWT test` (`user_field` `user_name`, jti checked) an
 `duckdb_audit_reader` with one read ACL on `sys_audit_delete`, granted to `svc_duckdb`. The consent for `DuckDB test` was given
 once in the user's browser session (as admin). Measured: a refresh does not replace the refresh token (A-27), so one refreshing
 process per secret is no limit on this instance; the JWT grant needs the application's client secret (A-22, open until the user
-has copied it into `.env`).
+has copied it into `.env`). Later the same day: the JWT grant works with the client secret, which `oauth_jwt_bearer` now requires;
+`svc_duckdb` got the role `asset` (the user: it may have any role) and currency writes are enabled as measured (A-26). The
+currency test on the instance first used a tag longer than `asset_tag` (40 characters), which the instance cut silently: the
+extension's read-back said so (`verification`), the test did not look.
 
 **DuckLake as a mirror target** (tested in the stock CLI, `scripts/stock_ducklake.sh`): HLD amendment, a run is **two** snapshots, the
 claim of the target and then everything the run changed; a failed run leaves the mirror unchanged. The officially built `ducklake`

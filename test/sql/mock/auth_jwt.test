@@ -112,16 +112,23 @@ CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVI
 ----
 <REGEX>:.*servicenow: PRIVATE_KEY_PATH '.*jwt\.pub': the file is not a PEM private key.*
 
+# ServiceNow's JWT grant also needs the application's client secret (measured, A-22)
 statement error
 CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
-  PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
+  JWT_SUBJECT 'admin', JWT_KEY_ID 'duckdb-1', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
+----
+<REGEX>:.*servicenow: CLIENT_SECRET is required for provider oauth_jwt_bearer \(the client secret of the JWT application; ServiceNow's JWT grant needs it with the assertion\).*
+
+statement error
+CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
+  CLIENT_SECRET 'jwt-secret', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
 ----
 <REGEX>:.*servicenow: JWT_SUBJECT is required for provider oauth_jwt_bearer \(the user_name of the user the tokens act as\).*
 
 # an option of another provider
 statement error
 CREATE SECRET bad (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
-  JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key', PASSWORD 'x');
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key', PASSWORD 'x');
 ----
 <REGEX>:.*Unknown parameter ["']password["'] for secret type ["']servicenow["'] with provider ["']oauth_jwt_bearer["'].*
 
@@ -131,6 +138,6 @@ SET enable_external_access = false;
 
 statement error
 CREATE SECRET locked (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-jwt',
-  JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
+  CLIENT_SECRET 'jwt-secret', JWT_SUBJECT 'admin', PRIVATE_KEY_PATH '${SERVICENOW_TEST_KEYS}/jwt.key');
 ----
 <REGEX>:.*servicenow: cannot read PRIVATE_KEY_PATH .*(external access|disabled|Permission).*

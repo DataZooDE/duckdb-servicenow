@@ -1,0 +1,61 @@
+# name: test/sql/pdi/write_currency.test
+# description: a currency value written to the developer instance (A-26): stored in the given currency, read back converted; the tagged asset is deleted again
+# group: [servicenow_pdi]
+
+require servicenow
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+statement ok
+CREATE SECRET pdi (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET pdi);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET pdi, READ_ONLY false, ALLOW_DELETE true);
+
+# asset_tag holds 40 characters: a longer tag is cut, silently
+statement ok
+SET VARIABLE tag = 'duckdb-sn-test:' || left(md5(gen_random_uuid()::VARCHAR), 12);
+
+statement ok
+INSERT INTO snw.alm_asset (asset_tag, cost) VALUES (getvariable('tag'), {'amount': 12.5, 'currency': 'EUR'});
+
+query I
+SELECT verification FROM servicenow_last_commit();
+----
+unverifiable
+
+# read back in the reference currency, without a code ...
+query I
+SELECT cost.amount > 0 AND cost.currency IS NULL FROM sn.alm_asset WHERE asset_tag = getvariable('tag');
+----
+true
+
+# ... and stored as 12.50 EUR (the instance writes fx_currency_instance just after the record: read second)
+query II
+SELECT f.amount, f.currency.value FROM sn.fx_currency_instance f JOIN sn.alm_asset a ON f.id.value = a.sys_id
+WHERE a.asset_tag = getvariable('tag') AND f.field = 'cost';
+----
+12.5	EUR
+
+statement ok
+UPDATE snw.alm_asset SET cost = {'amount': 7, 'currency': NULL} WHERE asset_tag = getvariable('tag');
+
+query I
+SELECT f.amount FROM sn.fx_currency_instance f JOIN sn.alm_asset a ON f.id.value = a.sys_id WHERE a.asset_tag = getvariable('tag') AND f.field = 'cost';
+----
+7
+
+statement ok
+DELETE FROM snw.alm_asset WHERE asset_tag = getvariable('tag');
+
+query I
+SELECT count(*) FROM sn.alm_asset WHERE asset_tag = getvariable('tag');
+----
+0

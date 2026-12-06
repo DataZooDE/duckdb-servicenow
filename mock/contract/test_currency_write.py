@@ -38,7 +38,9 @@ def read(client, sys_id: str) -> tuple[str, str, str]:
     rows = client.get("/api/now/table/fx_currency_instance", params={
         "sysparm_query": f"id={sys_id}^field=cost", "sysparm_fields": "amount,currency,reference_amount,reference_currency",
         "sysparm_limit": 1}).json().get("result", [])
-    return raw, shown, (rows[0] if rows else {})
+    fx = rows[0] if rows else {}
+    # values only: a link names the instance, which never goes into the repository
+    return raw, shown, {k: (v.get("value") if isinstance(v, dict) else v) for k, v in fx.items()}
 
 
 @pytest.mark.assumption("A-26")

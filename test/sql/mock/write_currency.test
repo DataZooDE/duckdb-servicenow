@@ -1,0 +1,76 @@
+# name: test/sql/mock/write_currency.test
+# description: currency fields are written as an amount in the instance's currency, or 'CODE;amount' (A-26); the instance reads them back converted, so they are not verified
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+# in the instance's currency
+statement ok
+INSERT INTO snw.sc_req_item (short_description, price) VALUES ('duckdb-sn-test price usd', {'amount': 12.5, 'currency': NULL});
+
+query II
+SELECT price.amount, verification FROM sn.sc_req_item, servicenow_last_commit() WHERE short_description = 'duckdb-sn-test price usd';
+----
+12.5000	unverifiable
+
+# in another currency: stored as EUR, read back converted to the reference currency (as measured on an instance)
+statement ok
+INSERT INTO snw.sc_req_item (short_description, price) VALUES ('duckdb-sn-test price eur', {'amount': 12.5, 'currency': 'EUR'});
+
+query I
+SELECT price.amount FROM sn.sc_req_item WHERE short_description = 'duckdb-sn-test price eur';
+----
+13.5013
+
+query I
+SELECT (e->>'$.body') LIKE '%"price":"EUR;12.5%' FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE (e->>'$.method') = 'POST' AND (e->>'$.body') LIKE '%price eur%';
+----
+true
+
+statement ok
+UPDATE snw.sc_req_item SET price = {'amount': 7, 'currency': NULL} WHERE short_description = 'duckdb-sn-test price eur';
+
+query I
+SELECT price.amount FROM sn.sc_req_item WHERE short_description = 'duckdb-sn-test price eur';
+----
+7.0000
+
+# the instance stores anything else as 0, without an error: refused here
+statement error
+INSERT INTO snw.sc_req_item (short_description, price) VALUES ('x', {'amount': 1, 'currency': 'eur'});
+----
+<REGEX>:.*INSERT INTO sc_req_item\.price: currency is a three-letter currency code such as 'EUR' \(got 'eur'\); NULL means the instance's currency.*
+
+statement error
+INSERT INTO snw.sc_req_item (short_description, price) VALUES ('x', {'amount': NULL, 'currency': 'EUR'});
+----
+<REGEX>:.*INSERT INTO sc_req_item\.price: needs an amount; to clear the field, set it to NULL.*
+
+# NULL clears it
+statement ok
+UPDATE snw.sc_req_item SET price = NULL WHERE short_description = 'duckdb-sn-test price eur';
+
+query I
+SELECT price IS NULL OR price.amount IS NULL FROM sn.sc_req_item WHERE short_description = 'duckdb-sn-test price eur';
+----
+true

@@ -473,12 +473,33 @@ private:
 			break;
 		}
 		case SnKind::CURRENCY: {
-			bool any = false;
-			for (auto &m : StructValue::GetChildren(v)) {
-				any = any || !m.IsNull();
+			// A-26: an amount in the instance's currency, or 'CODE;amount'. The instance stores anything else as 0 without an
+			// error, so the code is checked here; it reads the value back converted, so it is not verified.
+			auto &m = StructValue::GetChildren(v);
+			if (m[0].IsNull()) {
+				Refuse(c, "needs an amount; to clear the field, set it to NULL");
 			}
-			if (any) {
-				Refuse(c, "writing currency fields is not supported in this release; set it in ServiceNow, or set it to NULL to clear it");
+			string amount = m[0].ToString();
+			while (amount.find('.') != string::npos && (amount.back() == '0' || amount.back() == '.')) {
+				const bool dot = amount.back() == '.';
+				amount.pop_back();
+				if (dot) {
+					break;
+				}
+			}
+			if (m[1].IsNull()) {
+				f.value = amount;
+			} else {
+				const auto code = m[1].ToString();
+				bool ok_code = code.size() == 3;
+				for (char ch : code) {
+					ok_code = ok_code && ch >= 'A' && ch <= 'Z';
+				}
+				if (!ok_code) {
+					Refuse(c, "currency is a three-letter currency code such as 'EUR' (got '" + code +
+					              "'); NULL means the instance's currency");
+				}
+				f.value = code + ";" + amount;
 			}
 			break;
 		}

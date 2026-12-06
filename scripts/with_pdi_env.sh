@@ -9,7 +9,7 @@ if [ -f "$ENV_FILE" ]; then
 	while IFS= read -r line || [ -n "$line" ]; do
 		line="${line%$'\r'}"
 		line="${line#export }"
-		case "$line" in SERVICENOW_PDI_URL=* | SERVICENOW_PDI_USER=* | SERVICENOW_PDI_PASSWORD=* | SERVICENOW_PDI_OAUTH_CLIENT_ID=* | SERVICENOW_PDI_JWT_CLIENT_ID=* | SERVICENOW_PDI_JWT_KEY=* | SERVICENOW_PDI_JWT_CLIENT_SECRET=*) ;; *) continue ;; esac
+		case "$line" in SERVICENOW_PDI_URL=* | SERVICENOW_PDI_USER=* | SERVICENOW_PDI_PASSWORD=* | SERVICENOW_PDI_OAUTH_CLIENT_ID=* | SERVICENOW_PDI_JWT_CLIENT_ID=* | SERVICENOW_PDI_JWT_KEY=* | SERVICENOW_PDI_JWT_CLIENT_SECRET=* | SERVICENOW_PDI_JWT_KEY_PEM=*) ;; *) continue ;; esac
 		key="${line%%=*}"
 		value="${line#*=}"
 		case "$value" in
