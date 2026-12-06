@@ -31,9 +31,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <spawn.h>
 #include <sys/wait.h>
-extern char **environ;
 #endif
 
 namespace duckdb {
@@ -138,9 +136,15 @@ void OpenBrowser(ClientContext &context, const string &url) {
 	auto command = TextSetting(context, "servicenow_login_browser_command");
 	if (!command.empty()) {
 #ifndef _WIN32
-		pid_t pid;
 		vector<char *> argv = {const_cast<char *>(command.c_str()), const_cast<char *>(url.c_str()), nullptr};
-		if (posix_spawn(&pid, command.c_str(), nullptr, nullptr, argv.data(), environ) != 0) {
+		// fork and execv, not posix_spawn: macOS's spawn.h does not compile under DuckDB's flags. The child only calls
+		// execv and _exit, which is safe in a process with threads.
+		pid_t pid = fork();
+		if (pid == 0) {
+			execv(argv[0], argv.data());
+			_exit(127);
+		}
+		if (pid < 0) {
 			LoginError("cannot run servicenow_login_browser_command '" + command + "'");
 		}
 		std::thread([pid]() {
