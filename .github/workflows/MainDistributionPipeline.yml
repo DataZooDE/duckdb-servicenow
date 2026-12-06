@@ -1,16 +1,19 @@
-# Build the extension on every platform for both DuckDB lines and load each artifact in a stock CLI.
+# Build the extension on every platform for both DuckDB lines, load each artifact in a stock CLI, and publish
+# the binaries to get.erpl.io (INSTALL servicenow FROM 'http://get.erpl.io' with DuckDB started -unsigned), a
+# mirror of the community-extensions channel that ships the moment a tag lands.
 #
-# The repository is private, so macOS and Windows minutes are billed at a multiple: the matrix runs on
-# demand (at each phase end) and on version tags. Checks.yml covers Linux on every push. Nothing is
-# deployed yet. One source tree serves both lines (duckdb-compat); ci-tools refs are the rolling
-# branches, as in the sibling extensions.
+# One source tree serves both lines (duckdb-compat); ci-tools refs are the rolling branches, as in the sibling
+# extensions. Pull requests build and test but never deploy. The deploy assumes the erpl AWS role through OIDC
+# and reads the bucket from the DEPLOY_S3_BUCKET repository variable.
 #
 # Excluded: osx_amd64 (community-extensions stopped building it), windows_amd64_mingw (OpenSSL port is
 # fragile), wasm (the extension is HTTPS calls to a confidential API).
 name: Main Extension Distribution Pipeline
 on:
   workflow_dispatch:
+  pull_request:
   push:
+    branches: [main]
     tags: ['v*']
 
 permissions:
@@ -57,3 +60,41 @@ jobs:
       duckdb_version: v2.0.1
       extension_name: servicenow
       exclude_archs: 'osx_amd64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+
+  deploy-v1-5:
+    name: Deploy (v1.5.6)
+    needs: [build-v1-5, smoke-v1-5]
+    # never past a failed smoke test; nothing ships half a matrix
+    permissions:
+      id-token: write
+      contents: read
+    if: ${{ !cancelled() && needs.smoke-v1-5.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    uses: ./.github/workflows/_extension_deploy.yml
+    secrets: inherit
+    with:
+      extension_name: servicenow
+      duckdb_version: v1.5.6
+      ci_tools_version: v1.5-variegata
+      exclude_archs: 'osx_amd64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+      deploy_latest: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+      # versioned paths only from the tag run: a main push of the same commit could overwrite the release with a pre-tag build
+      deploy_versioned: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+  deploy-v2-0:
+    name: Deploy (v2.0.1)
+    needs: [build-v2-0, smoke-v2-0]
+    # never past a failed smoke test; nothing ships half a matrix
+    permissions:
+      id-token: write
+      contents: read
+    if: ${{ !cancelled() && needs.smoke-v2-0.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    uses: ./.github/workflows/_extension_deploy.yml
+    secrets: inherit
+    with:
+      extension_name: servicenow
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
+      exclude_archs: 'osx_amd64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+      deploy_latest: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+      # versioned paths only from the tag run: a main push of the same commit could overwrite the release with a pre-tag build
+      deploy_versioned: ${{ startsWith(github.ref, 'refs/tags/v') }}
