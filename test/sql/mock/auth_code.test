@@ -261,3 +261,45 @@ statement error
 SELECT * FROM servicenow_login('sb');
 ----
 <REGEX>:.*servicenow_login: secret 'sb' uses PROVIDER basic; only PROVIDER oauth_authorization_code needs a login.*
+
+# two secrets for two people, both attached before their logins: each catalog reads the metadata its user may see
+statement ok
+SET GLOBAL servicenow_login_browser_command = '${SERVICENOW_TEST_BROWSER}';
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"token_ttl": 1800, "deny_consent": false}');
+
+statement ok
+CREATE SECRET pa (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-public',
+  REDIRECT_URI 'http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback');
+
+statement ok
+CREATE SECRET pb (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE '${SERVICENOW_MOCK_URL}', CLIENT_ID 'mock-public',
+  REDIRECT_URI 'http://localhost:${SERVICENOW_TEST_LOGIN_PORT}/callback');
+
+statement ok
+ATTACH '' AS pa (TYPE servicenow, SECRET pa);
+
+statement ok
+ATTACH '' AS pb (TYPE servicenow, SECRET pb);
+
+statement ok
+SELECT * FROM servicenow_login('pa');
+
+statement ok
+SELECT count(*) FROM pa.incident;
+
+statement ok
+SELECT * FROM servicenow_login('pb');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM pb.incident;
+
+query I
+SELECT count(*) > 0 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE (e->>'$.path') = '/api/now/table/sys_dictionary';
+----
+true

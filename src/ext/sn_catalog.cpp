@@ -41,6 +41,7 @@
 #include "duckdb_compat.hpp"
 #include "yyjson.hpp"
 
+#include <cctype>
 #include <chrono>
 
 namespace duckdb {
@@ -216,6 +217,7 @@ public:
 	TableSchema sn;
 	Credentials creds;
 	std::chrono::steady_clock::time_point loaded = std::chrono::steady_clock::now();
+	uint64_t generation = 0; // of the shared metadata it was built from
 	bool shown_known = false; // under the schema's lock
 	string shown_field;
 
@@ -232,7 +234,10 @@ private:
 shared_ptr<MetadataCache> SharedMetadata(const Credentials &creds) {
 	static mutex registry_lock;
 	static std::map<string, weak_ptr<MetadataCache>> registry;
-	const auto key = creds.instance + '\x1f' + std::to_string(static_cast<int>(creds.kind)) + '\x1f' + Principal(creds);
+	auto key = creds.instance + '\x1f' + std::to_string(static_cast<int>(creds.kind)) + '\x1f' + Principal(creds);
+	if (creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE) { // who logs in is not known at ATTACH: never shared across secrets
+		key += '\x1f' + creds.secret_name;
+	}
 	lock_guard<mutex> guard(registry_lock);
 	for (auto it = registry.begin(); it != registry.end();) { // drop caches no catalog uses any more
 		it = it->second.expired() ? registry.erase(it) : std::next(it);
@@ -314,14 +319,43 @@ public:
 		bool fetch;
 		{
 			lock_guard<mutex> guard(lock);
-			names = known_names;
+			names = known_names; // and what earlier hints and queries brought, without a request
+			for (auto &kv : names_by_first) {
+				names.insert(names.end(), kv.second.begin(), kv.second.end());
+			}
+			for (auto &kv : tables) {
+				names.push_back(kv.first);
+			}
 			fetch = !names_valid && StringUtil::Lower(wanted) == last_miss && now >= no_names_before;
 		}
 		if (fetch) {
 			try {
-				SnClient client(*transaction.context, config.creds);
-				client.BeQuick(5);
-				names = Names(*transaction.context, client);
+				// only names that start like the typo: one small request instead of every table name of the instance (about
+				// 6,800 names, two seconds), for a hint
+				const char first = wanted.empty() ? '\0' : static_cast<char>(std::tolower(static_cast<unsigned char>(wanted[0])));
+				vector<string> starting;
+				bool cached = false;
+				{
+					lock_guard<mutex> guard(lock);
+					auto hit = names_by_first.find(first);
+					if (hit != names_by_first.end()) { // DuckDB asks twice for one error
+						starting = hit->second;
+						cached = true;
+					}
+				}
+				if (!cached && (std::isalnum(static_cast<unsigned char>(first)) || first == '_')) {
+					SnClient client(*transaction.context, config.creds);
+					client.BeQuick(5);
+					for (auto &row : FetchAll(client, "sys_db_object", string("nameSTARTSWITH") + first, "name")) {
+						auto it = row.find("name");
+						if (it != row.end()) {
+							starting.push_back(it->second);
+						}
+					}
+					lock_guard<mutex> guard(lock);
+					names_by_first[first] = starting;
+				}
+				names.insert(names.end(), starting.begin(), starting.end());
 			} catch (const InterruptException &) {
 				throw;
 			} catch (std::exception &) {
@@ -407,6 +441,7 @@ public:
 		version++;
 		names_valid = false;
 		known_names.clear();
+		names_by_first.clear();
 		last_miss.clear();
 		for (auto it = tables.begin(); it != tables.end();) {
 			auto next = std::next(it);
@@ -465,8 +500,10 @@ private:
 		                        : 3600;
 		return MinValue<int64_t>(ttl, 10LL * 365 * 86400);
 	}
-	static bool Expired(ClientContext &context, const SnTable &table) {
-		return std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(Ttl(context));
+	bool Expired(ClientContext &context, const SnTable &table) {
+		// a refresh through any catalog that shares this metadata makes it old here, too
+		return table.generation != meta.Generation() ||
+		       std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(Ttl(context));
 	}
 
 	//! The names this catalog lists, read with one request and kept as long as other metadata.
@@ -533,6 +570,7 @@ private:
 					return it == tables.end() ? nullptr : it->second.get();
 				}
 			}
+			const auto generation = meta.Generation(); // before the load: a refresh while it runs makes its result old
 			auto loaded = meta.Load(client, todo, Ttl(context), reload);
 			lock_guard<mutex> guard(lock);
 			if (version != started && attempt < 5) {
@@ -549,6 +587,7 @@ private:
 				if (it != tables.end()) {
 					if (it->second->sn == kv.second.schema) {
 						it->second->loaded = kv.second.since;
+						it->second->generation = generation;
 						continue;
 					}
 					Retire(it);
@@ -559,6 +598,7 @@ private:
 				}
 				auto entry = make_uniq<SnTable>(catalog, *this, info, kv.second.schema, config.creds);
 				entry->loaded = kv.second.since;
+				entry->generation = generation;
 				tables[kv.first] = std::move(entry);
 			}
 			auto it = names.empty() ? tables.end() : tables.find(names[0]);
@@ -582,6 +622,7 @@ private:
 	vector<string> known_names;
 	bool names_valid = false;
 	std::chrono::steady_clock::time_point names_loaded;
+	std::map<char, vector<string>> names_by_first; // names that start with a letter, for typo hints; cleared with the others
 	std::chrono::steady_clock::time_point no_names_before; // after a failed attempt to fetch them for a suggestion
 	string last_miss;
 	std::chrono::steady_clock::time_point missed_until;

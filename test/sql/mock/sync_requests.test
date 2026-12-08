@@ -77,3 +77,33 @@ SELECT count(*) FROM used() WHERE path = '/api/now/table/incident' AND q NOT LIK
   AND q NOT LIKE '%correlation_id%';
 ----
 0
+
+# no run lists all table names (DuckDB 1.5 did, through duckdb_tables() and duckdb_columns())
+query I
+SELECT count(*) FROM used() WHERE path = '/api/now/table/sys_db_object' AND q = 'ORDERBYsys_id';
+----
+0
+
+# a query of several ^NQ groups: each group carries the id list, so the chunks are smaller, and still never the whole table
+statement ok
+INSERT INTO snd.incident (short_description, correlation_id) SELECT 'nq ' || i, CASE WHEN i % 2 = 0 THEN 'nq_a' ELSE 'nq_b' END FROM range(120) t(i);
+
+statement ok
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.nq', query := 'correlation_id=nq_a^NQcorrelation_id=nq_b', fields := ['number']);
+
+statement ok
+UPDATE snd.incident SET correlation_id = 'moved' WHERE correlation_id IN ('nq_a', 'nq_b');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT left_query FROM servicenow_sync('sn', 'incident', target := 'lake.main.nq', query := 'correlation_id=nq_a^NQcorrelation_id=nq_b',
+  fields := ['number'], deletes := 'none', max_delete := 120);
+----
+120
+
+query I
+SELECT count(*) FROM used() WHERE path = '/api/now/table/incident' AND q LIKE '%NQ%' AND q NOT LIKE '%sys_idIN%' AND q NOT LIKE '%sys_updated_on%';
+----
+0

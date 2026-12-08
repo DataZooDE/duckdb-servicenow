@@ -283,6 +283,11 @@ std::map<string, MetadataCache::Loaded> MetadataCache::Load(SnClient &client, co
 	return out;
 }
 
+uint64_t MetadataCache::Generation() {
+	std::lock_guard<std::mutex> guard(lock);
+	return generation;
+}
+
 void MetadataCache::Clear() {
 	std::lock_guard<std::mutex> guard(lock);
 	cached = Hierarchy();

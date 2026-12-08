@@ -1,6 +1,7 @@
 // INSERT, UPDATE and DELETE on an attached instance (docs/design/writes.md): the sinks stage each statement, the
 // transaction keeps what its statements staged, and COMMIT sends it with the Batch API.
 #include "sn_write.hpp"
+#include "sn_meta.hpp"
 
 #include "sn_encode.hpp"
 #include "sn_catalog.hpp"
@@ -764,33 +765,13 @@ string FlushStaged(ClientContext &context, SnTransaction &tx) {
 			try {
 				SnClient quick(context, tx.creds);
 				quick.BeQuick(10);
-				auto r = quick.SendRaw("GET", TablePath(group.first),
-				                       {{"sysparm_query", "sys_idIN" + ids}, {"sysparm_fields", "sys_id"}, {"sysparm_limit", "100"},
-				                        {"sysparm_no_count", "true"}},
-				                       "", "");
-				if (r.status != 200) {
-					continue; // stays unknown
-				}
-				using namespace duckdb_yyjson; // NOLINT
+				// every page: an instance may cap the page size, and a record beyond the cap is not missing
 				std::set<string> present;
-				auto doc = yyjson_read(r.body.data(), r.body.size(), 0);
-				auto result = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "result") : nullptr;
-				const bool readable = result && yyjson_is_arr(result);
-				if (readable) {
-					size_t k, n;
-					yyjson_val *row;
-					yyjson_arr_foreach(result, k, n, row) {
-						auto id = yyjson_obj_get(row, "sys_id");
-						if (id && yyjson_is_str(id)) {
-							present.insert(yyjson_get_str(id));
-						}
+				for (auto &row : FetchAll(quick, group.first, "sys_idIN" + ids, "sys_id")) {
+					auto id = row.find("sys_id");
+					if (id != row.end()) {
+						present.insert(id->second);
 					}
-				}
-				if (doc) {
-					yyjson_doc_free(doc);
-				}
-				if (!readable) {
-					continue;
 				}
 				for (auto i : chunk) {
 					flush.ReadBack(i, present.count(flush.Changes()[i].sys_id) > 0);

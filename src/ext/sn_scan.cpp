@@ -877,6 +877,17 @@ void CheckReferenceValues(const Pred &p, const TableSchema &schema) {
 void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData *bind_data,
                            vector<unique_ptr<Expression>> &filters) {
 	auto &bind = bind_data->Cast<ScanBind>();
+	Value check;
+	const bool check_values = !duckdb_compat::TryGetContextSetting(context, "servicenow_check_reference_values", check) ||
+	                          check.IsNull() || BooleanValue::Get(check);
+	if (check_values) { // whether or not anything is pushed: the filter matches nothing either way
+		for (auto &f : filters) {
+			Pred p;
+			if (ToPred(*f, get, bind, p)) {
+				CheckReferenceValues(p, bind.schema);
+			}
+		}
+	}
 	if (!bind.pushdown) {
 		return;
 	}
@@ -885,16 +896,10 @@ void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData
 	};
 	vector<Translation> parts, optional;
 	idx_t bytes = UrlEncode(bind.Within(And(bind.pushed_query, bind.optional_query))).size();
-	Value check;
-	const bool check_values = !duckdb_compat::TryGetContextSetting(context, "servicenow_check_reference_values", check) ||
-	                          check.IsNull() || BooleanValue::Get(check);
 	for (idx_t i = 0; i < filters.size();) {
 		Pred p;
 		Translation t;
 		if (ToPred(*filters[i], get, bind, p)) {
-			if (check_values) {
-				CheckReferenceValues(p, bind.schema);
-			}
 			t = Translate(p, bind.schema, display_of);
 			auto size = (UrlEncode(t.query).size() + 3) * bind.groups; // and the '^' in front, in each group
 			if (t.pushed != Pushed::REFUSED && bind.conditions.count(t.query)) {

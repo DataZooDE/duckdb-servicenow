@@ -8,6 +8,9 @@ require json
 
 require-env SERVICENOW_MOCK_URL
 
+# DuckDB's runner would skip this file on an unexpected error that mentions HTTP
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
 statement ok
 SET servicenow_allow_insecure_loopback = true;
 
@@ -76,5 +79,37 @@ SELECT count(*) FROM used() WHERE m = 'GET' AND path = '/api/now/table/incident'
 
 query I
 SELECT count(*) FROM used() WHERE m = 'GET' AND path LIKE '/api/now/table/incident/%';
+----
+0
+
+# an instance that caps the page size: the read-back follows every page, or lost inserts beyond the cap would count as
+# rejected (and be written again by a re-run), lost deletes as applied
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"max_limit": 10}');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/v1/batch", "drop": true, "apply": true, "times": 1}]');
+
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) SELECT 'capped ' || i, 'write_requests_capped' FROM range(100) t(i);
+
+query II
+SELECT status, count(*) FROM servicenow_last_commit() GROUP BY ALL;
+----
+applied	100
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/v1/batch", "drop": true, "apply": true, "times": 1}]');
+
+statement ok
+DELETE FROM snw.incident WHERE correlation_id = 'write_requests_capped';
+
+query II
+SELECT status, count(*) FROM servicenow_last_commit() GROUP BY ALL;
+----
+applied	100
+
+query I
+SELECT count(*) FROM sn.incident WHERE correlation_id = 'write_requests_capped';
 ----
 0

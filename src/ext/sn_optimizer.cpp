@@ -15,6 +15,7 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -223,9 +224,14 @@ void AggregatesToStats(ClientContext &context, unique_ptr<LogicalOperator> &node
 //! `x.value` for a reference, choice or list column `x` of a ServiceNow scan, else nothing.
 unique_ptr<Expression> ValueOf(ClientContext &context, const Expression &e, LogicalOperator &op, bool lists) {
 	for (auto &child : op.children) {
+		// a WHERE between the count and the table passes the columns on unchanged
+		auto *below = child.get();
+		while (below->type == LogicalOperatorType::LOGICAL_FILTER && below->Cast<LogicalFilter>().projection_map.empty()) {
+			below = below->children[0].get();
+		}
 		LogicalGet *get = nullptr;
 		idx_t column = 0;
-		if (!ToScanColumn(e, *child, get, column) || !StructColumnOf(*get->bind_data, column, lists)) {
+		if (!ToScanColumn(e, *below, get, column) || !StructColumnOf(*get->bind_data, column, lists)) {
 			continue;
 		}
 		vector<unique_ptr<Expression>> args;

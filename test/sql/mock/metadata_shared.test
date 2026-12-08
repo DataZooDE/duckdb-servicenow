@@ -43,6 +43,18 @@ SELECT metadata();
 ----
 0
 
+# a refresh through one catalog reaches the other: a field added on the instance shows up in both
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "incident", "name": "u_shared_new", "internal_type": "string"}');
+
+statement ok
+CALL servicenow_refresh_metadata('sn');
+
+query II
+SELECT (SELECT count(*) FROM (DESCRIBE sn.incident) WHERE column_name = 'u_shared_new'), (SELECT count(*) FROM (DESCRIBE snw.incident) WHERE column_name = 'u_shared_new');
+----
+1	1
+
 # another user may see other tables and fields: its own metadata
 statement ok
 CREATE SECRET other (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', PROVIDER oauth_client_credentials, CLIENT_ID 'mock-client', CLIENT_SECRET 'mock-secret');

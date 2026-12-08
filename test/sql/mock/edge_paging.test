@@ -160,6 +160,10 @@ true
 statement ok
 DESCRIBE sn.sys_dictionary;
 
+# what DESCRIBE should find once rows are hidden, counted while they are not (a refresh reaches every catalog of this login)
+statement ok
+SET VARIABLE want = (SELECT count(*) FROM sn.sys_dictionary WHERE name IN ('incident', 'task') AND "element" IS NOT NULL AND active AND sys_id >= '5');
+
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "sys_dictionary", "hide": "sys_id<5"}]');
 
@@ -176,6 +180,6 @@ SELECT count(*) > 20 FROM (DESCRIBE capped3.incident);
 true
 
 query I
-SELECT count(*) = (SELECT count(*) FROM sn.sys_dictionary WHERE name IN ('incident', 'task') AND "element" IS NOT NULL AND active AND sys_id >= '5') FROM (DESCRIBE capped3.incident);
+SELECT count(*) = getvariable('want') FROM (DESCRIBE capped3.incident);
 ----
 true

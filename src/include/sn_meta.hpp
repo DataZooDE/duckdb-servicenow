@@ -33,6 +33,9 @@ public:
 	//! Forget the table hierarchy; the next Load reads it again.
 	void Clear();
 
+	//! Counts Clear() calls: a table built from an older generation is out of date, in every catalog sharing this cache.
+	uint64_t Generation();
+
 private:
 	struct Level { // one table's own dictionary rows, shared by everything that extends it
 		vector<DictRow> rows;

@@ -102,7 +102,7 @@ FROM used();
 ----
 0	NULL
 
-# a typo in a ServiceNow table: is it there, and what is there
+# a typo in a ServiceNow table: is it there, and which names start like it (not all names: about 6,800 on an instance)
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
@@ -116,12 +116,26 @@ FROM used();
 ----
 2	sys_db_object sys_db_object
 
-# the names are known from now on
+# another first letter: is it there, and the names that start with p
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
 statement error
 SELECT * FROM sn.problm;
+----
+Did you mean "problem"?
+
+query II
+FROM used();
+----
+2	sys_db_object sys_db_object
+
+# the same letter again: only whether it is there
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement error
+SELECT * FROM sn.problme;
 ----
 Did you mean "problem"?
 
@@ -146,6 +160,7 @@ FROM used();
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
+# all names: one request, once (a typo hint asks only for the names that start like it)
 query I
 SELECT count(*) > 10 FROM (SHOW TABLES FROM sn);
 ----
@@ -154,7 +169,7 @@ true
 query II
 FROM used();
 ----
-0	NULL
+1	sys_db_object
 
 # a fresh catalog lists all names with one request and reads no columns
 statement ok

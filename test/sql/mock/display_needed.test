@@ -72,3 +72,17 @@ query II
 SELECT DISTINCT display, lim FROM scans();
 ----
 all	4000
+
+# also with a WHERE between the count and the table
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(caller_id) = (SELECT count(caller_id.value) FROM sn.incident WHERE active) FROM sn.incident WHERE active;
+----
+true
+
+query I
+SELECT list(DISTINCT coalesce(display, 'none')) FROM scans();
+----
+[false]

@@ -36,6 +36,23 @@ SELECT number FROM sn.incident WHERE active AND (caller_id.value IN ('Abel Tuter
 ----
 <REGEX>:.*caller_id\.value is the sys_id of the sys_user record, so 'Abel Tuter' matches nothing.*
 
+statement error
+SELECT count(*) FROM sn.incident WHERE caller_id.value = 'Abel Tuter';
+----
+<REGEX>:.*caller_id\.value is the sys_id of the sys_user record.*
+
+# also when nothing is pushed to the instance
+statement ok
+SET servicenow_pushdown = false;
+
+statement error
+SELECT count(*) FROM sn.incident WHERE caller_id.value = 'Abel Tuter';
+----
+<REGEX>:.*caller_id\.value is the sys_id of the sys_user record.*
+
+statement ok
+RESET servicenow_pushdown;
+
 # nothing was sent for them
 query I
 SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')));

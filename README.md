@@ -376,6 +376,9 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 
 - **Name the columns you need.** ServiceNow takes time per field. On a developer instance, 1,000 records of `cmdb_ci` took
   1 second with 5 fields, 6 seconds with all of them, and 10 seconds when the `.display` members were read too.
+- **A join reads both tables.** `JOIN sn.sys_user u ON i.caller_id.value = u.sys_id` reads `sys_user` as far as its own
+  filters allow, as DuckDB sends no join keys to a scan. For a name, `i.caller_id.display` needs no join; for other fields
+  of the user, filter `sn.sys_user` as well, or join a local copy.
 - **Read `.display` only where you show it.** A display value costs the instance about twice a value and halves the page.
   `count(caller_id)` and `caller_id IS NULL` need no display (the extension reads the value), but `SELECT caller_id` does;
   write `caller_id.value` when the name is not needed. `count(DISTINCT ...)` together with other aggregates is planned

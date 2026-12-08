@@ -100,6 +100,20 @@ public:
 		});
 		return found;
 	}
+	//! The columns (name, type) of db.schema.table, from that catalog only (see TableExists).
+	std::map<string, string> TableColumns(const string &db, const string &schema, const string &table) {
+		std::map<string, string> out;
+		con.context->RunFunctionInTransaction([&]() {
+			auto catalog = Catalog::GetCatalogEntry(*con.context, duckdb_compat::Ident(db));
+			auto entry = catalog ? duckdb_compat::GetEntry<TableCatalogEntry>(*catalog, *con.context, schema, table) : nullptr;
+			if (entry) {
+				for (auto &col : entry->GetColumns().Logical()) {
+					out[duckdb_compat::Str(col.GetName())] = col.Type().ToString();
+				}
+			}
+		});
+		return out;
+	}
 	//! `forward_interrupt` false: cleanup after a failure, which must run although the caller was cancelled.
 	Rows Run(const string &sql, bool forward_interrupt = true) {
 		if (!forward_interrupt) {
@@ -321,10 +335,12 @@ std::set<string> Strings(const std::vector<std::vector<Value>> &rows);
 
 //! The ids among `ids` that `from` (a ServiceNow table or query) has, 100 at a time: one IN list longer than the share of a URL
 //! a filter may take would not be sent, and the whole table would be read.
-std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids) {
+//! `groups`: the ^NQ groups of the query `from` runs; each carries the list, so the chunks are that much smaller.
+std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids, size_t groups = 1) {
 	std::set<string> out;
-	for (size_t i = 0; i < ids.size(); i += 100) {
-		vector<string> chunk(ids.begin() + i, ids.begin() + MinValue<size_t>(ids.size(), i + 100));
+	const size_t step = MaxValue<size_t>(1, 100 / MaxValue<size_t>(1, groups));
+	for (size_t i = 0; i < ids.size(); i += step) {
+		vector<string> chunk(ids.begin() + i, ids.begin() + MinValue<size_t>(ids.size(), i + step));
 		for (auto &id : Strings(sql.Run("SELECT sys_id FROM " + from + " WHERE sys_id IN (" + InList(chunk) + ")"))) {
 			out.insert(id);
 		}
@@ -422,7 +438,11 @@ void FindRemovals(Internal &sql, ClientContext &context, const SyncBind &b, cons
 		                                  " EXCEPT SELECT sys_id FROM _sn_delta)"));
 		if (!candidates.empty()) {
 			vector<string> ids(candidates.begin(), candidates.end());
-			for (auto &still : Present(sql, source, ids)) {
+			size_t groups = 1;
+			for (size_t at = b.query.find("^NQ"); at != string::npos; at = b.query.find("^NQ", at + 3)) {
+				groups++;
+			}
+			for (auto &still : Present(sql, source, ids, groups)) {
 				candidates.erase(still);
 			}
 		}
@@ -632,10 +652,9 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		const bool exists = target_exists();
 		std::map<string, string> have;
 		if (exists) {
-			for (auto &row : sql.Run("SELECT column_name, data_type FROM duckdb_columns() WHERE lower(database_name) = lower(" +
-			                         Literal(b.target_db) + ") AND lower(schema_name) = lower(" + Literal(b.target_schema) +
-			                         ") AND lower(table_name) = lower(" + Literal(b.target_table) + ")")) {
-				have[row[0].ToString()] = row[1].ToString();
+			// from the target's catalog only: duckdb_columns() would list every attached catalog, ServiceNow's names included
+			for (auto &col : sql.TableColumns(b.target_db, b.target_schema, b.target_table)) {
+				have[col.first] = col.second;
 			}
 		}
 		for (auto &w : wanted) {
