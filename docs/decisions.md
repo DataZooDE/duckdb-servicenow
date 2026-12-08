@@ -13,7 +13,7 @@ in [architecture.md](architecture.md).
 | Display values are asked for only where a query reads a `.display` member; `count(x)` and `x IS [NOT] NULL` on a reference or choice read `x.value` instead of the whole struct, and the page size counts only the fields whose display is read. | A display value costs about twice a value on the instance and halves the page. The struct is NULL exactly when its value is empty, so the answers do not change. |
 | Catalogs of one login in one process share table metadata (a reading and a writing ATTACH load each table once); `servicenow_refresh_metadata` reloads it for all of them: one table and those that extend it, or everything including the list of names. Authorization-code catalogs share only within one secret. | Loading a table's metadata costs two requests; the same principal sees the same tables and fields. A mirror run refreshes its table, which must not make every other table load again. |
 | Keyset paging on `sys_id`, never offset paging. | Offsets skip or repeat rows when records change during a scan, and get slower the further they go. |
-| A filter is pushed into the encoded query only if the instance gives exactly DuckDB's answer for it; otherwise DuckDB filters locally (exact-or-refuse). | A pushed filter that matches differently (case, empty values, time zones, choice labels) returns wrong rows without an error. Each operator and type was measured. |
+| A filter is sent as exact (the instance gives exactly DuckDB's answer; DuckDB does not check it again), as a safe superset (the instance may return more, never fewer: DuckDB keeps and re-checks the predicate), or not at all (DuckDB filters locally). | A pushed filter that matches differently (case, empty values, time zones, choice labels) returns wrong rows without an error. Each operator and type was measured. |
 | `NULL` and any value containing `javascript:` is never sent as a literal. | The instance interprets both: one loses rows, the other runs script from a SQL string. |
 | A filter or field list longer than its share of an 8 KB URL is not sent. | Long `IN` lists and `SELECT *` on wide tables fail with 414. The result is the same, with more transfer. |
 | Columns are read when a table is first used; `SHOW TABLES` lists names only, with one `__` column of type UNKNOWN for unused tables. All names are read as two halves of the `sys_id`s at once, unless `servicenow_max_streams` is 1. | Loading the dictionary of 6,800 tables takes minutes. One listing request takes 2.2 to 2.7 s, two halves at once 1.4 to 1.5 s (measured). Queries and `DESCRIBE` are always complete. |
@@ -36,7 +36,7 @@ in [architecture.md](architecture.md).
 |---|---|
 | `servicenow_query(catalog, table, encoded_query)` returns the table's columns and runs on the table's scan; every condition of our own goes into each `^NQ` group. `ORDERBY` and `GROUPBY` in it are dropped. | Measured: a condition at the end of an encoded query belongs to the last `^NQ` group only. *Copy query* on a list adds `ORDERBY`, which does not change which records match. |
 | The encoded query is normalized once: no empty terms, no `EQ`, no leading `NQ`; a bare `NQ` is an error. | Measured: `a^^b` makes `^` part of the value of `a`, so a trailing `^` would have glued the scan's own conditions to the last value. |
-| `servicenow_request` accepts only paths under `/api/` without `..`, `;`, `//`, encoded dots or slashes; methods other than GET need `READ_ONLY false`, DELETE also `ALLOW_DELETE true`. An error status is a row, not an exception. | It is an escape hatch, so it must not reach other parts of the instance or write by accident. |
+| `servicenow_request` accepts only paths under `/api/` without `..`, `;`, `//`, encoded dots or slashes; methods other than GET need `READ_ONLY false`, DELETE also `ALLOW_DELETE true`, and so does any POST whose body holds a `DELETE` in `rest_requests`, whatever its path. An error status is a row, not an exception. | It is an escape hatch, so it must not reach other parts of the instance or write by accident. |
 | A request is retried after a dropped connection or a 5xx only when it is a read; a write only after a 429. | Whether a write arrived is unknown; after a 429 it did not run. |
 
 ## Writes
@@ -62,7 +62,7 @@ in [architecture.md](architecture.md).
 | Deletes come from `sys_audit_delete` where its count equals the visible rows; otherwise, and every `reconcile_every` (7 days), all `sys_id`s are compared. | Rows hidden by ACLs are counted but not shown, so the count tells "hidden" from "none". The audit misses some deletes (tables without delete audit, cleanup jobs). |
 | Every removal is guarded: more than max(5 %, 100) records are refused unless `max_delete` allows it. | A lost role makes records invisible; without a guard the mirror would be emptied. |
 | A run is one transaction on the target and commits on its own, so it is refused inside `BEGIN ... COMMIT`; a target is claimed first, and a second run on it is refused. | The state and the data must change together, and two runs must not interleave. |
-| A target is bound to one instance, principal, table, query and field list; a table that is not a mirror is never taken over or dropped. | Mixing instances or users would mix data with different visibility. |
+| A target is bound to one instance, principal, table, query and field list; `full := true` drops it and loads it anew, also with others. A table that is not a mirror is never taken over or dropped. | Mixing instances or users would mix data with different visibility. |
 | On DuckLake a run is two snapshots: the claim, then all changes. A failed run leaves the mirror unchanged. | The claim must be visible to other processes before the long run starts. |
 | The deletes since the last run come in one counted request to `sys_audit_delete`; ids are checked against the instance 100 at a time. | A run with nothing changed needs 5 requests instead of 9; one long `IN` list would not fit the URL, and the whole table would be read. |
 
@@ -78,13 +78,21 @@ in [architecture.md](architecture.md).
 | `servicenow_login_browser_command` can only be set with `SET GLOBAL`, must be an absolute path, and never runs with external access off. | It starts a program. |
 | Key and certificate files are read through DuckDB's file system and checked at `CREATE SECRET`; they are never stored in the secret. | DuckDB's file access rules must apply to them. |
 | `oauth_jwt_bearer` requires `CLIENT_SECRET`. | Measured: ServiceNow's JWT grant refuses an assertion without the application's client secret. |
+| `JWT_KEY_ID` is optional; without it the assertion has no `kid`. | Measured: with one certificate in the JWT verifier map, the instance accepts an assertion without a key id. |
+
+## Telemetry
+
+| Decision | Why |
+|---|---|
+| One event when the extension loads (the shared DataZoo schema: versions, platform, CI and container flags, a per-process id, a salted hash of the machine id), never instance addresses, table names, queries or credentials. `DATAZOO_DISABLE_TELEMETRY=1` prevents it; `servicenow_telemetry_enabled = false` stops later events. | Usage across DataZoo's extensions; a user must be able to turn it off before anything is sent. |
 
 ## Testing
 
 | Decision | Why |
 |---|---|
 | Every behaviour that depends on the instance is a contract test that runs against the mock and a real instance; the mock follows what the instance showed. | A mock built from documentation was wrong in many small ways. |
-| A skipped test fails the run. | DuckDB's test runner skips a file silently on some errors (for example one that contains "HTTP"). |
+| A skipped test fails the run. | DuckDB's test runner skips a file silently on some errors (for example one that contains "HTTP"), and reports a file it skipped whole as "All tests were skipped". |
+| The README's SQL blocks run as a test, top to bottom, in a stock CLI against the mock; the mirror's nightly block runs again in a second process. | A reader follows the page the same way. |
 | The mirror into DuckLake is tested in the stock DuckDB CLI, not in DuckDB's test runner. | The officially built `ducklake` binary crashes in the test runner's own build of DuckDB, not in the CLI or the Python client. |
 | Sanitizers, ThreadSanitizer and random-input tests run locally before a release, not in CI. | CI minutes cost money; the per-push checks cover correctness. |
 

@@ -8,28 +8,36 @@ import sets and IRE; an incremental mirror into any DuckDB database, DuckLake in
 credentials, a browser sign-in (authorization code) or a JWT, optionally with a client certificate. Tested on DuckDB 2.0.1 and
 1.5.6 against a mock ServiceNow, and against a real ServiceNow developer instance.
 
-How it works inside: [docs/architecture.md](docs/architecture.md); why it behaves as it does: [docs/decisions.md](docs/decisions.md).
+- Setting up the ServiceNow side (user, roles, OAuth applications): [docs/admin-setup.md](docs/admin-setup.md)
+- How it works inside: [docs/architecture.md](docs/architecture.md); why it behaves as it does: [docs/decisions.md](docs/decisions.md)
+- Measured speed: [docs/perf.md](docs/perf.md)
 
-## Load it
+## Install
 
 Builds for DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64) are published on DataZoo's
 extension repository. These builds are not signed, so start DuckDB with `duckdb -unsigned`:
 
 ```text
-INSTALL servicenow FROM 'http://get.erpl.io';
+INSTALL servicenow FROM 'https://get.erpl.io';
 LOAD servicenow;
 ```
 
-A release in DuckDB's community extensions (`INSTALL servicenow FROM community`) is under review.
+`-unsigned` turns off DuckDB's signature check for every extension that process loads, and the extension runs with your
+ServiceNow credentials: install it only from this address. In Python: `duckdb.connect(config={'allow_unsigned_extensions': 'true'})`.
+A signed release in DuckDB's community extensions (`INSTALL servicenow FROM community`, no `-unsigned`) is under review.
 
-To build it yourself (see [below](#build-and-test)), start the DuckDB CLI of the version you built against (the `duckdb`
-submodule) in the repository directory with `duckdb -unsigned`, and load the file:
+To build it yourself, see [Build and test](#build-and-test); then load the file instead:
+`LOAD 'build/release/extension/servicenow/servicenow.duckdb_extension';`
+
+## First query
 
 ```sql
-LOAD 'build/release/extension/servicenow/servicenow.duckdb_extension';
+LOAD servicenow;
 
 CREATE SECRET acme_login (TYPE servicenow, INSTANCE 'https://acme.service-now.com',
-                          USERNAME 'svc_duckdb', PASSWORD '...');
+                          USERNAME 'svc_duckdb', PASSWORD getenv('SN_PASSWORD'));
+SELECT * FROM servicenow_ping('acme_login');            -- checks the login, with the request ATTACH makes
+
 ATTACH '' AS sn (TYPE servicenow, SECRET acme_login);
 
 SELECT number, short_description, priority.display
@@ -38,8 +46,13 @@ WHERE active AND priority.value IN ('1', '2')
 ORDER BY number;
 ```
 
-**Telemetry:** the extension sends anonymous usage events, the first one when it loads. To prevent all of
-them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you start DuckDB.
+Set `SN_PASSWORD` in the environment before you start DuckDB: a password typed into the CLI is saved in `~/.duckdb_history`.
+
+**Telemetry (on by default):** when it loads, the extension sends one event to DataZoo's PostHog project with the extension
+and DuckDB versions, the operating system and architecture, whether it runs in CI or a container, a random id per process,
+and a per-machine id (a salted SHA-256 hash of the operating system's machine id). Never instance addresses, table names,
+queries or credentials. `SET servicenow_telemetry_enabled = false` stops later events; the environment variable
+`DATAZOO_DISABLE_TELEMETRY=1`, set before DuckDB starts, prevents the first one too.
 
 ## Connect
 
@@ -48,69 +61,76 @@ them, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before you star
 | `basic` (default) | `INSTANCE`, `USERNAME`, `PASSWORD` |
 | `PROVIDER oauth_client_credentials` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, optional `OAUTH_SCOPE` |
 | `PROVIDER oauth_authorization_code` | `INSTANCE`, `CLIENT_ID`, optional `CLIENT_SECRET` (none for a public client), `REDIRECT_URI` (default `http://localhost:65000/`), `OAUTH_SCOPE`; then `CALL servicenow_login(...)` |
-| `PROVIDER oauth_jwt_bearer` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, `JWT_SUBJECT` (a `user_name`), `JWT_KEY_ID`, `PRIVATE_KEY_PATH` (absolute), optional `OAUTH_SCOPE` |
+| `PROVIDER oauth_jwt_bearer` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, `JWT_SUBJECT` (a `user_name`), `PRIVATE_KEY_PATH` (absolute), optional `JWT_KEY_ID` and `OAUTH_SCOPE` |
 | any of them, for mTLS | `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH` (absolute, both or neither; the key must belong to the certificate) |
 
-- **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`).
+- **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`). Only `https` is accepted. Check it
+  carefully: the credentials are sent there.
+- **`CREATE SECRET` does not contact the instance** (key and certificate files are checked locally). `servicenow_ping`
+  does, with the same request `ATTACH` makes.
 - **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. See
   [Change records](#change-records).
-- **`CREATE SECRET` does not check the login.** `servicenow_ping` does, with the same request `ATTACH` makes.
-- **In a script,** take the password from the environment (DuckDB CLI): `PASSWORD getenv('SN_PASSWORD')`.
+- **Keep secrets out of scripts:** `PASSWORD getenv('SN_PASSWORD')`, `CLIENT_SECRET getenv('SN_CLIENT_SECRET')`.
+  `CREATE PERSISTENT SECRET` writes every option, passwords and client secrets included, **unencrypted** to
+  `~/.duckdb/stored_secrets`. Prefer a temporary secret; if you persist one, keep that directory private (mode 700) and out of
+  synced or shared home directories.
 - **Behind a proxy,** set `HTTPS_PROXY` (and `NO_PROXY`) before you start DuckDB. For a private CA:
   `SET servicenow_ca_cert_file = '/path/ca.pem'`.
-- **Rights the user needs:** read access to the tables you query, and to `sys_db_object` and `sys_dictionary`, where the
-  column types come from; on recent releases also the roles `snc_platform_rest_api_access` (Table API) and, for a
-  password login that is not a "Machine" user, `snc_basic_auth_api_access`. Without the latter, a correct password gets a 401.
+- **Rights:** use a dedicated user, never an administrator. Reading needs read access to the tables and to `sys_db_object` and
+  `sys_dictionary`, where the column types come from; on recent releases also the role `snc_platform_rest_api_access`, and for
+  a password login that is not a "Machine" user `snc_basic_auth_api_access` (without it, a correct password gets a 401).
+  What writes, the mirror, choice lists and aggregates need, and how to set up the OAuth applications:
+  [docs/admin-setup.md](docs/admin-setup.md).
 
-**Sign in as yourself** (`oauth_authorization_code`): register an OAuth application on the instance with the redirect URI
-`http://localhost:65000/` (exactly, with the slash), then sign in once in the browser that `servicenow_login` opens:
+**Sign in as yourself** (`oauth_authorization_code`): the administrator registers an OAuth application with the redirect URL
+`http://localhost:65000/` (exactly, with the slash). Then sign in once in the browser that `servicenow_login` opens:
 
 ```sql
 CREATE PERSISTENT SECRET me (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE 'acme', CLIENT_ID '...');
 CALL servicenow_login('me');               -- secret | instance | user | persisted | stored_in | url
 ```
 
-The refresh token is stored in the secret, so later sessions need no login until it expires or is revoked; then every
-query says `CALL servicenow_login('me')`. A catalog attached before the first login lists no tables until then. The login waits `servicenow_login_timeout` seconds (300) for the browser and
-stops on Ctrl-C. **Without a browser on this machine** (a server, a notebook), log in in two steps, in the same DuckDB
-process:
+`user` is who you are signed in as, `stored_in` where the refresh token was saved (`memory` for a temporary secret). The refresh
+token stays in the secret, so later sessions need no login until it expires or is revoked; then every query says
+`CALL servicenow_login('me')`. A catalog attached before the first login lists no tables until then. The login waits
+`servicenow_login_timeout` seconds (300) for the browser and stops on Ctrl-C.
+
+**Without a browser on this machine** (a server, a notebook), log in in two steps, in the same DuckDB process:
 
 ```text
 SELECT url FROM servicenow_login('me', open_browser := false);
--- open the URL in any browser and sign in; it ends on http://localhost:65000/?code=...&state=..., which shows an error
--- page because nothing listens there: copy that address anyway
+-- returns at once. Open the URL in any browser and sign in; it ends on http://localhost:65000/?code=...&state=..., which
+-- shows an error page because nothing listens there: copy that address anyway. It holds a one-time code: paste it only here.
 CALL servicenow_login('me', redirect_url := 'http://localhost:65000/?code=...&state=...');
 ```
 
-The second step must follow within `servicenow_login_timeout` seconds. A program to open the browser can be set for the
-whole database with `SET GLOBAL servicenow_login_browser_command = '/absolute/path'` (it gets the URL as its only
-argument; never with `enable_external_access` off).
-**DuckDB stores persistent secrets unencrypted** in `~/.duckdb/stored_secrets`; where that matters, use a temporary
-`CREATE SECRET` and log in per session. Run one process at a time with a persistent secret whose refresh tokens rotate:
-each refresh replaces the stored token.
+The second step must follow within `servicenow_login_timeout` seconds. A program to open the browser can be set with
+`SET GLOBAL servicenow_login_browser_command = '/absolute/path'` (it gets the URL as its only argument; never with
+`enable_external_access` off). Set it in a trusted startup script, then `SET lock_configuration = true`. Run one process at a
+time with a persistent secret whose refresh tokens rotate: each refresh replaces the stored token.
 
 **A service account with a key** (`oauth_jwt_bearer`): DuckDB signs a short JWT (RS256) with `PRIVATE_KEY_PATH` for every
-token; the instance checks it against the certificate in a JWT verifier map (`JWT_KEY_ID`) and issues a token for the user
-`JWT_SUBJECT`. The key file is read through DuckDB's file system (`enable_external_access` applies), checked at
-`CREATE SECRET`, and never stored in the secret; an encrypted key is refused (`openssl pkey -in key.pem -out plain.pem`).
+token; the instance checks it against the certificate in a JWT verifier map and issues a token for the user `JWT_SUBJECT`.
+`JWT_KEY_ID` names the map's key; with one certificate in the map it is not needed. The key file is read through DuckDB's file
+system (`enable_external_access` applies), checked at `CREATE SECRET`, and never stored in the secret. An encrypted key is
+refused; decrypt it into a private file: `umask 077; openssl pkey -in key.pem -out /run/keys/sn.pem`.
 
 **mTLS**: add `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH` to any secret; the certificate is presented on every connection to
 the instance, the token endpoint included.
 
 ```sql
-SELECT * FROM servicenow_ping('acme_login');
-
 ATTACH '' AS it (TYPE servicenow, SECRET acme_login, INCLUDE ['incident', 'cmdb_ci*']);
 SHOW TABLES FROM it;                                    -- only what INCLUDE lists ...
 DESCRIBE it.problem;                                    -- ... but every table can be queried
 SELECT * FROM servicenow_describe('it', 'incident');    -- ServiceNow types, references, labels
 ```
 
-Without `INCLUDE`, `SHOW TABLES` lists every table by name (about 1.5 seconds for 6,800 tables on a developer instance). Columns are read when you
-use a table, so `duckdb_columns()` and `information_schema.columns` show **one column `__` of type `UNKNOWN`** for tables
-you have not used yet. Queries and `DESCRIBE` are always complete. With `INCLUDE` the listing is complete, too.
+Without `INCLUDE`, `SHOW TABLES` lists every table by name (about 1.5 seconds for 6,800 tables on a developer instance).
+Columns are read when you use a table, so `duckdb_columns()` and `information_schema.columns` show **one column `__` of type
+`UNKNOWN`** for tables you have not used yet. Queries and `DESCRIBE` are always complete. With `INCLUDE` the listing is
+complete, too.
 
-A field added in ServiceNow shows up after an hour, or at once after
+A field added in ServiceNow shows up after an hour (`servicenow_metadata_ttl`), or at once after
 `SELECT * FROM servicenow_refresh_metadata('sn', 'incident');`
 
 ## References and choices are structs
@@ -141,6 +161,21 @@ Comparing the struct itself is the most common first mistake:
 | `caller_id.name` | `Could not find key "name" in struct` | `caller_id.display`, or join `sn.sys_user` |
 | `caller_id.value = 'Abel Tuter'` | `caller_id.value is the sys_id of the sys_user record, so 'Abel Tuter' matches nothing` | `caller_id.display = 'Abel Tuter'` |
 
+The last check refuses only values with a space. For a reference keyed by another field, whose values may hold spaces,
+`SET servicenow_check_reference_values = false`.
+
+## Check your data
+
+- **Missing rows or columns full of NULL can be a rights problem.** ServiceNow hides records and fields the
+  user may not read, without an error. Compare `SELECT count(*)` with the number of records an administrator sees in the ServiceNow list.
+- **Empty values are NULL, also in text columns.** Use `IS NULL`; `= ''` finds nothing.
+- **Values that do not parse are NULL and logged.** Ask for them in the same connection as the load.
+
+```sql
+SELECT count(*) FROM sn.incident WHERE assigned_to IS NULL;
+SELECT * FROM servicenow_conversion_failures();
+```
+
 ## What runs on the instance
 
 `EXPLAIN` shows the encoded query each scan sends; `none (reads the whole table)` means every row is
@@ -165,6 +200,16 @@ FROM sn.incident
 WHERE active AND priority.value IN ('1', '2')
 ORDER BY opened_at DESC
 LIMIT 10;
+```
+
+DuckDB re-checks a sent filter wherever the instance may be less strict, for example because it ignores
+case. So the result is the same with and without sending it (`SET servicenow_pushdown = false` to compare),
+with two exceptions: a value DuckDB cannot parse reads as NULL, but the instance does not call it empty; and where rights hide a
+field in some records, it reads as NULL, but the instance still filters by the stored value. If you may not read a field at all,
+a condition on it is an error (`may not filter`).
+
+```sql
+EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
 ```
 
 ### Counts and sums on the instance
@@ -195,16 +240,6 @@ whole query back to reading the records. `EXPLAIN` shows `SERVICENOW_AGGREGATE` 
 SET servicenow_aggregate_pushdown = true;
 SELECT active, count(*), max(sys_updated_on) FROM sn.incident GROUP BY active;
 RESET servicenow_aggregate_pushdown;
-```
-
-DuckDB re-checks a sent filter wherever the instance may be less strict, for example because it ignores
-case. So the result is the same with and without sending it (`SET servicenow_pushdown = false` to compare),
-with two exceptions: a value DuckDB cannot parse reads as NULL, but the instance does not call it empty; and where rights hide a
-field in some records, it reads as NULL, but the instance still filters by the stored value. If you may not read a field at all,
-a condition on it is an error (`may not filter`).
-
-```sql
-EXPLAIN SELECT number FROM sn.incident WHERE active AND short_description LIKE 'VPN%';
 ```
 
 ## Change records
@@ -259,9 +294,23 @@ SELECT op, sys_id, status, verification, error_message FROM servicenow_last_comm
   | `DELETE FROM snw.incident` | `does not allow deletes` / `DELETE without WHERE` | an `ATTACH` with `ALLOW_DELETE true`, and a `WHERE` |
 - **Refused before anything is sent:** `DELETE` without `ALLOW_DELETE true` or without `WHERE` (write `WHERE true` if you mean
   it), more than `servicenow_max_delete_rows` (1,000) deletes or `servicenow_max_write_rows` (10,000) changes per transaction,
-  read-only columns, `RETURNING`, `MERGE` and `ON CONFLICT`, and `WRITE_ROUTES` other than `'table'` (import sets and IRE are not
-  implemented yet).
-- **One transaction writes to one database** (a DuckDB rule). Keep the outcome locally after the `COMMIT`:
+  read-only columns, `RETURNING`, `MERGE` and `ON CONFLICT`. A `WRITE_ROUTES` route other than `'table'`, `'import_set'` or
+  `'ire'` is an `ATTACH` error; import-set routes take only `INSERT`, IRE routes refuse `DELETE`.
+
+**Many records at once** come from a local table. Each `UPDATE` is one transaction, so keep it below
+`servicenow_max_write_rows`; split a larger change by a key, for example a range of numbers per statement:
+
+```sql
+CREATE TABLE new_urgency AS SELECT * FROM (VALUES ('INC0010001', '3'), ('INC0010002', '3')) t(number, urgency);
+
+UPDATE snw.incident SET urgency = {'value': n.urgency}
+FROM new_urgency n
+WHERE incident.number = n.number;
+
+SELECT status, count(*) FROM servicenow_last_commit() GROUP BY ALL;
+```
+
+**One transaction writes to one database** (a DuckDB rule). Keep the outcome locally after the `COMMIT`:
 
 ```sql
 CREATE TABLE commit_log AS SELECT * FROM servicenow_last_commit();   -- in your own database
@@ -300,18 +349,40 @@ SELECT transform_status, target_sys_id, ire_result->>'$.operation' FROM servicen
 
 ## Mirror a table into a local database
 
+`servicenow_sync` keeps a copy of a table in any attached DuckDB database and brings it up to date on every run: changed
+records, new fields and deleted records. Use a database file or DuckLake, so the copy outlives the session. A nightly job
+is a script that a fresh process runs with `duckdb -unsigned -bail`, so it stops at the first error; it loads the extension,
+creates the secret and attaches the instance as in [First query](#first-query), then:
+
 ```sql
-ATTACH ':memory:' AS lake;   -- in practice a database file, DuckLake or MotherDuck
+-- every night, also the first time
+ATTACH 'mirror.duckdb' AS lake;
 CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'active=true',
                      fields := ['number', 'short_description', 'state', 'assigned_to']);
-SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.sync_runs ORDER BY started;
+SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.sync_runs ORDER BY started DESC LIMIT 1;
 ```
+
+For DuckLake, attach it instead of the file:
+
+```text
+INSTALL ducklake; LOAD ducklake;
+ATTACH 'ducklake:mirror.ducklake' AS lake (DATA_PATH 'mirror_data/');
+```
+
+The call returns one row: `run_id`, `target`, `mode` (`full` or `incremental`), `rows_read`, `inserted`, `updated`,
+`unchanged`, `left_query`, `deleted`, `restored`, `deletes_by`, `watermark`, `duration`, `conversion_failures`, `note`. A run
+that fails raises an error and leaves the mirror as it was; `_servicenow.sync_runs` keeps failed runs too.
 
 - **The first run loads everything; later runs read what changed** since the last one (`sys_updated_on`, minus an overlap of
   one hour by default, `overlap := INTERVAL ...`), and replace those records by `sys_id`. A run is one transaction on the target
-  (in DuckLake: one snapshot with all its changes, after a small one that claims the target) and **commits on its own**, so it is refused inside `BEGIN ... COMMIT`. One run per target at a time;
-  a target is bound to one instance, user, table, query and field list, and a table that is not a mirror is never taken over.
-  The user is the one the secret logs in as: `USERNAME`, the client id, `JWT_SUBJECT`, or who signed in with `servicenow_login`.
+  (in DuckLake: one snapshot with all its changes, after a small one that claims the target) and **commits on its own**, so it
+  is refused inside `BEGIN ... COMMIT`. One run per target at a time.
+- **A mirror is bound** to one instance, user, table, query and field list: a run with others is refused. `full := true`
+  drops the mirror and loads it anew, also with a changed query or field list. A table that is not a mirror is never taken
+  over. The user is the one the secret logs in as: `USERNAME`, the client id, `JWT_SUBJECT`, or who signed in with
+  `servicenow_login`.
+- **A mirror holds what its user may see, without ServiceNow's access rules.** Whoever can read the mirror's database sees
+  all of it: give it only to people who may see all of it, mirror with a user whose rights match them, and list `fields`.
 - **Deleted records** (`deletes := 'auto'`): from `sys_audit_delete` where the user may read it, otherwise by comparing the
   `sys_id`s of the mirror with the instance (`note` says so; reading `sys_audit_delete` makes runs cheaper). A comparison also
   removes records the user can no longer see, and fetches records missing from the mirror. A run that would remove more than
@@ -320,8 +391,10 @@ SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.
   `auto` compares every 7 days, because the audit misses some deletes (tables without delete audit, cleanup jobs);
   `reconcile_every := INTERVAL 1 DAY` changes that, `reconcile_every := NULL` turns it off.
 - **Schema changes:** a field added in ServiceNow becomes a column, filled for every record in that run; a changed type stops the
-  run (`full := true` loads anew); a field that is gone keeps its column. The same target only takes the same table, query and fields.
+  run (`full := true` loads anew); a field that is gone keeps its column.
 - **State** is kept in the target database: `_servicenow.sync_state` and `_servicenow.sync_runs` (also failed runs).
+
+Build reports and your own tables on the mirror with plain SQL: it is a local table.
 
 ## Encoded queries, choice lists and the REST API
 
@@ -366,77 +439,82 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 - Header names are lower-case (`map_extract_value(headers, 'content-type')`). A body that is not JSON, such as the HTML page of a proxy,
   comes as a JSON string: `body->>'$'`.
 - `POST`, `PUT` and `PATCH` need an `ATTACH ... (READ_ONLY false)`, `DELETE` also `ALLOW_DELETE true`, as does a Batch API call
-  (`/api/now/v1/batch`) that holds a `DELETE`. What a scripted REST API does with a `POST` is up to its script. They are sent when the query
-  runs, not at `COMMIT`, and repeated only after a 429, which the instance refused before doing anything; `ROLLBACK` does not undo
-  them. `EXPLAIN` sends nothing.
-- A request that failed on the way, or that the instance answered with 401, is not repeated if it could change something: check
-  before you send it again. Each mention of the call in a query is a call of its own.
+  that holds a `DELETE`. `READ_ONLY` blocks only those methods: what a `GET` does is up to the endpoint, and a scripted REST API
+  may change data on a `GET` or a `POST`.
+- Requests are sent when the query runs, not at `COMMIT`, and `ROLLBACK` does not undo them. They are not limited by
+  `servicenow_max_write_rows` or `servicenow_max_delete_rows` and do not appear in `servicenow_last_commit()`. `EXPLAIN` sends
+  nothing.
+- A request is repeated only after a 429, which the instance refused before doing anything. One that failed on the way, or that
+  the instance answered with 401, is not repeated if it could change something: check before you send it again. Each mention of
+  the call in a query is a call of its own.
 
-## Large tables and nightly loads
+## Large tables
 
-- **Name the columns you need.** ServiceNow takes time per field. On a developer instance, 1,000 records of `cmdb_ci` took
+- **Name the columns you need.** ServiceNow takes time per field: on a developer instance, 1,000 records of `cmdb_ci` took
   1 second with 5 fields, 6 seconds with all of them, and 10 seconds when the `.display` members were read too.
-- **A join reads both tables.** `JOIN sn.sys_user u ON i.caller_id.value = u.sys_id` reads `sys_user` as far as its own
-  filters allow: the extension takes no join keys from DuckDB. For a name, `i.caller_id.display` needs no join; for other fields
-  of the user, filter `sn.sys_user` as well, or join a local copy.
 - **Read `.display` only where you show it.** A display value costs the instance about twice a value and halves the page.
   `count(caller_id)` and `caller_id IS NULL` need no display (the extension reads the value), but `SELECT caller_id` does;
   write `caller_id.value` when the name is not needed. `count(DISTINCT ...)` together with other aggregates is planned
   differently by DuckDB and still reads the display of the reference columns it counts.
+- **A join reads both tables.** `JOIN sn.sys_user u ON i.caller_id.value = u.sys_id` reads `sys_user` as far as its own
+  filters allow: the extension takes no join keys from DuckDB. For a name, `i.caller_id.display` needs no join; for other fields
+  of the user, filter `sn.sys_user` as well, or join a mirror.
+- **Filter with values, not subqueries.** `WHERE sys_updated_on >= (SELECT max(...) FROM ...)` is not sent and reads the whole
+  table; `SET VARIABLE since = (SELECT ...)` and `WHERE sys_updated_on >= getvariable('since')` is.
 - **Two requests at a time by default**, once more than about four seconds of reading remain. `SET servicenow_max_streams = 4`
-  allows more: 134,000 records with 5 fields, one of them a reference, took 198 s with one request at a time, 99 s with two
-  and 55 s with four (40 s when no `count(DISTINCT ...)` is mixed in, see below). Ask
-  the instance's administrator first, because other integrations share the same capacity.
-- **The limit applies to all reads of one instance in one DuckDB process together.** Two jobs at the same time each have
-  their own. The extension asks for less when the instance throttles it or answers much more slowly.
+  allows more and about halves the time again ([docs/perf.md](docs/perf.md)). Ask the instance's administrator first, because
+  other integrations share the same capacity. The limit applies to all reads of one instance in one DuckDB process together;
+  two jobs at the same time each have their own. The extension asks for less when the instance throttles it or answers much
+  more slowly.
 - **A throttled read is repeated up to 5 times** (`servicenow_max_retries`). After that the statement fails, and an `INSERT`
   leaves the local table as it was, so you can run it again.
 - **Rows arrive in no particular order** unless you use `ORDER BY` or `servicenow_max_streams = 1`.
 - **A scan is not a snapshot.** A record created, changed or deleted while the scan runs may appear in its old state, its new
-  state or not at all. Incremental loads therefore need an overlap longer than the longest load.
+  state or not at all. That is why `servicenow_sync` reads with an overlap.
 
-All settings: `SELECT name, value, description FROM duckdb_settings() WHERE name LIKE 'servicenow%';`
+## Settings
 
-**A local copy that follows ServiceNow.** Use a database file (`duckdb -unsigned servicenow.duckdb`); without one, the copy is
-gone when DuckDB exits. Each night is a new session: run `LOAD`, `CREATE SECRET` and `ATTACH` again first, and start the script
-with `-bail`, so that it stops at the first error.
+| Setting | Default | |
+|---|---|---|
+| `servicenow_pushdown` | `true` | Send `WHERE` conditions to the instance where that cannot lose rows; `false` reads all rows and filters in DuckDB. |
+| `servicenow_aggregate_pushdown` | `false` | Let the instance answer `count(*)`, `sum`, `min`, `max` in plain SQL; it also counts records hidden from you. |
+| `servicenow_check_reference_values` | `true` | Refuse `ref.value = '<text with a space>'`. |
+| `servicenow_max_streams` | `2` | Requests at a time when a large table is read (1 to 32). |
+| `servicenow_partition_threshold` | `NULL` | Use several streams only above this many remaining rows; `NULL`: when about four seconds of reading remain. |
+| `servicenow_page_size` | `NULL` | Rows per page; `NULL`: 200 to 10,000, the fewer columns the more. |
+| `servicenow_max_retries` | `5` | Repeats of a read after 429, 502, 503, 504 or a dropped connection, and of a write after 429. |
+| `servicenow_metadata_ttl` | `3600` | Seconds before a table's columns are read again. |
+| `servicenow_batch_size` | `50` | Changes per Batch API call at `COMMIT` (1 to 100). |
+| `servicenow_max_write_rows` | `10000` | Changes per transaction. |
+| `servicenow_max_delete_rows` | `1000` | Deletes per transaction. |
+| `servicenow_strict_writes` | `false` | Fail `COMMIT` when ServiceNow stored a value differently than sent. |
+| `servicenow_ca_cert_file` | | CA bundle for TLS (default: `SSL_CERT_FILE`, else the system store). |
+| `servicenow_login_timeout` | `300` | Seconds `servicenow_login` waits for the browser. |
+| `servicenow_login_browser_command` | | A program that opens the login URL (absolute path, `SET GLOBAL` only). |
+| `servicenow_telemetry_enabled` | `true` | Usage telemetry (see [First query](#first-query)). |
+| `servicenow_allow_insecure_loopback` | `false` | For tests only: allow `http://` on `127.0.0.1` or `localhost`. |
 
-```sql
--- once
-CREATE TABLE incident_copy (sys_id VARCHAR PRIMARY KEY, number VARCHAR, title VARCHAR, sys_updated_on TIMESTAMPTZ);
-```
+The full descriptions: `SELECT name, value, description FROM duckdb_settings() WHERE name LIKE 'servicenow%';`
 
-```sql
--- every night, also the first: a day back, because a record changed during the last load may have been read before the change
-SET VARIABLE since = (SELECT coalesce(max(sys_updated_on) - INTERVAL 1 DAY, TIMESTAMPTZ '1970-01-01 00:00:00+00') FROM incident_copy);
-INSERT OR REPLACE INTO incident_copy
-SELECT sys_id, number, short_description, sys_updated_on FROM sn.incident
-WHERE sys_updated_on >= getvariable('since');     -- with a subquery here, the whole table would be read
-```
+## Functions
 
-Deleted records do not show up as changes. This reads the `sys_id` of every record, so run it weekly for a large table:
+| Function | Returns |
+|---|---|
+| `servicenow_ping(secret)` | whether the login works: `instance`, `http_status`, `ok`, `latency_ms` |
+| `servicenow_describe(catalog, table)` | the table's fields with their ServiceNow types, references and labels |
+| `servicenow_refresh_metadata(catalog [, table])` | reads the columns again: `table_name`, `was_cached` |
+| `servicenow_query(catalog, table, encoded_query)` | the records of an encoded query |
+| `servicenow_aggregate(catalog, table, ...)` | counts and sums computed by the instance |
+| `servicenow_choices(catalog, table, field)` | a dropdown's entries |
+| `servicenow_request(catalog, method, path, ...)` | one REST call: `http_status`, `headers`, `body` |
+| `servicenow_last_commit()` | the outcome of each change of the last `COMMIT` |
+| `servicenow_conversion_failures()` | values that did not parse in this connection |
+| `servicenow_sync(catalog, table, target := ...)` | brings a mirror up to date (one row per run) |
+| `servicenow_login(secret, ...)` | signs in with a browser (`oauth_authorization_code`) |
+| `servicenow_attach_writable(catalog)` | whether the catalog was attached with `READ_ONLY false` |
+| `servicenow_version()` | the extension's version |
 
-```sql
--- deletes from the local copy only, and nothing if more than 5 % would go: then check the user's roles first
-CREATE OR REPLACE TEMP TABLE current_ids AS SELECT sys_id FROM sn.incident;
-DELETE FROM incident_copy
-WHERE sys_id NOT IN (SELECT sys_id FROM current_ids)
-  AND (SELECT count(*) FROM incident_copy ANTI JOIN current_ids USING (sys_id)) <= 0.05 * (SELECT count(*) FROM incident_copy);
-```
-
-Adjust the 5 % to your table. Records newly hidden from the user count as deleted, too, as long as they stay below it.
-
-## Check your data
-
-- **Missing rows or columns full of NULL can be a rights problem.** ServiceNow hides records and fields the
-  user may not read, without an error. Compare `SELECT count(*)` with the number of records an administrator sees in the ServiceNow list.
-- **Empty values are NULL, also in text columns.** Use `IS NULL`; `= ''` finds nothing.
-- **Values that do not parse are NULL and logged.** Ask for them in the same connection as the load.
-
-```sql
-SELECT count(*) FROM sn.incident WHERE assigned_to IS NULL;
-SELECT * FROM servicenow_conversion_failures();
-```
+`servicenow_mock_http` reaches only `http://` addresses on loopback and exists for the test suites.
 
 ## Build and test
 
@@ -444,7 +522,7 @@ SELECT * FROM servicenow_conversion_failures();
 git submodule update --init --recursive
 export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake
 GEN=ninja make release       # always through make: a bare ninja stamps the wrong DuckDB version
-make test                    # every offline suite
+make test                    # every offline suite, this README's SQL included
 make sanitize tsan           # the native suites under ASan and UBSan, the concurrent ones under TSan (locally, not in CI)
 make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 ```
@@ -455,6 +533,7 @@ make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 | SQL against the mock | `test/sql/mock/` |
 | End-user stories | `test/sql/stories/` |
 | TLS, mTLS, proxies, cancellation, logins through a stock CLI | `mock/e2e/` |
+| The shipped artifact in a stock CLI | `scripts/smoke_loadable.sh` |
 | Mirror into DuckLake through a stock CLI | `scripts/stock_ducklake.sh` |
 | Against a real instance | `test/sql/pdi/` |
 | API assumptions, mock and real instance | `mock/contract/` |

@@ -1,5 +1,5 @@
 # Build the extension on every platform for both DuckDB lines, load each artifact in a stock CLI, and publish
-# the binaries to get.erpl.io (INSTALL servicenow FROM 'http://get.erpl.io' with DuckDB started -unsigned), a
+# the binaries to get.erpl.io (INSTALL servicenow FROM 'https://get.erpl.io' with DuckDB started -unsigned), a
 # mirror of the community-extensions channel that ships the moment a tag lands.
 #
 # One source tree serves both lines (duckdb-compat); ci-tools refs are the rolling branches, as in the sibling

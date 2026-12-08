@@ -22,7 +22,35 @@ Peak memory of the client in the runs over 200,000 rows: 181 MB with pages of 10
 **Target of parallel scans, met:** at least 3 × 4,453 = 13,359 rows/s with 4 streams at 200 ms latency
 (`docs/design/parallel-scans.md`). Machine: AMD Ryzen 9 3950X, mock and client on the same host.
 
-## What a user does first, on a real instance
+## Current, on a real instance (2026-12-08, build `051bc41`)
+
+`scripts/perf_pdi.sh` (read-only): a ServiceNow developer instance with about 6,800 tables, DuckDB 2.0.1, seconds per
+fresh CLI session (LOAD, CREATE SECRET and ATTACH included, about 0.8 s). The instance's speed varies over a day; repeated
+runs differ by tenths of a second, a few cases by more (noted).
+
+| Action | Query | Seconds |
+|---|---|---|
+| attach | `SELECT 1` | 0.8 |
+| first query | `SELECT count(*) FROM sn.incident WHERE active` | 1.6 |
+| `LIMIT 10` | `SELECT number, short_description FROM sn.incident LIMIT 10` | 1.4 |
+| `SELECT *` on a wide table | `SELECT * FROM sn.cmdb_ci_server LIMIT 10` | 1.8–2.1 |
+| typo in a local table | `SELECT * FROM local_tabel` | 0.7 |
+| typo in a ServiceNow table | `SELECT * FROM sn.incidnet` | 1.1 |
+| `SHOW TABLES` | all names (the listing itself, two requests at once: 1.4–1.5 s) | 2.4–2.7 |
+| scan 20,348 rows, 4 fields | `count(DISTINCT sys_id), count(name), count(element), count("value")` on `sys_choice` | 5.5 |
+| the 10 newest of 134k rows | `ORDER BY sys_updated_on DESC LIMIT 10` on `sys_dictionary` | 3.2–7.5 (68.6 without pushdown) |
+| assets of one person | `assigned_to.display = '...'` on `alm_asset` (2,817 rows) | 2.0–2.5 (3.6 without pushdown) |
+| cost per status | `servicenow_aggregate` on `alm_asset` | 1.6 (3.1 from the records in SQL) |
+| large scan, 1 / 2 / 4 streams | `count(DISTINCT sys_id)` and 4 more columns of `sys_dictionary`, 134,094 rows | 193 / 103 / 56 |
+
+The same 134k rows without `count(DISTINCT ...)` (so no display values are read): 40.5 s with four streams.
+
+Realistic sessions (`scripts/usecases_pdi.sh`, the same instance): typical desk and dashboard queries 1.4–1.7 s, the join of
+incidents with the caller's department 2.4 s, all incident fields to Parquet 2.5 s, the mirror's first run 2.7 s and a run
+with nothing changed 1.9–2.6 s, 50 inserts 10.8 s, updates 6.3 s, deletes 14.1 s (the instance runs its business rules for
+each record; the extension sends them in statement order).
+
+## History: what a user does first, on a real instance (2026-12-04)
 
 `scripts/perf_pdi.sh` (read-only): a ServiceNow developer instance with 6,784 tables, DuckDB 2.0.1, seconds per fresh CLI
 session. Each column adds one optimization to the one on its left.
@@ -55,5 +83,5 @@ Each time includes attaching and reading the table's columns (about 1.5 s).
 1.0 s with 5 fields, 5.9 s with all fields, 10.2 s with all fields and `sysparm_display_value=all` (what reading `.display`
 and `.value` sends).
 
-**Large scan on the same instance:** 134,088 rows of `sys_dictionary`, 5 fields: 229 s with one stream, 116 s with two
+**Large scan on the same instance (2026-12-04):** 134,088 rows of `sys_dictionary`, 5 fields: 229 s with one stream, 116 s with two
 (the default), 62 s with four. The same counts each time, no 429.

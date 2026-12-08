@@ -24,9 +24,10 @@ CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 
                      fields := ['number', 'state', 'assigned_to'], deletes := 'auto', overlap := INTERVAL 1 HOUR);
 ```
 
-One result row per run: `run_id`, `target`, `mode` (`full | incremental`), `rows_read`, `inserted`, `updated`,
-`left_query`, `deleted`, `restored`, `deletes_by` (`audit | reconcile | none`), `watermark`, `duration` (INTERVAL),
-`conversion_failures`, `note`.
+One result row per successful run: `run_id`, `target`, `mode` (`full | incremental`), `rows_read`, `inserted`, `updated`,
+`unchanged`, `left_query`, `deleted`, `restored`, `deletes_by` (`audit | reconcile | none`), `watermark`, `duration`
+(INTERVAL), `conversion_failures`, `note`. A failed run raises an error; `_servicenow.sync_runs` records it with `committed`
+false and its `error`.
 
 Other parameters: `full` (load anew), `max_delete` (§1.3), `reconcile_every` (§1.3). The default overlap is 1 hour; a
 negative overlap is refused.
@@ -40,7 +41,7 @@ negative overlap is refused.
   the caller, the caller's interrupt is forwarded (the internal query runs through a pending query that checks it), and
   conversion failures are counted into the result row.
 - **One transaction on the target.** Reading the ServiceNow catalog in it is allowed (spike S-2); the delta lives in a
-  temporary table. Any error rolls the whole run back. The result row says whether the run committed. On DuckLake a run
+  temporary table. Any error rolls the whole run back. `sync_runs` says whether a run committed. On DuckLake a run
   makes two snapshots: the claim of the target (below), then everything the run changed. A failed run leaves the mirror
   unchanged.
 - **Concurrent runs:** the state row is claimed first in a short transaction of its own (`run_id`, compare-and-set on a
@@ -55,7 +56,7 @@ negative overlap is refused.
 
 1. **State** for the target: instance, user, table, query, fields, generation, extraction cursor, audit cursor, last
    reconcile, the column list. A state for another instance, user, table, query or field list is an error showing both
-   sides. The user is the login's principal (see `logins.md`), so one mirror never mixes the visibility of two users.
+   sides, unless `full := true`. The user is the login's principal (see `logins.md`), so one mirror never mixes the visibility of two users.
    `full := true` drops the target and the state and loads anew (generation + 1). A target that is missing or empty while
    the state has a cursor → full load. An existing table without a state is not adopted, and `full := true` refuses to
    drop it.

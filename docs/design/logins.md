@@ -27,8 +27,8 @@ These questions were answered by contract tests or by hand before the code that 
 CREATE PERSISTENT SECRET sn_me (TYPE servicenow, PROVIDER oauth_authorization_code,
   INSTANCE 'acme.service-now.com', CLIENT_ID '...');               -- a public client: no secret needed
 CALL servicenow_login('sn_me');
--- secret | instance | user | persisted | expires
--- sn_me  | https://acme.service-now.com | beth.anglin | true | 2027-01-04 ...
+-- secret | instance                     | user        | persisted | stored_in  | url
+-- sn_me  | https://acme.service-now.com | beth.anglin | true      | local_file | NULL
 ```
 
 - `servicenow_login(secret, open_browser := true, redirect_url := NULL)` runs `/oauth_auth.do` with PKCE (S256 only) and a
@@ -43,8 +43,9 @@ CALL servicenow_login('sn_me');
   nothing, and waits at most `servicenow_login_timeout` seconds (default 300), checking Ctrl-C.
 - PKCE, `state` and the authorization URL come from `datazoo-oauth2`. The listener lives in the extension, because the
   library's listener waits 60 s and cannot be interrupted.
-- **Without a browser:** `open_browser := false` prints and returns the URL (`url` column) and still waits. In a second
-  step, `servicenow_login('sn_me', redirect_url := '<the address the browser ended on>')` takes the code from a pasted
+- **Without a browser:** `open_browser := false` returns the URL (`url` column) at once and records a pending login in this
+  process; it opens no browser and no listener. In a second step, within `servicenow_login_timeout` seconds and in the same
+  process, `servicenow_login('sn_me', redirect_url := '<the address the browser ended on>')` takes the code from the pasted
   redirect. The `state` is checked against the pending login of this process; a pending login expires and keeps its
   redirect URI.
 - `servicenow_login_browser_command` (empty by default) names a program that opens the URL instead of the default browser.
@@ -61,7 +62,8 @@ CREATE SECRET sn_jwt (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE 'acme
   CLIENT_ID '...', CLIENT_SECRET '...', JWT_SUBJECT 'svc.duckdb', JWT_KEY_ID 'duckdb-1', PRIVATE_KEY_PATH '/run/keys/sn.pem');
 ```
 
-- Assertion: header `{"alg":"RS256","typ":"JWT","kid":JWT_KEY_ID}`; claims `iss` = `aud` = client id (no other audience is
+- Assertion: header `{"alg":"RS256","typ":"JWT","kid":JWT_KEY_ID}` (no `kid` without `JWT_KEY_ID`: measured, an instance
+  with one certificate in the verifier map accepts that); claims `iss` = `aud` = client id (no other audience is
   tried), `sub` = `JWT_SUBJECT`, `iat` = now − 30 s (a local clock a little ahead of the instance's must not make the
   assertion "issued in the future"), `exp` = now + 5 min, `jti` = 128 random bits. A **new assertion for every request**,
   never reused. No `nbf`.
@@ -94,7 +96,8 @@ universal one.
 | `CLIENT_SECRET` | – | required | optional (public client) | required |
 | `OAUTH_SCOPE` | – | optional | optional | optional |
 | `REDIRECT_URI` | – | – | optional | – |
-| `JWT_SUBJECT`, `JWT_KEY_ID`, `PRIVATE_KEY_PATH` | – | – | – | required |
+| `JWT_SUBJECT`, `PRIVATE_KEY_PATH` | – | – | – | required |
+| `JWT_KEY_ID` | – | – | – | optional |
 | `CLIENT_CERT_PATH`, `CLIENT_KEY_PATH` | optional | optional | optional | optional |
 
 An option that does not belong to the provider is an error naming the provider. `redact_keys` lists every secret value

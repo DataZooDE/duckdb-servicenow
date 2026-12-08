@@ -302,8 +302,9 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "Allow http:// instance URLs on 127.0.0.1/localhost (test mocks only).",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("servicenow_max_retries",
-	                          "How often a request is repeated after 429, 502, 503 or 504, and a read after a dropped connection; at COMMIT, how "
-	                          "often a change that ServiceNow did not run is sent again.", LogicalType::INTEGER,
+	                          "How often a read is repeated after 429, 502, 503, 504 or a dropped connection, and a write after 429 (it did not "
+	                          "run); at COMMIT, how often a change that ServiceNow did not run is sent again. Login codes and refresh tokens are "
+	                          "never sent twice.", LogicalType::INTEGER,
 	                          Value::INTEGER(5));
 	config.AddExtensionOption("servicenow_check_reference_values",
 	                          "Refuse ref.value = '<text with a space>': a reference's value is a sys_id, so such a filter matches "

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the README's ```sql blocks as one session, top to bottom, in a stock DuckDB CLI against the mock.
 
-A reader follows the page the same way, so it must load the extension itself. Placeholders (instance, user,
+A reader follows the page the same way. Its first block loads the installed extension (`LOAD servicenow;`); here that is
+the build under test. Placeholders (instance, user,
 password) are replaced by the mock's. The nightly part then runs again in a
 new process on the same database file, as it will at the reader's. Usage: CLI=<duckdb> scripts/with_mock.sh python3 scripts/run_readme.py
 """
@@ -23,21 +24,23 @@ def main() -> int:
     # a login needs a browser: test/sql/mock/auth_code.test runs the same calls with a stand-in browser
     interactive = [b for b in blocks if "servicenow_login(" in b]
     blocks = [b for b in blocks if b not in interactive]
-    if "duckdb -unsigned" not in text or not blocks or not re.match(r"LOAD '([^']+)';", blocks[0]):
+    if "duckdb -unsigned" not in text or not blocks or not blocks[0].startswith("LOAD servicenow;"):
         print("FAIL: the README must say how to start DuckDB (-unsigned), and its first SQL must LOAD the extension")
         return 1
+    built = f"LOAD '{ROOT / 'build/release/extension/servicenow/servicenow.duckdb_extension'}';"
     def session(parts: list[str], db: str) -> str:
-        sql = "\n".join(parts).replace("https://acme.service-now.com", mock)
+        # the reader installed it; here it is the build under test
+        sql = "\n".join(parts).replace("LOAD servicenow;", built, 1).replace("https://acme.service-now.com", mock)
         sql = sql.replace("'svc_duckdb'", "'admin'").replace("PASSWORD '...'", "PASSWORD getenv('SN_PASSWORD')")
         sql = re.sub(r"^(LOAD '[^']+';.*)$", r"\1\nSET servicenow_allow_insecure_loopback = true;", sql, count=1, flags=re.M)
         r = subprocess.run([os.environ["CLI"], db, "-no-agent" if os.environ.get("DUCKDB_HAS_AGENT_MODE") else "-batch",
-                            "-unsigned", "-bail"], input=sql, text=True, capture_output=True, cwd=ROOT,
+                            "-unsigned", "-bail"], input=sql, text=True, capture_output=True, cwd=os.path.dirname(db),
                            env=os.environ | {"DATAZOO_DISABLE_TELEMETRY": "1", "SN_PASSWORD": "mockpass"}, timeout=180)
         return r.stderr.strip() or f"exit code {r.returncode}" if (
             r.returncode or "Error:" in r.stderr or "exception_type" in r.stderr) else ""
 
-    nightly = [b for b in blocks if b.startswith(("-- every night", "-- deletes from the local copy"))]
-    if len(nightly) != 2:
+    nightly = [b for b in blocks if b.startswith("-- every night")]
+    if len(nightly) != 1:
         print("FAIL: the README's nightly blocks are missing")
         return 1
     with tempfile.TemporaryDirectory() as tmp:
