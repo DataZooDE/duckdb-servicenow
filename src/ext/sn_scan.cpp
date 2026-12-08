@@ -848,6 +848,32 @@ bool ToPred(const Expression &e, const LogicalGet &get, const ScanBind &bind, Pr
 	return true;
 }
 
+//! `ref.value = 'Abel Tuter'`: the value of a reference is the referenced record's sys_id, which never holds a space, so such a
+//! literal matches nothing. Refused with the fix, before anything is sent (servicenow_check_reference_values = false allows it,
+//! for a reference field whose key is another field).
+void CheckReferenceValues(const Pred &p, const TableSchema &schema) {
+	for (auto &child : p.children) {
+		CheckReferenceValues(child, schema);
+	}
+	if (p.member != Member::VALUE || (p.op != PredOp::EQ && p.op != PredOp::IN)) {
+		return;
+	}
+	const ColumnSpec *c = nullptr;
+	for (auto &col : schema.columns) {
+		c = col.name == p.column ? &col : c;
+	}
+	if (!c || c->kind != SnKind::REFERENCE) {
+		return;
+	}
+	for (auto &v : p.values) {
+		if (v.find_first_of(" \t") != string::npos) {
+			throw InvalidInputException("%s.value is the sys_id of the %s record, so '%s' matches nothing: compare the name with "
+			                            "%s.display = '%s'",
+			                            p.column, c->reference.empty() ? string("referenced") : c->reference, v, p.column, v);
+		}
+	}
+}
+
 void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData *bind_data,
                            vector<unique_ptr<Expression>> &filters) {
 	auto &bind = bind_data->Cast<ScanBind>();
@@ -859,10 +885,16 @@ void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData
 	};
 	vector<Translation> parts, optional;
 	idx_t bytes = UrlEncode(bind.Within(And(bind.pushed_query, bind.optional_query))).size();
+	Value check;
+	const bool check_values = !duckdb_compat::TryGetContextSetting(context, "servicenow_check_reference_values", check) ||
+	                          check.IsNull() || BooleanValue::Get(check);
 	for (idx_t i = 0; i < filters.size();) {
 		Pred p;
 		Translation t;
 		if (ToPred(*filters[i], get, bind, p)) {
+			if (check_values) {
+				CheckReferenceValues(p, bind.schema);
+			}
 			t = Translate(p, bind.schema, display_of);
 			auto size = (UrlEncode(t.query).size() + 3) * bind.groups; // and the '^' in front, in each group
 			if (t.pushed != Pushed::REFUSED && bind.conditions.count(t.query)) {

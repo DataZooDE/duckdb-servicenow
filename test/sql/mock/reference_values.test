@@ -1,0 +1,58 @@
+# name: test/sql/mock/reference_values.test
+# description: a name compared with a reference's value matches nothing (the value is a sys_id): refused with the fix, before any request
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+SELECT count(*) FROM sn.incident;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement error
+SELECT number FROM sn.incident WHERE caller_id.value = 'Abel Tuter';
+----
+<REGEX>:.*caller_id\.value is the sys_id of the sys_user record, so 'Abel Tuter' matches nothing: compare the name with caller_id\.display = 'Abel Tuter'.*
+
+statement error
+SELECT number FROM sn.incident WHERE active AND (caller_id.value IN ('Abel Tuter', 'x') OR priority.value = '1');
+----
+<REGEX>:.*caller_id\.value is the sys_id of the sys_user record, so 'Abel Tuter' matches nothing.*
+
+# nothing was sent for them
+query I
+SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')));
+----
+0
+
+# a value without a space can be a key (sys_scope 'global'); choices are values of their own
+query I
+SELECT count(*) FROM sn.incident WHERE caller_id.value = 'global' OR category.value = 'Inquiry / Help';
+----
+0
+
+# the guard can be switched off where a reference field uses another key than sys_id
+statement ok
+SET servicenow_check_reference_values = false;
+
+query I
+SELECT count(*) FROM sn.incident WHERE caller_id.value = 'Abel Tuter';
+----
+0

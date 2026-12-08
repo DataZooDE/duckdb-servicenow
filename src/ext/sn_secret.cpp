@@ -305,6 +305,10 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "How often a request is repeated after 429, 502, 503 or 504, and a read after a dropped connection; at COMMIT, how "
 	                          "often a change that ServiceNow did not run is sent again.", LogicalType::INTEGER,
 	                          Value::INTEGER(5));
+	config.AddExtensionOption("servicenow_check_reference_values",
+	                          "Refuse ref.value = '<text with a space>': a reference's value is a sys_id, so such a filter matches "
+	                          "nothing (ref.display compares the name). false for a reference field keyed by another field.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("servicenow_login_browser_command",
 	                          "servicenow_login: a program that opens the authorization URL (its only argument) instead of the default "
 	                          "browser; an absolute path, set with SET GLOBAL. Empty: the default browser.",

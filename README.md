@@ -139,7 +139,7 @@ Comparing the struct itself is the most common first mistake:
 | `priority = '1 - Critical'` | `can't be cast to the destination type STRUCT(...` | `priority.display = '1 - Critical'` |
 | `priority.value <= 2` | `Cannot compare values of type VARCHAR and type INTEGER_LITERAL` | `priority.value IN ('1', '2')` |
 | `caller_id.name` | `Could not find key "name" in struct` | `caller_id.display`, or join `sn.sys_user` |
-| `caller_id.value = 'Abel Tuter'` | nothing: no rows, because `value` is the `sys_id` | `caller_id.display = 'Abel Tuter'` |
+| `caller_id.value = 'Abel Tuter'` | `caller_id.value is the sys_id of the sys_user record, so 'Abel Tuter' matches nothing` | `caller_id.display = 'Abel Tuter'` |
 
 ## What runs on the instance
 

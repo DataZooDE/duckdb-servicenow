@@ -9,6 +9,7 @@
 #include "sn_secret.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -89,6 +90,16 @@ public:
 		}
 	}
 	using Rows = std::vector<std::vector<Value>>;
+	//! Whether db.schema.table exists, looked up in that catalog only: duckdb_tables() would list every attached catalog's
+	//! tables, a ServiceNow catalog's names included (one more request on DuckDB 1.5).
+	bool TableExists(const string &db, const string &schema, const string &table) {
+		bool found = false;
+		con.context->RunFunctionInTransaction([&]() {
+			auto catalog = Catalog::GetCatalogEntry(*con.context, duckdb_compat::Ident(db));
+			found = catalog && duckdb_compat::GetEntry<TableCatalogEntry>(*catalog, *con.context, schema, table) != nullptr;
+		});
+		return found;
+	}
 	//! `forward_interrupt` false: cleanup after a failure, which must run although the caller was cancelled.
 	Rows Run(const string &sql, bool forward_interrupt = true) {
 		if (!forward_interrupt) {
@@ -543,10 +554,7 @@ RunResult Sync(ClientContext &context, const SyncBind &b) {
 		server_now = started_at;
 	}
 	auto target_exists = [&]() {
-		return sql.One("SELECT count(*) FROM duckdb_tables() WHERE lower(database_name) = lower(" + Literal(b.target_db) +
-		               ") AND lower(schema_name) = lower(" + Literal(b.target_schema) + ") AND lower(table_name) = lower(" +
-		               Literal(b.target_table) + ")")
-		           .GetValue<int64_t>() > 0;
+		return sql.TableExists(b.target_db, b.target_schema, b.target_table);
 	};
 
 	// --- claim the target in a short transaction of its own; the state is read there too
