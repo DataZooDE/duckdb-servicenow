@@ -1,0 +1,79 @@
+# name: test/sql/mock/attach_by_url.test
+# description: ATTACH '<instance>' finds its secret by scope; SECRET is needed only when several match
+# group: [servicenow_mock]
+
+require servicenow
+
+require-env SERVICENOW_MOCK_URL
+
+require-env SERVICENOW_MOCK_HOST
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET s1 (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+# a secret's scope is its instance, unless it names one
+query I
+SELECT scope = ['${SERVICENOW_MOCK_URL}'] FROM duckdb_secrets() WHERE name = 's1';
+----
+true
+
+# the instance in the path (its host: DuckDB 1.5 hands http(s):// paths to httpfs), the secret found by it
+statement ok
+ATTACH '${SERVICENOW_MOCK_HOST}' AS a (TYPE servicenow);
+
+query I
+SELECT count(*) > 0 FROM a.incident;
+----
+true
+
+# a secret whose own SCOPE lies elsewhere is not taken for this instance
+statement ok
+CREATE SECRET s_elsewhere (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass',
+  SCOPE 'https://elsewhere.example.com');
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_HOST}' AS a2 (TYPE servicenow);
+
+# two secrets for one instance: which one is not guessed
+statement ok
+CREATE SECRET s2 (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement error
+ATTACH '${SERVICENOW_MOCK_HOST}' AS b (TYPE servicenow);
+----
+<REGEX>:.*several ServiceNow secrets for 127\.0\.0\.1:[0-9]+: s1, s2\. Name one: ATTACH '127\.0\.0\.1:[0-9]+' AS b \(TYPE servicenow, SECRET s1\).*
+
+statement ok
+ATTACH '${SERVICENOW_MOCK_HOST}' AS b (TYPE servicenow, SECRET s2);
+
+# no secret for the instance
+statement error
+ATTACH 'other.service-now.com' AS c (TYPE servicenow);
+----
+<REGEX>:.*no ServiceNow secret for other\.service-now\.com\. Create one: CREATE SECRET \(TYPE servicenow, INSTANCE 'https://other\.service-now\.com', USERNAME '\.\.\.', PASSWORD '\.\.\.'\).*
+
+# neither an instance nor a secret
+statement error
+ATTACH '' AS d (TYPE servicenow);
+----
+<REGEX>:.*ATTACH needs the instance or a secret: ATTACH 'acme\.service-now\.com' AS d \(TYPE servicenow\).*
+
+# the advice in errors names the instance, not ''
+statement error
+UPDATE a.incident SET short_description = 'x' WHERE number = 'INC0010001';
+----
+<REGEX>:.*attach the instance once more for writing: ATTACH '127\.0\.0\.1:[0-9]+' AS a_write \(TYPE servicenow, SECRET s1, READ_ONLY false\).*
+
+# a path that is not the secret's instance is still refused
+statement error
+ATTACH 'other.service-now.com' AS e (TYPE servicenow, SECRET s1);
+----
+<REGEX>:.*ATTACH path 'other\.service-now\.com' is not the instance of secret s1 \(http://127\.0\.0\.1:[0-9]+\).*

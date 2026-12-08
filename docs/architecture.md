@@ -1,6 +1,6 @@
 # Architecture
 
-The extension makes a ServiceNow instance a DuckDB catalog. `ATTACH '' AS sn (TYPE servicenow, SECRET s)` gives one schema
+The extension makes a ServiceNow instance a DuckDB catalog. `ATTACH 'acme.service-now.com' AS sn (TYPE servicenow)` gives one schema
 whose tables are the instance's tables. DuckDB plans queries as usual; the extension turns scans into Table API requests,
 sends the filters that cannot lose rows, stages writes until COMMIT, and offers functions for what is not a table
 (encoded queries, aggregates, choice lists, raw REST calls, mirroring, logins).

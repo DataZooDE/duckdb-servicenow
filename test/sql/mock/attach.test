@@ -18,7 +18,7 @@ CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME '
 statement error
 ATTACH '' AS bad (TYPE servicenow);
 ----
-needs SECRET
+needs the instance or a secret
 
 statement error
 ATTACH '' AS bad (TYPE servicenow, SECRET 'sn', INCLDUE ['incident']);
@@ -28,18 +28,18 @@ unknown ATTACH option 'incldue' for TYPE servicenow (known: SECRET, READ_ONLY, A
 statement error
 ATTACH 'other.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
-ATTACH path 'other.service-now.com' is not the instance of the secret
+ATTACH path 'other.service-now.com' is not the instance of secret sn
 
 # paths without a scheme: DuckDB 1.5 hands http(s):// paths to httpfs
 statement error
 ATTACH 'acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
-ATTACH path 'acme.service-now.com' is not the instance of the secret. Leave it empty; the secret names the instance: ATTACH '' AS bad (TYPE servicenow, SECRET sn)
+ATTACH path 'acme.service-now.com' is not the instance of secret sn
 
 statement error
 ATTACH 'admin:hunter2@acme.service-now.com' AS bad (TYPE servicenow, SECRET 'sn');
 ----
-ATTACH path is not the instance of the secret. Leave it empty
+ATTACH path is not the instance of secret sn (
 
 statement ok
 ATTACH '' AS sn (TYPE servicenow, SECRET 'sn', INCLUDE ['incident', 'cmdb_ci*']);

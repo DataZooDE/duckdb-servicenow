@@ -9,13 +9,13 @@ sent. This note covers the Table route. The `import_set` and `ire` routes use th
 ## What a user can do
 
 ```sql
-ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);              -- writable; deletes still refused
+ATTACH 'acme.service-now.com' AS snw (TYPE servicenow, READ_ONLY false);              -- writable; deletes still refused
 INSERT INTO snw.incident (short_description, caller_id, urgency)
   VALUES ('Printer on floor 3 jams', {'display': 'Abel Tuter'}, {'value': '2'});
 UPDATE snw.incident SET assigned_to = {'value': '46d44a…'}, work_notes = 'taken over' WHERE number = 'INC0010042';
 BEGIN; UPDATE …; INSERT …; COMMIT;                                         -- sent at COMMIT, in statement order
 SELECT * FROM servicenow_last_commit();                                    -- one row per change
-ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+ATTACH 'acme.service-now.com' AS snd (TYPE servicenow, READ_ONLY false, ALLOW_DELETE true);
 DELETE FROM snd.incident WHERE correlation_id = 'import-2026-12';
 ```
 
@@ -44,7 +44,7 @@ for DELETE. The scan function does not declare late materialization, so DuckDB n
   columns.
 - **Refused when the statement is planned**, before a row is read:
   - a read-only ATTACH: "'sn' is attached read-only. To change records, attach the instance once more for writing:
-    ATTACH '' AS sn_write (TYPE servicenow, SECRET <secret>, READ_ONLY false)" (as `servicenow_request` says it);
+    ATTACH '<instance>' AS sn_write (TYPE servicenow, SECRET <secret>, READ_ONLY false)" (as `servicenow_request` says it);
   - DELETE without `ALLOW_DELETE true` (same pattern);
   - DELETE **without WHERE**: "DELETE without WHERE would remove every incident record you can see; write WHERE true if
     you mean that". Only the DELETE's own WHERE counts (the filter directly below it), not a filter elsewhere in the plan

@@ -107,7 +107,7 @@ UPDATE snw.incident SET assigned_to = {'display': 'Nobody Of That Name'} WHERE c
 statement error
 DELETE FROM snw.incident WHERE correlation_id = getvariable('tag');
 ----
-<REGEX>:.*'snw' does not allow deletes\. To delete records, attach the instance once more: ATTACH '' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
+<REGEX>:.*'snw' does not allow deletes\. To delete records, attach the instance once more: ATTACH '[^']+' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
 
 statement ok
 ATTACH '' AS snw_delete (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);

@@ -1,6 +1,7 @@
 // INSERT, UPDATE and DELETE on an attached instance (docs/design/writes.md): the sinks stage each statement, the
 // transaction keeps what its statements staged, and COMMIT sends it with the Batch API.
 #include "sn_write.hpp"
+#include "sn_secret.hpp"
 #include "sn_meta.hpp"
 
 #include "sn_encode.hpp"
@@ -578,7 +579,7 @@ bool IsStaging(const TableSchema &schema) {
 //! The checks every write makes before a row is read.
 void CheckWritable(const WriteTarget &t, const char *statement, bool returning) {
 	if (!t.writable) {
-		throw InvalidInputException(ReadOnlyText(t.catalog, t.creds.secret_name));
+		throw InvalidInputException(ReadOnlyText(t.catalog, t.creds));
 	}
 	const string kind = statement;
 	if (t.route == "import_set") {
@@ -859,14 +860,14 @@ void DeleteCapIsPositive(ClientContext &, SetScope, Value &v) {
 
 } // namespace
 
-string ReadOnlyText(const string &catalog, const string &secret) {
-	return "'" + catalog + "' is attached read-only. To change records, attach the instance once more for writing: ATTACH '' AS " +
-	       catalog + "_write (TYPE servicenow, SECRET " + secret + ", READ_ONLY false)";
+string ReadOnlyText(const string &catalog, const Credentials &creds) {
+	return "'" + catalog + "' is attached read-only. To change records, attach the instance once more for writing: ATTACH '" +
+	       AttachPath(creds.instance) + "' AS " + catalog + "_write (TYPE servicenow, SECRET " + creds.secret_name + ", READ_ONLY false)";
 }
 
-string NoDeleteText(const string &catalog, const string &secret) {
-	return "'" + catalog + "' does not allow deletes. To delete records, attach the instance once more: ATTACH '' AS " + catalog +
-	       "_delete (TYPE servicenow, SECRET " + secret + ", READ_ONLY false, ALLOW_DELETE true)";
+string NoDeleteText(const string &catalog, const Credentials &creds) {
+	return "'" + catalog + "' does not allow deletes. To delete records, attach the instance once more: ATTACH '" + AttachPath(creds.instance) +
+	       "' AS " + catalog + "_delete (TYPE servicenow, SECRET " + creds.secret_name + ", READ_ONLY false, ALLOW_DELETE true)";
 }
 
 shared_ptr<CommitLog> CommitLog::Get(ClientContext &context) {
@@ -982,7 +983,7 @@ PhysicalOperator &PlanSnDelete(ClientContext &context, PhysicalPlanGenerator &pl
                                TableCatalogEntry &table, shared_ptr<WriteTarget> target) {
 	CheckWritable(*target, "DELETE", op.return_chunk);
 	if (!target->allow_delete) {
-		throw InvalidInputException(NoDeleteText(target->catalog, target->creds.secret_name));
+		throw InvalidInputException(NoDeleteText(target->catalog, target->creds));
 	}
 	// without the optimizer, the check before it did not run; the plan then still holds every filter, also WHERE true
 	if (!OptimizerOn(ClientConfig::GetConfig(context), context, 0) && !HasWhere(plan)) {

@@ -35,12 +35,12 @@ SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 statement error
 DELETE FROM snw.incident WHERE number = 'INC0010001';
 ----
-<REGEX>:.*'snw' does not allow deletes\. To delete records, attach the instance once more: ATTACH '' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
+<REGEX>:.*'snw' does not allow deletes\. To delete records, attach the instance once more: ATTACH '[^']+' AS snw_delete \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
 
 statement error
 ATTACH '' AS snx (TYPE servicenow, SECRET sn, ALLOW_DELETE true);
 ----
-<REGEX>:.*ALLOW_DELETE true needs a writable ATTACH: ATTACH '' AS snx \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
+<REGEX>:.*ALLOW_DELETE true needs a writable ATTACH: ATTACH '[^']+' AS snx \(TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true\).*
 
 statement ok
 ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);

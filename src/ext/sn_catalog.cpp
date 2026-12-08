@@ -803,28 +803,37 @@ unique_ptr<Catalog> SnAttach(optional_ptr<StorageExtensionInfo>, ClientContext &
 		}
 	}
 	if (secret.empty()) {
-		throw BinderException("ATTACH ... (TYPE servicenow) needs SECRET <name>: ATTACH '' AS " + name +
-		                      " (TYPE servicenow, SECRET <name>). Create it with: CREATE SECRET <name> (TYPE servicenow, "
-		                      "INSTANCE 'https://acme.service-now.com', USERNAME '...', PASSWORD '...')");
+		if (info.path.empty()) {
+			throw BinderException("ATTACH needs the instance or a secret: ATTACH 'acme.service-now.com' AS " + name +
+			                      " (TYPE servicenow), with a secret for it: CREATE SECRET (TYPE servicenow, INSTANCE "
+			                      "'https://acme.service-now.com', USERNAME '...', PASSWORD '...')");
+		}
+		string base;
+		try {
+			base = ParseInstance(info.path, true).base; // a scheme-less loopback host may name an http mock; checked below
+		} catch (std::invalid_argument &e) {
+			throw BinderException(string("ATTACH path: ") + e.what());
+		}
+		secret = SecretForInstance(context, info.path, base, name);
 	}
 	config.creds = ResolveCredentials(context, secret);
 	auto instance = ResolveInstance(context, config.creds);
 	if (!info.path.empty()) {
 		bool matches = false;
 		try {
-			matches = ParseInstance(info.path, AllowInsecureLoopback(context)).base == instance.base;
+			matches = PathNamesInstance(info.path, ParseInstance(info.path, true).base, instance.base);
 		} catch (std::invalid_argument &) {
 		}
 		if (!matches) {
 			auto shown = ShownInput(info.path).empty() ? string() : " '" + info.path + "'";
-			throw BinderException("ATTACH path" + shown + " is not the instance of the secret. Leave it empty; the secret "
-			                      "names the instance: ATTACH '' AS " + name + " (TYPE servicenow, SECRET " + secret + ")");
+			throw BinderException("ATTACH path" + shown + " is not the instance of secret " + secret + " (" + instance.base +
+			                      "): ATTACH '" + AttachPath(instance.base) + "' AS " + name + " (TYPE servicenow, SECRET " + secret + ")");
 		}
 	}
 	// read-only unless the ATTACH says otherwise
 	config.writable = explicit_access && !db.IsReadOnly();
 	if (config.allow_delete && !config.writable) {
-		throw BinderException("ALLOW_DELETE true needs a writable ATTACH: ATTACH '' AS " + name + " (TYPE servicenow, SECRET " + secret +
+		throw BinderException("ALLOW_DELETE true needs a writable ATTACH: ATTACH '" + AttachPath(instance.base) + "' AS " + name + " (TYPE servicenow, SECRET " + secret +
 		                      ", READ_ONLY false, ALLOW_DELETE true)");
 	}
 	// One round trip: the instance answers and the credentials work. A secret that waits for servicenow_login attaches

@@ -321,7 +321,7 @@ unique_ptr<FunctionData> RequestBindFn(ClientContext &context, TableFunctionBind
 	}
 	// as for tables: the request is sent when the query runs, not when it commits
 	if (m != "GET" && !access.writable) {
-		RequestError("'" + catalog + "' is attached read-only. A " + m + " changes the instance; attach it once more for writing: ATTACH '' AS " +
+		RequestError("'" + catalog + "' is attached read-only. A " + m + " changes the instance; attach it once more for writing: ATTACH '" + AttachPath(bind->creds.instance) + "' AS " +
 		             catalog + "_write (TYPE servicenow, SECRET " + bind->creds.secret_name + ", READ_ONLY false). The request is sent when the "
 		             "query runs, and ROLLBACK does not undo it");
 	}
@@ -340,12 +340,12 @@ unique_ptr<FunctionData> RequestBindFn(ClientContext &context, TableFunctionBind
 		}
 		yyjson_doc_free(doc);
 		if (deletes) {
-			RequestError("'" + catalog + "' does not allow deletes, also not inside a Batch API call; attach it once more: ATTACH '' AS " +
+			RequestError("'" + catalog + "' does not allow deletes, also not inside a Batch API call; attach it once more: ATTACH '" + AttachPath(bind->creds.instance) + "' AS " +
 			             catalog + "_delete (TYPE servicenow, SECRET " + bind->creds.secret_name + ", READ_ONLY false, ALLOW_DELETE true)");
 		}
 	}
 	if (m == "DELETE" && !access.allow_delete) {
-		RequestError("'" + catalog + "' does not allow deletes; attach it once more: ATTACH '' AS " + catalog + "_delete (TYPE servicenow, SECRET " +
+		RequestError("'" + catalog + "' does not allow deletes; attach it once more: ATTACH '" + AttachPath(bind->creds.instance) + "' AS " + catalog + "_delete (TYPE servicenow, SECRET " +
 		             bind->creds.secret_name + ", READ_ONLY false, ALLOW_DELETE true)");
 	}
 	types = {LogicalType::INTEGER, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR), LogicalType::JSON()};

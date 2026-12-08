@@ -30,7 +30,7 @@ WHERE e->>'$.method' = method AND starts_with(e->>'$.path', prefix);
 statement error
 UPDATE sn.incident SET urgency = {'value': '1'} WHERE number = 'INC0010001';
 ----
-<REGEX>:.*'sn' is attached read-only\. To change records, attach the instance once more for writing: ATTACH '' AS sn_write \(TYPE servicenow, SECRET sn, READ_ONLY false\).*
+<REGEX>:.*'sn' is attached read-only\. To change records, attach the instance once more for writing: ATTACH '[^']+' AS sn_write \(TYPE servicenow, SECRET sn, READ_ONLY false\).*
 
 statement ok
 ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);

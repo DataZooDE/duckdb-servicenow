@@ -35,8 +35,8 @@ PhysicalOperator &PlanSnDelete(ClientContext &context, PhysicalPlanGenerator &pl
                                TableCatalogEntry &table, shared_ptr<WriteTarget> target);
 
 //! "'sn' is attached read-only. To change records, ..." with the complete ATTACH that allows it.
-string ReadOnlyText(const string &catalog, const string &secret);
-string NoDeleteText(const string &catalog, const string &secret);
+string ReadOnlyText(const string &catalog, const Credentials &creds);
+string NoDeleteText(const string &catalog, const Credentials &creds);
 
 unique_ptr<TransactionManager> MakeSnTransactionManager(AttachedDatabase &db);
 

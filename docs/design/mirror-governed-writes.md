@@ -134,7 +134,7 @@ Governed changes go through the Batch API, one change per batch call; the instan
 ## 3. `import_set` (opt-in)
 
 ```sql
-ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false, WRITE_ROUTES {'u_imp_*': {'route': 'import_set'}});
+ATTACH 'acme.service-now.com' AS snw (TYPE servicenow, READ_ONLY false, WRITE_ROUTES {'u_imp_*': {'route': 'import_set'}});
 INSERT INTO snw.u_imp_duckdb_incident (u_correlation_id, u_short_description, u_caller) VALUES ('PO-4500012345', 'Delivery delayed', 'Beth Anglin');
 ```
 

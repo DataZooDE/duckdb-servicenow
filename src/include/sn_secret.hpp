@@ -54,6 +54,17 @@ void RegisterSettings(ExtensionLoader &loader);
 //! Look a `TYPE servicenow` secret up by name. Throws InvalidInputException if missing.
 Credentials ResolveCredentials(ClientContext &context, const string &secret_name);
 
+//! The path to ATTACH an instance with, in advice: its host without the scheme (DuckDB 1.5 hands http(s):// paths to
+//! httpfs), as in ATTACH 'acme.service-now.com'.
+string AttachPath(const string &instance_base);
+
+//! Whether an ATTACH path names the instance `instance_base`. A path without a scheme names a host and port.
+bool PathNamesInstance(const string &path, const string &path_base, const string &instance_base);
+
+//! The one servicenow secret for an ATTACH path (`ATTACH 'acme.service-now.com'` without SECRET): it logs in to that
+//! instance and its scope covers it. None or several are an error naming the fix.
+string SecretForInstance(ClientContext &context, const string &path, const string &instance_base, const string &catalog);
+
 //! The instance URL of the credentials, validated against `servicenow_allow_insecure_loopback`.
 InstanceUrl ResolveInstance(ClientContext &context, const Credentials &creds);
 

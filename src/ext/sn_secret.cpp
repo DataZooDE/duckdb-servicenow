@@ -11,6 +11,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb_compat.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace duckdb {
@@ -38,7 +39,9 @@ static unique_ptr<KeyValueSecret> NewSecret(CreateSecretInput &input) {
 	} catch (std::invalid_argument &e) {
 		throw InvalidInputException(e.what());
 	}
-	auto result = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+	// without a SCOPE of its own, a secret is for its instance: ATTACH '<instance>' finds it there
+	auto scope = input.scope.empty() ? vector<string> {url.base} : input.scope;
+	auto result = make_uniq<KeyValueSecret>(scope, input.type, input.provider, input.name);
 	result->secret_map["instance"] = Value(url.base);
 	return result;
 }
@@ -354,6 +357,65 @@ static string Field(const KeyValueSecret &kv, const char *key) {
 		return v.ToString();
 	}
 	return "";
+}
+
+//! What follows the scheme: host and port.
+static string Authority(const string &base) {
+	auto at = base.find("://");
+	return at == string::npos ? base : base.substr(at + 3);
+}
+
+string AttachPath(const string &instance_base) {
+	return Authority(instance_base);
+}
+
+bool PathNamesInstance(const string &path, const string &path_base, const string &instance_base) {
+	// without a scheme the path names a host (DuckDB 1.5 hands http(s):// paths to httpfs): its scheme is the secret's
+	return path.find("://") == string::npos ? Authority(path_base) == Authority(instance_base) : path_base == instance_base;
+}
+
+string SecretForInstance(ClientContext &context, const string &path, const string &instance_base, const string &catalog) {
+	auto &manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	int64_t best = NumericLimits<int64_t>::Minimum();
+	vector<string> names;
+	for (auto &entry : manager.AllSecrets(transaction)) {
+		if (!entry.secret || entry.secret->GetType() != SECRET_TYPE) {
+			continue;
+		}
+		auto *kv = dynamic_cast<const KeyValueSecret *>(entry.secret.get());
+		const auto own = kv ? Field(*kv, "instance") : string();
+		// it is for this instance (credentials never go to another one), and its scope covers it
+		if (!kv || !PathNamesInstance(path, instance_base, own)) {
+			continue;
+		}
+		auto score = entry.secret->MatchScore(own);
+		if (score == NumericLimits<int64_t>::Minimum()) {
+			continue;
+		}
+		if (score > best) {
+			best = score;
+			names.clear();
+		}
+		if (score == best) {
+			names.push_back(duckdb_compat::Str(entry.secret->GetName()));
+		}
+	}
+	std::sort(names.begin(), names.end());
+	names.erase(std::unique(names.begin(), names.end()), names.end());
+	if (names.empty()) {
+		throw BinderException("no ServiceNow secret for " + path + ". Create one: CREATE SECRET (TYPE servicenow, INSTANCE '" +
+		                      instance_base + "', USERNAME '...', PASSWORD '...')");
+	}
+	if (names.size() > 1) {
+		string list;
+		for (auto &n : names) {
+			list += (list.empty() ? "" : ", ") + n;
+		}
+		throw BinderException("several ServiceNow secrets for " + path + ": " + list + ". Name one: ATTACH '" + path + "' AS " + catalog +
+		                      " (TYPE servicenow, SECRET " + names[0] + ")");
+	}
+	return names[0];
 }
 
 Credentials ResolveCredentials(ClientContext &context, const string &secret_name) {

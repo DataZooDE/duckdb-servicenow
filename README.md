@@ -42,7 +42,7 @@ CREATE SECRET acme_login (TYPE servicenow, INSTANCE 'https://acme.service-now.co
                           USERNAME 'svc_duckdb', PASSWORD getenv('SN_PASSWORD'));
 SELECT * FROM servicenow_ping('acme_login');            -- checks the login, with the request ATTACH makes
 
-ATTACH '' AS sn (TYPE servicenow, SECRET acme_login);
+ATTACH 'acme.service-now.com' AS sn (TYPE servicenow);
 
 SELECT number, short_description, priority.display
 FROM sn.incident
@@ -80,6 +80,10 @@ To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before
   `http` on loopback, see [Settings](#settings)). Check it carefully: the credentials are sent there.
 - **`CREATE SECRET` does not contact the instance** (key and certificate files are checked locally). `servicenow_ping`
   does, with the same request `ATTACH` makes.
+- **`ATTACH 'acme.service-now.com'` finds its secret:** the path is the instance's host, without `https://` (DuckDB 1.5
+  would hand a URL to its HTTP file system). A secret is for its `INSTANCE` (its scope, unless you give it a `SCOPE`). With
+  several secrets for one instance, for example a service account and your own login, name one:
+  `ATTACH 'acme.service-now.com' AS sn (TYPE servicenow, SECRET acme_login)`.
 - **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. See
   [Change records](#change-records).
 - **Keep secrets out of scripts:** `PASSWORD getenv('SN_PASSWORD')`, `CLIENT_SECRET getenv('SN_CLIENT_SECRET')`.
@@ -133,7 +137,7 @@ refused; decrypt it into a private file: `umask 077; openssl pkey -in key.pem -o
 the instance, the token endpoint included.
 
 ```sql
-ATTACH '' AS it (TYPE servicenow, SECRET acme_login, INCLUDE ['incident', 'cmdb_ci*']);
+ATTACH 'acme.service-now.com' AS it (TYPE servicenow, INCLUDE ['incident', 'cmdb_ci*']);
 SHOW TABLES FROM it;                                    -- only what INCLUDE lists ...
 DESCRIBE it.problem;                                    -- ... but every table can be queried
 SELECT * FROM servicenow_describe('it', 'incident');    -- ServiceNow types, references, labels
@@ -259,7 +263,7 @@ RESET servicenow_aggregate_pushdown;
 ## Change records
 
 ```sql
-ATTACH '' AS snw (TYPE servicenow, SECRET acme_login, READ_ONLY false);
+ATTACH 'acme.service-now.com' AS snw (TYPE servicenow, READ_ONLY false);
 
 BEGIN;
 INSERT INTO snw.incident (short_description, urgency, caller_id, correlation_id)
@@ -331,7 +335,7 @@ SELECT status, count(*) FROM servicenow_last_commit() GROUP BY ALL;
 ```sql
 CREATE TABLE commit_log AS SELECT * FROM servicenow_last_commit();   -- in your own database
 
-ATTACH '' AS snd (TYPE servicenow, SECRET acme_login, READ_ONLY false, ALLOW_DELETE true);
+ATTACH 'acme.service-now.com' AS snd (TYPE servicenow, READ_ONLY false, ALLOW_DELETE true);
 DELETE FROM snd.incident WHERE correlation_id = 'readme';
 ```
 
@@ -340,7 +344,7 @@ DELETE FROM snd.incident WHERE correlation_id = 'readme';
 Where the platform team wants its transform maps or the CMDB's identification rules to decide, `WRITE_ROUTES` sends writes there:
 
 ```sql
-ATTACH '' AS sng (TYPE servicenow, SECRET acme_login, READ_ONLY false,
+ATTACH 'acme.service-now.com' AS sng (TYPE servicenow, READ_ONLY false,
   WRITE_ROUTES {'u_imp_duckdb_incident': {'route': 'import_set'},
                 'cmdb_ci_computer': {'route': 'ire', 'data_source': 'DuckDB'}});
 

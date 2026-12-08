@@ -31,11 +31,11 @@ CREATE SECRET sn (TYPE servicenow, HOST 'acme', USERNAME 'x', PASSWORD 'y');
 ----
 host
 
-# forgets the secret in ATTACH
+# names neither the instance nor a secret in ATTACH
 statement error
 ATTACH '' AS sn (TYPE servicenow);
 ----
-ATTACH ... (TYPE servicenow) needs SECRET <name>: ATTACH '' AS sn (TYPE servicenow, SECRET <name>). Create it with: CREATE SECRET <name> (TYPE servicenow, INSTANCE 'https://acme.service-now.com', USERNAME '...', PASSWORD '...')
+ATTACH needs the instance or a secret: ATTACH 'acme.service-now.com' AS sn (TYPE servicenow), with a secret for it: CREATE SECRET (TYPE servicenow, INSTANCE 'https://acme.service-now.com', USERNAME '...', PASSWORD '...')
 
 # types the wrong password: the instance's own words, and which request failed
 statement ok
@@ -102,7 +102,7 @@ true
 statement error
 UPDATE sn.incident SET short_description = 'x' WHERE number = 'INC0010001';
 ----
-'sn' is attached read-only. To change records, attach the instance once more for writing: ATTACH '' AS sn_write (TYPE servicenow, SECRET sn, READ_ONLY false)
+<REGEX>:.*'sn' is attached read-only\. To change records, attach the instance once more for writing: ATTACH '[^']+' AS sn_write \(TYPE servicenow, SECRET sn, READ_ONLY false\).*
 
 statement error
 INSERT INTO sn.incident (short_description) VALUES ('x');

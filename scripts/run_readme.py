@@ -30,7 +30,7 @@ def main() -> int:
     built = f"LOAD '{ROOT / 'build/release/extension/servicenow/servicenow.duckdb_extension'}';"
     def session(parts: list[str], db: str, cwd: str) -> str:
         # the reader installed it; here it is the build under test
-        sql = "\n".join(parts).replace("LOAD servicenow;", built, 1).replace("https://acme.service-now.com", mock)
+        sql = "\n".join(parts).replace("LOAD servicenow;", built, 1).replace("https://acme.service-now.com", mock).replace("'acme.service-now.com'", "'" + mock.split("://")[1] + "'")
         sql = sql.replace("'svc_duckdb'", "'admin'").replace("/srv/mirror/", os.path.dirname(db) + "/")
         sql = re.sub(r"^(LOAD '[^']+';.*)$", r"\1\nSET servicenow_allow_insecure_loopback = true;", sql, count=1, flags=re.M)
         r = subprocess.run([os.environ["CLI"], db, "-no-agent" if os.environ.get("DUCKDB_HAS_AGENT_MODE") else "-batch",
