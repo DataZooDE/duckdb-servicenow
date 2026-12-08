@@ -148,6 +148,11 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[]'
 statement ok
 SET servicenow_max_streams = 4;
 
+# three pages or fewer left: one stream, however long they take (how long they take depends on the machine's load, so
+# the time rule is tested with the delay above)
+statement ok
+SET servicenow_page_size = 10000;
+
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
@@ -160,6 +165,9 @@ query I
 SELECT max((e->>'$.active')::INTEGER) = 1 FROM entries('u_synth_even');
 ----
 true
+
+statement ok
+SET servicenow_page_size = 1000;
 
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/u_synth_", "delay_ms": 60, "times": 100000}]');
