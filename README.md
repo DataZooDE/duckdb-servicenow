@@ -51,14 +51,16 @@ ORDER BY number;
 
 ## Telemetry
 
-On by default. When it loads, the extension sends one event (`extension_loaded`) to DataZoo's PostHog project
-(`https://eu.i.posthog.com`). It holds the extension and DuckDB versions, the operating system and architecture, whether it
-runs in CI or a container, a random id of the process, and a deployment id: a salted SHA-256 hash of the operating system's
-machine id (or, without one, of the network card's address). As with any request, PostHog sees the sending IP address. The
-event never holds instance addresses, table names, queries or credentials, and the extension sends no other event.
+On by default. When it loads, the extension sends one request to DataZoo's PostHog project (`https://eu.i.posthog.com`)
+with three events: `extension_loaded`, the same under its old name `extension_load`, and `$groupidentify`, which ties them
+to the deployment. They hold the extension's version, the operating system, architecture and platform, whether it runs in
+CI or a container, a random id of the process, and a deployment id: a salted SHA-256 hash of the operating system's machine
+id, else of the network card's address, else of the process id. As with any request, PostHog sees the sending IP address.
+They never hold instance addresses, table names, queries or credentials, and nothing is sent later. The fields are those of
+the shared DataZoo schema (`posthog-telemetry/TELEMETRY-SCHEMA.md`).
 
 To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before DuckDB starts. The setting
-`servicenow_telemetry_enabled` comes too late for that event.
+`servicenow_telemetry_enabled` comes too late for these events.
 
 ## Connect
 
@@ -306,8 +308,8 @@ SELECT op, sys_id, status, verification, error_message FROM servicenow_last_comm
   `'ire'` is an `ATTACH` error; import-set routes take only `INSERT`, IRE routes refuse `DELETE`.
 
 **Many records at once** come from a local table. Without `BEGIN`, each statement is one transaction, so keep it below
-`servicenow_max_write_rows`; split a larger change by a key, a range of numbers per statement. The range is sent to the
-instance; the join itself is not, so without it every incident is read:
+`servicenow_max_write_rows`; split a larger change by a key, for example a list of numbers or a range of `sys_created_on` per
+statement. That filter is sent to the instance; the join is not, so without it every incident is read:
 
 ```sql
 CREATE TABLE new_urgency AS SELECT * FROM (VALUES ('INC0010001', '3'), ('INC0010002', '3')) t(number, urgency);
@@ -315,7 +317,7 @@ CREATE TABLE new_urgency AS SELECT * FROM (VALUES ('INC0010001', '3'), ('INC0010
 UPDATE snw.incident SET urgency = {'value': n.urgency}
 FROM new_urgency n
 WHERE incident.number = n.number
-  AND incident.number BETWEEN 'INC0010001' AND 'INC0010002';
+  AND incident.number IN ('INC0010001', 'INC0010002');
 
 SELECT status, count(*) FROM servicenow_last_commit() GROUP BY ALL;
 ```
@@ -361,7 +363,7 @@ SELECT transform_status, target_sys_id, ire_result->>'$.operation' FROM servicen
 
 `servicenow_sync` keeps a copy of a table in any attached DuckDB database and brings it up to date on every run: changed
 records, new fields and deleted records. Use a database file or DuckLake, so the copy outlives the session. A nightly job
-is a script: the lines of [First query](#first-query) up to the `ATTACH`, then:
+is a script: the lines of [First query](#first-query) up to and including the `ATTACH`, then:
 
 ```sql
 -- every night, also the first time
@@ -374,11 +376,12 @@ SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.
 Save it as `/srv/mirror/nightly.sql` and schedule it, for example with cron:
 
 ```text
-0 2 * * *  . /srv/mirror/env && duckdb -unsigned -bail -f /srv/mirror/nightly.sql
+0 2 * * *  . /srv/mirror/env && /usr/local/bin/duckdb -unsigned -bail -f /srv/mirror/nightly.sql
 ```
 
 `/srv/mirror/env` exports `SN_PASSWORD` (mode 600, or use your scheduler's secret store; never the script). Use absolute
-paths: cron starts in the home directory. `-bail` stops at the first error, and a failed run exits non-zero.
+paths, also for `duckdb`: cron starts in the home directory with a short `PATH`. Install the extension once as the user the
+job runs as. `-bail` stops at the first error, and a failed run exits non-zero.
 
 For DuckLake, attach it instead of the file:
 
@@ -413,7 +416,8 @@ leaves no row, so check the exit status.
 - **Schema changes:** without `fields`, a field added in ServiceNow becomes a column, filled for every record in that run.
   With `fields`, only those are mirrored; another list needs `full := true`, which loads the mirror anew. A changed type stops
   the run (`full := true` loads anew); a field that is gone keeps its column.
-- **State** is kept in the target database: `_servicenow.sync_state` and `_servicenow.sync_runs` (also failed runs).
+- **State** is kept in the target database: `_servicenow.sync_state` and `_servicenow.sync_runs` (also runs that failed after
+  claiming the target, as far as that can be recorded).
 
 Build reports and your own tables on the mirror with plain SQL: it is a local table.
 
@@ -513,7 +517,7 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 | `servicenow_ca_cert_file` | | CA bundle for TLS (default: `SSL_CERT_FILE`, else the system store). |
 | `servicenow_login_timeout` | `300` | Seconds `servicenow_login` waits for the browser. |
 | `servicenow_login_browser_command` | | A program that opens the login URL (absolute path, `SET GLOBAL` only). |
-| `servicenow_telemetry_enabled` | `true` | Later telemetry events; there are none (see [Telemetry](#telemetry)). |
+| `servicenow_telemetry_enabled` | `true` | Telemetry sent after loading; there is none (see [Telemetry](#telemetry)). |
 | `servicenow_allow_insecure_loopback` | `false` | For tests only: allow `http://` on `127.0.0.1` or `localhost`. |
 
 The full descriptions: `SELECT name, value, description FROM duckdb_settings() WHERE name LIKE 'servicenow%';`

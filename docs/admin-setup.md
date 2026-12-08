@@ -66,7 +66,7 @@ certificate on every connection, the token endpoint included. This is tested aga
   where `WRITE_ROUTES` says so; `servicenow_aggregate` the Aggregate API. For a browser sign-in, the user's browser opens
   `/oauth_auth.do` and DuckDB calls `/oauth_token.do`. `servicenow_request` reaches any path under `/api/` that its user may
   call.
-- Apart from the instance, one telemetry event goes to DataZoo's PostHog project (`https://eu.i.posthog.com`) when the
+- Apart from the instance, one telemetry request goes to DataZoo's PostHog project (`https://eu.i.posthog.com`) when the
   extension loads, unless `DATAZOO_DISABLE_TELEMETRY=1`. It holds no ServiceNow data; the
   [README](../README.md#telemetry) lists what it holds.
 - Two requests at a time by default (`servicenow_max_streams`), fewer when the instance throttles. Other integrations share the

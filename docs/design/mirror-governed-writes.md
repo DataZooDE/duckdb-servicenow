@@ -26,8 +26,9 @@ CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 
 
 One result row per successful run: `run_id`, `target`, `mode` (`full | incremental`), `rows_read`, `inserted`, `updated`,
 `unchanged`, `left_query`, `deleted`, `restored`, `deletes_by` (`audit | reconcile | none`), `watermark`, `duration`
-(INTERVAL), `conversion_failures`, `note`. A failed run raises an error; `_servicenow.sync_runs` records it with `committed`
-false and its `error`.
+(INTERVAL), `conversion_failures`, `note`. A failed run raises an error. A run that fails after claiming the target is recorded
+in `_servicenow.sync_runs` with `committed` false and its `error`, best-effort; a run refused before (binding, metadata)
+leaves no row, so callers check the error or the exit status.
 
 Other parameters: `full` (load anew), `max_delete` (§1.3), `reconcile_every` (§1.3). The default overlap is 1 hour; a
 negative overlap is refused.
@@ -76,7 +77,7 @@ negative overlap is refused.
 7. **Cursors:** new extraction cursor = `max(old, least(max(delta.sys_updated_on), server time at scan start))`. It is
    never `now()` of this machine, never lower than before, never NULL after a load. One future-dated record therefore
    cannot stop the mirror. The audit cursor moves separately.
-8. State and a `sync_runs` row (also for failed runs, in a separate transaction after the rollback); COMMIT.
+8. State and a `sync_runs` row (also for runs that fail after the claim, best-effort, in a separate transaction after the rollback); COMMIT.
 
 ### 1.3 Deleted records
 
