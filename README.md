@@ -14,17 +14,21 @@ credentials, a browser sign-in (authorization code) or a JWT, optionally with a 
 
 ## Install
 
-Builds for DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64) are published on DataZoo's
-extension repository. These builds are not signed, so start DuckDB with `duckdb -unsigned`:
+From DuckDB's community extensions, signed, for DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64):
+
+```text
+INSTALL servicenow FROM community;
+LOAD servicenow;
+```
+
+**The newest builds** of `main` are on DataZoo's extension repository. They are not signed, so start DuckDB with
+`duckdb -unsigned`, which turns off the signature check for every extension that process loads; the extension runs with your
+ServiceNow credentials, so install from this address only. In Python: `duckdb.connect(config={'allow_unsigned_extensions': 'true'})`.
 
 ```text
 INSTALL servicenow FROM 'https://get.erpl.io';
 LOAD servicenow;
 ```
-
-`-unsigned` turns off DuckDB's signature check for every extension that process loads, and the extension runs with your
-ServiceNow credentials: install it only from this address. In Python: `duckdb.connect(config={'allow_unsigned_extensions': 'true'})`.
-A signed release in DuckDB's community extensions (`INSTALL servicenow FROM community`, no `-unsigned`) is under review.
 
 To build it yourself, see [Build and test](#build-and-test); then load the file instead:
 `LOAD 'build/release/extension/servicenow/servicenow.duckdb_extension';`
@@ -53,7 +57,7 @@ ORDER BY number;
 
 On by default. When it loads, the extension sends one request to DataZoo's PostHog project (`https://eu.i.posthog.com`)
 with three events: `extension_loaded`, the same under its old name `extension_load`, and `$groupidentify`, which ties them
-to the deployment. They hold the extension's version, the operating system, architecture and platform, whether it runs in
+to the deployment. They hold the extension and DuckDB versions, the operating system, architecture and platform, whether it runs in
 CI or a container, a random id of the process, and a deployment id: a salted SHA-256 hash of the operating system's machine
 id, else of the network card's address, else of the process id. As with any request, PostHog sees the sending IP address.
 They never hold instance addresses, table names, queries or credentials, and nothing is sent later. The fields are those of

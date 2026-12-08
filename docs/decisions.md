@@ -84,7 +84,7 @@ in [architecture.md](architecture.md).
 
 | Decision | Why |
 |---|---|
-| At load, one request to `https://eu.i.posthog.com` with three events (`extension_loaded`, the legacy `extension_load`, `$groupidentify`) in the shared DataZoo schema of the `posthog-telemetry` submodule at `f550a66`: extension version, platform, CI and container flags, a per-process id, a deployment id (a salted SHA-256 of the machine id, else the MAC address, else the process); `duckdb_version` stays `unknown`, as the extension does not set it. Never instance addresses, table names, queries or credentials; nothing is sent later. `DATAZOO_DISABLE_TELEMETRY=1` prevents it; the setting `servicenow_telemetry_enabled` is registered after it. | Usage across DataZoo's extensions; a user must be able to turn it off before anything is sent. |
+| At load, one request to `https://eu.i.posthog.com` with three events (`extension_loaded`, the legacy `extension_load`, `$groupidentify`) in the shared DataZoo schema of the `posthog-telemetry` submodule at `f550a66`: extension and DuckDB versions, platform, CI and container flags, a per-process id, a deployment id (a salted SHA-256 of the machine id, else the MAC address, else the process). Never instance addresses, table names, queries or credentials; nothing is sent later. `DATAZOO_DISABLE_TELEMETRY=1` prevents it; the setting `servicenow_telemetry_enabled` is registered after it. | Usage across DataZoo's extensions; a user must be able to turn it off before anything is sent. |
 
 ## Testing
 

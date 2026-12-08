@@ -34,7 +34,7 @@ sends the filters that cannot lose rows, stages writes until COMMIT, and offers 
 | Writes | `src/ext/sn_write.cpp`, `src/pure/sn_flush.cpp`, `sn_encode.cpp` | Staging, the transaction manager, batching, outcomes and read-back; import-set and IRE routes. See [design/writes.md](design/writes.md). |
 | Mirror | `src/ext/sn_sync.cpp` | `servicenow_sync`: incremental copies into any attached database. See [design/mirror-governed-writes.md](design/mirror-governed-writes.md). |
 | Functions | `src/ext/sn_functions.cpp`, `sn_ping.cpp`, `sn_fields.cpp` | `servicenow_query`, `servicenow_choices`, `servicenow_request`, `servicenow_last_commit`, `servicenow_ping`, `servicenow_describe`; `servicenow_refresh_metadata` and `servicenow_attach_writable` live in `sn_catalog.cpp`, `servicenow_conversion_failures` in `sn_scan.cpp`. |
-| Telemetry | `src/ext/servicenow_extension.cpp`, `posthog-telemetry/` | One event when the extension loads, as the README describes; `DATAZOO_DISABLE_TELEMETRY=1` prevents it. |
+| Telemetry | `src/ext/sn_telemetry.cpp`, `posthog-telemetry/` | The events when the extension loads, as the README describes; `DATAZOO_DISABLE_TELEMETRY=1` prevents them. |
 
 Code under `src/pure` has no DuckDB dependency and is unit-tested with Catch2 (`test/cpp`). Code under `src/ext` uses DuckDB's
 API; it builds against DuckDB 2.0 and 1.5 through the `duckdb-compat` shims.

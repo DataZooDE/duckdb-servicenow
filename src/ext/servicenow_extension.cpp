@@ -11,6 +11,7 @@
 #include "datazoo_banner_duckdb.hpp"
 
 #ifndef EMSCRIPTEN
+#include "sn_telemetry.hpp"
 #include "telemetry.hpp"
 #endif
 
@@ -36,10 +37,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 #ifndef EMSCRIPTEN
 	// Pseudonymous usage telemetry, as in the sibling DataZoo extensions: the events at load below, nothing later.
 	// DATAZOO_DISABLE_TELEMETRY, set before DuckDB starts, prevents them; the setting comes too late for them.
-	PostHogTelemetry::Instance().SetAPIKey("phc_t3wwRLtpyEmLHYaZCSszG0MqVr74J6wnCrj9D41zk2t");
-	PostHogTelemetry::Instance().SetProduct("servicenow", servicenow::ServiceNowVersion(), "oss");
-	PostHogTelemetry::Instance().AssociateGroup("deployment", PostHogTelemetry::GetDistinctId());
-	PostHogTelemetry::Instance().CaptureExtensionLoad("servicenow", servicenow::ServiceNowVersion());
+	servicenow::StartTelemetry(PostHogTelemetry::Instance(), servicenow::ServiceNowVersion(), DuckDB::LibraryVersion());
 	loader.GetDatabaseInstance().config.AddExtensionOption(
 	    "servicenow_telemetry_enabled", "Pseudonymous usage telemetry of the servicenow extension. Its events are sent when it loads, before this "
 	    "setting exists, and none later: set the environment variable DATAZOO_DISABLE_TELEMETRY=1 before starting DuckDB to prevent them.",
