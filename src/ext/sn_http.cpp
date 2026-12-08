@@ -962,6 +962,10 @@ void SeedLogin(const Credentials &creds, const string &access_token, const strin
 	                    std::chrono::steady_clock::now() + std::chrono::seconds(expires_in > 120 ? expires_in - 60 : expires_in / 2)};
 }
 
+bool SnClient::LoginPending() const {
+	return creds.kind == AuthKind::OAUTH_AUTHORIZATION_CODE && ResolveCredentials(context, creds.secret_name).login_id.empty();
+}
+
 string SnClient::AuthorizationHeader(bool force_refresh) {
 	if (creds.kind == AuthKind::BASIC) {
 		return "Basic " + duckdb_httplib_openssl::detail::base64_encode(creds.username + ":" + creds.password);

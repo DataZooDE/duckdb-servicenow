@@ -71,7 +71,7 @@ CALL servicenow_login('me');               -- secret | instance | user | persist
 ```
 
 The refresh token is stored in the secret, so later sessions need no login until it expires or is revoked; then every
-query says `CALL servicenow_login('me')`. The login waits `servicenow_login_timeout` seconds (300) for the browser and
+query says `CALL servicenow_login('me')`. A catalog attached before the first login lists no tables until then. The login waits `servicenow_login_timeout` seconds (300) for the browser and
 stops on Ctrl-C. **Without a browser on this machine** (a server, a notebook), log in in two steps, in the same DuckDB
 process:
 

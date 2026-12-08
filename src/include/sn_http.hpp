@@ -59,6 +59,9 @@ public:
 		return instance;
 	}
 
+	//! An authorization-code secret that nobody has logged in with yet: every request would fail.
+	bool LoginPending() const;
+
 	//! Another client of the same login and settings, for a request in parallel on its own connection.
 	SnClient Sibling() const {
 		return SnClient(context, creds);

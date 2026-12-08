@@ -265,6 +265,9 @@ public:
 		// SHOW TABLES, duckdb_tables() and duckdb_columns() all come here, so one answer must do for all: complete
 		// tables with INCLUDE; otherwise names, and columns only where they are known.
 		SnClient client(context, config.creds);
+		if (client.LoginPending()) {
+			return; // nothing to list yet; a query on one of its tables says how to log in
+		}
 		auto names = Names(context, client);
 		if (!config.include.empty()) {
 			Ensure(context, client, names);

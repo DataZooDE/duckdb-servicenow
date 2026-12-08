@@ -283,6 +283,13 @@ ATTACH '' AS pa (TYPE servicenow, SECRET pa);
 statement ok
 ATTACH '' AS pb (TYPE servicenow, SECRET pb);
 
+# a catalog whose login is still missing lists nothing instead of breaking listings of all catalogs
+# (DuckDB 1.5 runs SHOW TABLES FROM x through every catalog)
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name IN ('pa', 'pb');
+----
+0
+
 statement ok
 SELECT * FROM servicenow_login('pa');
 
