@@ -122,3 +122,19 @@ TEST_CASE("with a count X-Total-Count is the total of the query, not this page",
 	unknown.Advance(5, 100, "aa", "", -1, counted);
 	CHECK_FALSE(unknown.done);
 }
+
+TEST_CASE("with the pagination header suppressed, counted pages continue by keyset until the total has arrived", "[paging]") {
+	// what every table read sees now: a count, never a Link header
+	PageCursor c;
+	CHECK(c.Advance(81, 1000, "zz1", "", 91, true) == PageStep::OK); // capped or hidden: 81 of 91 arrived
+	CHECK_FALSE(c.done);
+	CHECK(c.last_sys_id == "zz1");
+	CHECK(c.Advance(10, 1000, "zz2", "", 10, true) == PageStep::OK); // the rest: done without another request
+	CHECK(c.done);
+
+	PageCursor e;
+	CHECK(e.Advance(5, 1000, "a", "", 6, true) == PageStep::OK);
+	CHECK_FALSE(e.done);
+	CHECK(e.Advance(0, 1000, "", "", 0, true) == PageStep::OK); // the last one was hidden: nothing is left
+	CHECK(e.done);
+}

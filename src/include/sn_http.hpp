@@ -59,6 +59,11 @@ public:
 		return instance;
 	}
 
+	//! Another client of the same login and settings, for a request in parallel on its own connection.
+	SnClient Sibling() const {
+		return SnClient(context, creds);
+	}
+
 	static string UserAgent();
 
 	//! For requests that only improve an error text: no retries, and everything this client does ends within `seconds`.

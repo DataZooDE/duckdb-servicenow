@@ -1063,7 +1063,7 @@ HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &qu
 	for (auto &kv : query) {
 		asked = asked || kv.first == "sysparm_suppress_pagination_header";
 	}
-	if (!asked) {
+	if (!asked && StringUtil::StartsWith(path, "/api/now/table/")) { // the Table API; the Stats API has no such header
 		query.emplace_back("sysparm_suppress_pagination_header", "true");
 	}
 	auto r = client.Get(path, query);

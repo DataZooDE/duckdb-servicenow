@@ -72,3 +72,74 @@ query I
 SELECT metadata() > 0;
 ----
 true
+
+# a refresh of one table (every servicenow_sync run makes one) expires that table and its descendants, not the others
+statement ok
+SELECT count(*) FROM snw.problem;
+
+statement ok
+SELECT count(*) FROM snw.incident;
+
+statement ok
+CALL servicenow_refresh_metadata('sn', 'incident');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM snw.problem;
+
+query I
+SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE (e->>'$.path') = '/api/now/table/sys_dictionary';
+----
+0
+
+statement ok
+SELECT count(*) FROM snw.incident;
+
+query I
+SELECT count(*) > 0 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE (e->>'$.path') = '/api/now/table/sys_dictionary';
+----
+true
+
+# a refresh of a parent reaches its children
+statement ok
+CALL servicenow_refresh_metadata('sn', 'task');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM snw.problem;
+
+query I
+SELECT count(*) > 0 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE (e->>'$.path') = '/api/now/table/sys_dictionary';
+----
+true
+
+# a refresh of all tables through one catalog also renews the other catalog's list of names
+statement ok
+SELECT count(*) FROM (SHOW TABLES FROM snw);
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/synthetic', '{"name": "u_synth_shared_new", "rows": 3}');
+
+statement ok
+CALL servicenow_refresh_metadata('sn');
+
+query I
+SELECT count(*) FROM (SHOW TABLES FROM snw) WHERE name = 'u_synth_shared_new';
+----
+1
+
+# a catalog attached with INCLUDE suggests only tables it would list
+statement ok
+ATTACH '' AS sninc (TYPE servicenow, SECRET sn, INCLUDE ['inc*']);
+
+statement error
+SELECT * FROM sninc.problm;
+----
+<!REGEX>:.*Did you mean "problem".*

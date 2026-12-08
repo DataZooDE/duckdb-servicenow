@@ -399,3 +399,55 @@ query I
 SELECT contains(sent('sc_req_item'), 'u_computer.nameLIKE1');
 ----
 false
+
+# a refresh through one catalog also renews the other catalog's decision, even when the columns did not change
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[]');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/problem", "then_sql": "DELETE FROM t_sys_dictionary_override"}]');
+
+statement ok
+SELECT number FROM sn.problem LIMIT 1;
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+ATTACH '' AS sn2 (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM sn2.sc_req_item WHERE u_computer.display LIKE '%1%';
+
+query I
+SELECT contains(sent('sc_req_item'), 'u_computer.nameLIKE1');
+----
+true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/table/problem", "then_sql": "INSERT INTO t_sys_dictionary_override (sys_id, sys_class_name, name, element, display_override) VALUES (md5(''o2''), ''sys_dictionary_override'', ''cmdb_ci_computer'', ''serial_number'', true)"}]');
+
+statement ok
+SELECT number FROM sn.problem LIMIT 1;
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (SELECT count(*) FROM sn2.sc_req_item WHERE u_computer.display LIKE '%1%') = (SELECT count(*) FILTER (u_computer.display LIKE '%1%') FROM sn2.sc_req_item);
+----
+true
+
+query I
+SELECT contains(sent('sc_req_item'), 'u_computer.nameLIKE1');
+----
+false

@@ -65,9 +65,6 @@ double SlowMs() {
 	}();
 	return ms;
 }
-//! Instances and proxies refuse URLs beyond about 8 KB. A filter or field list past its share (URL-encoded)
-//! is not sent: DuckDB filters locally, or the instance returns all fields. The result is the same.
-constexpr idx_t kMaxQueryBytes = 5000;
 constexpr idx_t kMaxFieldBytes = 2500; // about 150 columns
 
 //! Unparseable wire values of this connection's scans (servicenow_conversion_failures()).

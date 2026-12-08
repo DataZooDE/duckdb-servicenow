@@ -8,6 +8,10 @@ namespace duckdb {
 class ExtensionLoader;
 namespace servicenow {
 
+//! Instances and proxies refuse URLs beyond about 8 KB. A filter or field list past its share (URL-encoded)
+//! is not sent: DuckDB filters locally, or the instance returns all fields. The result is the same.
+constexpr idx_t kMaxQueryBytes = 5000;
+
 unique_ptr<FunctionData> MakeScanBind(ClientContext &context, const Credentials &creds, const TableSchema &schema,
                                       TableCatalogEntry &entry);
 TableFunction ScanFunction();

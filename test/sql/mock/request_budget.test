@@ -160,7 +160,7 @@ FROM used();
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
-# all names: one request, once (a typo hint asks only for the names that start like it)
+# all names: two requests at once, once (a typo hint asks only for the names that start like it)
 query I
 SELECT count(*) > 10 FROM (SHOW TABLES FROM sn);
 ----
@@ -169,9 +169,10 @@ true
 query II
 FROM used();
 ----
-1	sys_db_object
+2	sys_db_object sys_db_object
 
-# a fresh catalog lists all names with one request and reads no columns
+# a fresh catalog lists all names with two requests at once (two halves of the sys_ids: 1.4 s instead of 2.3 s on an
+# instance) and reads no columns
 statement ok
 ATTACH '' AS sn2 (TYPE servicenow, SECRET sn);
 
@@ -186,4 +187,16 @@ true
 query II
 FROM used();
 ----
-1	sys_db_object
+2	sys_db_object sys_db_object
+
+query I
+SELECT string_agg(split_part(e->>'$.args.sysparm_query', '^', 1), ' ' ORDER BY e->>'$.args.sysparm_query')
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e);
+----
+sys_id<8 sys_id>=8
+
+# exactly the names one request lists
+query I
+SELECT (SELECT list(name ORDER BY name) FROM (SHOW TABLES FROM sn2)) = (SELECT list(DISTINCT name ORDER BY name) FROM sn.sys_db_object WHERE name IS NOT NULL);
+----
+true

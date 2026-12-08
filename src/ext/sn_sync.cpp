@@ -5,7 +5,10 @@
 #include "sn_catalog.hpp"
 #include "sn_encode.hpp"
 #include "sn_functions.hpp"
+#include "sn_encoded_query.hpp"
 #include "sn_http.hpp"
+#include "sn_scan.hpp"
+#include "sn_url.hpp"
 #include "sn_secret.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -335,10 +338,23 @@ std::set<string> Strings(const std::vector<std::vector<Value>> &rows);
 
 //! The ids among `ids` that `from` (a ServiceNow table or query) has, 100 at a time: one IN list longer than the share of a URL
 //! a filter may take would not be sent, and the whole table would be read.
-//! `groups`: the ^NQ groups of the query `from` runs; each carries the list, so the chunks are that much smaller.
-std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids, size_t groups = 1) {
+//! `query`: the encoded query `from` runs. Each of its ^NQ groups carries the list, and all must fit the URL share a
+//! pushed filter has: the chunks shrink with it. If not even one id fits, the query result is read once.
+std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids, const string &query = string()) {
 	std::set<string> out;
-	const size_t step = MaxValue<size_t>(1, 100 / MaxValue<size_t>(1, groups));
+	const size_t groups = query.empty() ? 1 : MaxValue<size_t>(1, QueryGroups(query).size());
+	const size_t per_id = UrlEncode("," + string(32, 'f')).size() * groups;
+	const size_t fixed = UrlEncode(query).size() + (UrlEncode("^sys_idIN").size() + 8) * groups + 64; // and ORDERBY, keys
+	if (fixed + per_id > kMaxQueryBytes) {
+		std::set<string> wanted(ids.begin(), ids.end());
+		for (auto &id : Strings(sql.Run("SELECT sys_id FROM " + from))) {
+			if (wanted.count(id)) {
+				out.insert(id);
+			}
+		}
+		return out;
+	}
+	const size_t step = MinValue<size_t>(100, (kMaxQueryBytes - fixed) / per_id);
 	for (size_t i = 0; i < ids.size(); i += step) {
 		vector<string> chunk(ids.begin() + i, ids.begin() + MinValue<size_t>(ids.size(), i + step));
 		for (auto &id : Strings(sql.Run("SELECT sys_id FROM " + from + " WHERE sys_id IN (" + InList(chunk) + ")"))) {
@@ -438,11 +454,7 @@ void FindRemovals(Internal &sql, ClientContext &context, const SyncBind &b, cons
 		                                  " EXCEPT SELECT sys_id FROM _sn_delta)"));
 		if (!candidates.empty()) {
 			vector<string> ids(candidates.begin(), candidates.end());
-			size_t groups = 1;
-			for (size_t at = b.query.find("^NQ"); at != string::npos; at = b.query.find("^NQ", at + 3)) {
-				groups++;
-			}
-			for (auto &still : Present(sql, source, ids, groups)) {
+			for (auto &still : Present(sql, source, ids, b.query)) {
 				candidates.erase(still);
 			}
 		}

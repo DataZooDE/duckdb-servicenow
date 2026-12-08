@@ -30,11 +30,16 @@ public:
 	//! Table names matching INCLUDE (all tables when empty), sorted.
 	vector<string> List(SnClient &client, const vector<string> &include);
 
-	//! Forget the table hierarchy; the next Load reads it again.
-	void Clear();
+	//! Forget the table hierarchy and dictionary rows; the next Load reads them again. With a table: out of date are that
+	//! table and those that extend it, and its own and inherited rows are read again (all rows when `chain` is empty).
+	void Clear(const string &table = string(), const std::vector<string> &chain = {});
 
-	//! Counts Clear() calls: a table built from an older generation is out of date, in every catalog sharing this cache.
+	//! Rises with every Clear(): take it before a Load and keep it with what the Load built.
 	uint64_t Generation();
+
+	//! The Generation() of the latest Clear() of all tables or of a table in `chain`: a table built before it is out of
+	//! date, in every catalog that shares this cache. A refresh of 'task' reaches 'incident', not 'problem' after 'incident'.
+	uint64_t LastClear(const std::vector<string> &chain);
 
 private:
 	struct Level { // one table's own dictionary rows, shared by everything that extends it
@@ -47,6 +52,8 @@ private:
 	std::chrono::steady_clock::time_point hierarchy_since; // its oldest row
 	std::map<string, shared_ptr<const Level>> levels;
 	uint64_t generation = 0; // Clear() while a Load runs: its result is not published
+	uint64_t all_cleared = 0;
+	std::map<string, uint64_t> cleared; // the generation of each table's latest Clear(table)
 };
 
 //! Throws the user-facing error for a page a scan cannot continue from.

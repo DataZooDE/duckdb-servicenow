@@ -319,6 +319,7 @@ public:
 		bool fetch;
 		{
 			lock_guard<mutex> guard(lock);
+			ForgetNamesIfRefreshed();
 			names = known_names; // and what earlier hints and queries brought, without a request
 			for (auto &kv : names_by_first) {
 				names.insert(names.end(), kv.second.begin(), kv.second.end());
@@ -348,7 +349,11 @@ public:
 					client.BeQuick(5);
 					for (auto &row : FetchAll(client, "sys_db_object", string("nameSTARTSWITH") + first, "name")) {
 						auto it = row.find("name");
-						if (it != row.end()) {
+						bool keep = config.include.empty(); // a catalog suggests only what it lists
+						for (auto &p : config.include) {
+							keep = keep || (it != row.end() && MatchGlob(p, it->second));
+						}
+						if (it != row.end() && keep) {
 							starting.push_back(it->second);
 						}
 					}
@@ -435,7 +440,15 @@ public:
 
 	//! Drops the cached columns of one table (or all, empty name). Returns the tables dropped.
 	vector<string> Refresh(const string &name) {
-		meta.Clear();
+		std::vector<string> chain;
+		if (!name.empty()) {
+			lock_guard<mutex> guard(lock);
+			auto it = tables.find(name);
+			if (it != tables.end()) {
+				chain = it->second->sn.chain;
+			}
+		}
+		meta.Clear(name, chain);
 		vector<string> dropped;
 		lock_guard<mutex> guard(lock);
 		version++;
@@ -502,8 +515,19 @@ private:
 	}
 	bool Expired(ClientContext &context, const SnTable &table) {
 		// a refresh through any catalog that shares this metadata makes it old here, too
-		return table.generation != meta.Generation() ||
+		return meta.LastClear(table.sn.chain) > table.generation ||
 		       std::chrono::steady_clock::now() - table.loaded >= std::chrono::seconds(Ttl(context));
+	}
+
+	//! A refresh of all tables through another catalog of this login also makes the names old here. Holds `lock`.
+	void ForgetNamesIfRefreshed() {
+		const auto last = meta.LastClear({});
+		if (last != names_clear) {
+			names_clear = last;
+			names_valid = false;
+			known_names.clear();
+			names_by_first.clear();
+		}
 	}
 
 	//! The names this catalog lists, read with one request and kept as long as other metadata.
@@ -512,6 +536,7 @@ private:
 		uint64_t started;
 		{
 			lock_guard<mutex> guard(lock);
+			ForgetNamesIfRefreshed();
 			started = version;
 			if (names_valid && now - names_loaded < std::chrono::seconds(Ttl(context))) {
 				return known_names;
@@ -588,6 +613,7 @@ private:
 					if (it->second->sn == kv.second.schema) {
 						it->second->loaded = kv.second.since;
 						it->second->generation = generation;
+						it->second->shown_known = false; // the field it shows comes from overrides, not the columns: ask again
 						continue;
 					}
 					Retire(it);
@@ -621,6 +647,7 @@ private:
 	uint64_t version = 0; // raised by Refresh: what was requested before is not published afterwards
 	vector<string> known_names;
 	bool names_valid = false;
+	uint64_t names_clear = 0; // the shared metadata's LastClear({}) the names belong to
 	std::chrono::steady_clock::time_point names_loaded;
 	std::map<char, vector<string>> names_by_first; // names that start with a letter, for typo hints; cleared with the others
 	std::chrono::steady_clock::time_point no_names_before; // after a failed attempt to fetch them for a suggestion
