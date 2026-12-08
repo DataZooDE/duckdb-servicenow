@@ -62,8 +62,8 @@ CREATE SECRET sn_jwt (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE 'acme
   CLIENT_ID '...', CLIENT_SECRET '...', JWT_SUBJECT 'svc.duckdb', JWT_KEY_ID 'duckdb-1', PRIVATE_KEY_PATH '/run/keys/sn.pem');
 ```
 
-- Assertion: header `{"alg":"RS256","typ":"JWT","kid":JWT_KEY_ID}` (no `kid` without `JWT_KEY_ID`: measured, an instance
-  with one certificate in the verifier map accepts that); claims `iss` = `aud` = client id (no other audience is
+- Assertion: header `{"alg":"RS256","typ":"JWT","kid":JWT_KEY_ID}` (no `kid` without `JWT_KEY_ID`: measured in
+  `test/sql/pdi/auth_jwt.test`, an instance with one certificate in the verifier map accepts that); claims `iss` = `aud` = client id (no other audience is
   tried), `sub` = `JWT_SUBJECT`, `iat` = now − 30 s (a local clock a little ahead of the instance's must not make the
   assertion "issued in the future"), `exp` = now + 5 min, `jti` = 128 random bits. A **new assertion for every request**,
   never reused. No `nbf`.

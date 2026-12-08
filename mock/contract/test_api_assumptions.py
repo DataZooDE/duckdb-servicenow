@@ -290,11 +290,9 @@ def test_rate_limit_response(client):
     assert r.status_code == 429 and r.headers["Retry-After"] == "1"
 
 
+# A-17 and A-18 are in test_governed_routes.py, A-22 in test/sql/*/auth_jwt.test
 NOT_TESTABLE = {
     "A-13": "transaction quotas and semaphores need a large table and quota rules on the instance",
-    "A-17": "needs an import-set staging table and a transform map; the route is not implemented yet",
-    "A-18": "needs a registered data source and the CMDB roles; the route is not implemented yet",
-    "A-22": "needs a JWT provider and a verifier map; the provider is not implemented yet",
 }
 
 

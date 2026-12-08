@@ -78,13 +78,13 @@ in [architecture.md](architecture.md).
 | `servicenow_login_browser_command` can only be set with `SET GLOBAL`, must be an absolute path, and never runs with external access off. | It starts a program. |
 | Key and certificate files are read through DuckDB's file system and checked at `CREATE SECRET`; they are never stored in the secret. | DuckDB's file access rules must apply to them. |
 | `oauth_jwt_bearer` requires `CLIENT_SECRET`. | Measured: ServiceNow's JWT grant refuses an assertion without the application's client secret. |
-| `JWT_KEY_ID` is optional; without it the assertion has no `kid`. | Measured: with one certificate in the JWT verifier map, the instance accepts an assertion without a key id. |
+| `JWT_KEY_ID` is optional; without it the assertion has no `kid`. | Measured (`test/sql/pdi/auth_jwt.test`): with one certificate in the JWT verifier map, the instance accepts an assertion without a key id. |
 
 ## Telemetry
 
 | Decision | Why |
 |---|---|
-| One event when the extension loads (the shared DataZoo schema: versions, platform, CI and container flags, a per-process id, a salted hash of the machine id), never instance addresses, table names, queries or credentials. `DATAZOO_DISABLE_TELEMETRY=1` prevents it; `servicenow_telemetry_enabled = false` stops later events. | Usage across DataZoo's extensions; a user must be able to turn it off before anything is sent. |
+| One event, `extension_loaded`, when the extension loads (the shared DataZoo schema of the `posthog-telemetry` submodule at `f550a66`: versions, platform, CI and container flags, a per-process id, a deployment id that is a salted SHA-256 of the machine id or the MAC address), to `https://eu.i.posthog.com`; never instance addresses, table names, queries or credentials. `DATAZOO_DISABLE_TELEMETRY=1` prevents it; the setting `servicenow_telemetry_enabled` is registered after it and affects no event of this extension. | Usage across DataZoo's extensions; a user must be able to turn it off before anything is sent. |
 
 ## Testing
 

@@ -325,9 +325,9 @@ unique_ptr<FunctionData> RequestBindFn(ClientContext &context, TableFunctionBind
 		             catalog + "_write (TYPE servicenow, SECRET " + bind->creds.secret_name + ", READ_ONLY false). The request is sent when the "
 		             "query runs, and ROLLBACK does not undo it");
 	}
-	// a Batch API call carries its own methods: a DELETE in it is a DELETE. Every POST body is looked at, whatever its
-	// path: the instance may route other spellings and versions of the batch path
-	if (m == "POST" && !access.allow_delete && !bind->body.empty()) {
+	// a Batch API call carries its own methods: a DELETE in it is a DELETE. Every body is looked at, whatever its path
+	// and method: the instance may route other spellings, versions and methods to the Batch API
+	if (m != "GET" && m != "DELETE" && !access.allow_delete && !bind->body.empty()) {
 		auto doc = yyjson_read(bind->body.c_str(), bind->body.size(), 0);
 		bool deletes = false;
 		auto list = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "rest_requests") : nullptr;

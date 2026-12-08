@@ -2,9 +2,9 @@
 """Run the README's ```sql blocks as one session, top to bottom, in a stock DuckDB CLI against the mock.
 
 A reader follows the page the same way. Its first block loads the installed extension (`LOAD servicenow;`); here that is
-the build under test. Placeholders (instance, user,
-password) are replaced by the mock's. The nightly part then runs again in a
-new process on the same database file, as it will at the reader's. Usage: CLI=<duckdb> scripts/with_mock.sh python3 scripts/run_readme.py
+the build under test. The instance and user are replaced by the mock's, the password comes from SN_PASSWORD, and
+/srv/mirror/ is a temporary directory. The nightly block then runs again in a new process started in another directory,
+as a scheduler does. Usage: CLI=<duckdb> scripts/with_mock.sh python3 scripts/run_readme.py
 """
 
 import os
@@ -28,13 +28,13 @@ def main() -> int:
         print("FAIL: the README must say how to start DuckDB (-unsigned), and its first SQL must LOAD the extension")
         return 1
     built = f"LOAD '{ROOT / 'build/release/extension/servicenow/servicenow.duckdb_extension'}';"
-    def session(parts: list[str], db: str) -> str:
+    def session(parts: list[str], db: str, cwd: str) -> str:
         # the reader installed it; here it is the build under test
         sql = "\n".join(parts).replace("LOAD servicenow;", built, 1).replace("https://acme.service-now.com", mock)
-        sql = sql.replace("'svc_duckdb'", "'admin'").replace("PASSWORD '...'", "PASSWORD getenv('SN_PASSWORD')")
+        sql = sql.replace("'svc_duckdb'", "'admin'").replace("/srv/mirror/", os.path.dirname(db) + "/")
         sql = re.sub(r"^(LOAD '[^']+';.*)$", r"\1\nSET servicenow_allow_insecure_loopback = true;", sql, count=1, flags=re.M)
         r = subprocess.run([os.environ["CLI"], db, "-no-agent" if os.environ.get("DUCKDB_HAS_AGENT_MODE") else "-batch",
-                            "-unsigned", "-bail"], input=sql, text=True, capture_output=True, cwd=os.path.dirname(db),
+                            "-unsigned", "-bail"], input=sql, text=True, capture_output=True, cwd=cwd,
                            env=os.environ | {"DATAZOO_DISABLE_TELEMETRY": "1", "SN_PASSWORD": "mockpass"}, timeout=180)
         return r.stderr.strip() or f"exit code {r.returncode}" if (
             r.returncode or "Error:" in r.stderr or "exception_type" in r.stderr) else ""
@@ -45,8 +45,10 @@ def main() -> int:
         return 1
     with tempfile.TemporaryDirectory() as tmp:
         db = os.path.join(tmp, "servicenow.duckdb")
-        for name, parts in (("all blocks", blocks), ("the second night", [blocks[0], *nightly])):
-            if err := session(parts, db):
+        elsewhere = os.path.join(tmp, "elsewhere")  # a scheduler starts the second night in another directory
+        os.mkdir(elsewhere)
+        for name, parts, cwd in (("all blocks", blocks, tmp), ("the second night", [blocks[0], *nightly], elsewhere)):
+            if err := session(parts, db, cwd):
                 print(f"FAIL: README.md, {name}\n{err}")
                 return 1
     print(f"README.md: {len(blocks)} SQL blocks ran as one session, and the nightly ones again in a new one "

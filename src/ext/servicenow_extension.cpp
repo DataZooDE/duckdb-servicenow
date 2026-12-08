@@ -34,15 +34,15 @@ static void ServiceNowVersionScalar(DataChunk &args, ExpressionState &state, Vec
 
 static void LoadInternal(ExtensionLoader &loader) {
 #ifndef EMSCRIPTEN
-	// Anonymous usage telemetry, as in the sibling DataZoo extensions. Opt out with
-	// `SET servicenow_telemetry_enabled = false` or DATAZOO_DISABLE_TELEMETRY.
+	// Pseudonymous usage telemetry, as in the sibling DataZoo extensions: the one event below. DATAZOO_DISABLE_TELEMETRY,
+	// set before DuckDB starts, prevents it; the setting comes too late for it and only stops events sent later.
 	PostHogTelemetry::Instance().SetAPIKey("phc_t3wwRLtpyEmLHYaZCSszG0MqVr74J6wnCrj9D41zk2t");
 	PostHogTelemetry::Instance().SetProduct("servicenow", servicenow::ServiceNowVersion(), "oss");
 	PostHogTelemetry::Instance().AssociateGroup("deployment", PostHogTelemetry::GetDistinctId());
 	PostHogTelemetry::Instance().CaptureExtensionLoad("servicenow", servicenow::ServiceNowVersion());
 	loader.GetDatabaseInstance().config.AddExtensionOption(
-	    "servicenow_telemetry_enabled", "Anonymous usage telemetry of the servicenow extension. One event is sent when it loads: set the environment "
-	    "variable DATAZOO_DISABLE_TELEMETRY=1 before starting DuckDB to prevent that one too.",
+	    "servicenow_telemetry_enabled", "Pseudonymous usage telemetry of the servicenow extension. Its only event is sent when it loads, before "
+	    "this setting exists: set the environment variable DATAZOO_DISABLE_TELEMETRY=1 before starting DuckDB to prevent it.",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(true), [](ClientContext &, SetScope, Value &parameter) {
 		    PostHogTelemetry::Instance().SetEnabled(BooleanValue::Get(parameter));
 	    });

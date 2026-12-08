@@ -49,3 +49,14 @@ statement error
 SELECT * FROM servicenow_ping('j_kid');
 ----
 <REGEX>:.*ServiceNow refused the JWT of secret 'j_kid'.*JWT_KEY_ID.*
+
+# without a key id: the instance takes the verifier map's only certificate (A-22)
+statement ok
+CREATE SECRET j_nokid (TYPE servicenow, PROVIDER oauth_jwt_bearer, INSTANCE '${SERVICENOW_PDI_URL}', CLIENT_ID '${SERVICENOW_PDI_JWT_CLIENT_ID}',
+  CLIENT_SECRET '${SERVICENOW_PDI_JWT_CLIENT_SECRET}', JWT_SUBJECT '${SERVICENOW_PDI_USER}',
+  PRIVATE_KEY_PATH '${SERVICENOW_PDI_JWT_KEY}');
+
+query I
+SELECT ok FROM servicenow_ping('j_nokid');
+----
+true

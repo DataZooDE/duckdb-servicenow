@@ -46,13 +46,19 @@ WHERE active AND priority.value IN ('1', '2')
 ORDER BY number;
 ```
 
-Set `SN_PASSWORD` in the environment before you start DuckDB: a password typed into the CLI is saved in `~/.duckdb_history`.
+`getenv` is a function of the DuckDB CLI: set `SN_PASSWORD` before you start it (a password typed into the CLI is saved in
+`~/.duckdb_history`). In Python, read it with `os.environ['SN_PASSWORD']` and put it into the statement, doubling any single quote.
 
-**Telemetry (on by default):** when it loads, the extension sends one event to DataZoo's PostHog project with the extension
-and DuckDB versions, the operating system and architecture, whether it runs in CI or a container, a random id per process,
-and a per-machine id (a salted SHA-256 hash of the operating system's machine id). Never instance addresses, table names,
-queries or credentials. `SET servicenow_telemetry_enabled = false` stops later events; the environment variable
-`DATAZOO_DISABLE_TELEMETRY=1`, set before DuckDB starts, prevents the first one too.
+## Telemetry
+
+On by default. When it loads, the extension sends one event (`extension_loaded`) to DataZoo's PostHog project
+(`https://eu.i.posthog.com`). It holds the extension and DuckDB versions, the operating system and architecture, whether it
+runs in CI or a container, a random id of the process, and a deployment id: a salted SHA-256 hash of the operating system's
+machine id (or, without one, of the network card's address). As with any request, PostHog sees the sending IP address. The
+event never holds instance addresses, table names, queries or credentials, and the extension sends no other event.
+
+To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before DuckDB starts. The setting
+`servicenow_telemetry_enabled` comes too late for that event.
 
 ## Connect
 
@@ -64,8 +70,8 @@ queries or credentials. `SET servicenow_telemetry_enabled = false` stops later e
 | `PROVIDER oauth_jwt_bearer` | `INSTANCE`, `CLIENT_ID`, `CLIENT_SECRET`, `JWT_SUBJECT` (a `user_name`), `PRIVATE_KEY_PATH` (absolute), optional `JWT_KEY_ID` and `OAUTH_SCOPE` |
 | any of them, for mTLS | `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH` (absolute, both or neither; the key must belong to the certificate) |
 
-- **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`). Only `https` is accepted. Check it
-  carefully: the credentials are sent there.
+- **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`). Only `https` is accepted (tests may allow
+  `http` on loopback, see [Settings](#settings)). Check it carefully: the credentials are sent there.
 - **`CREATE SECRET` does not contact the instance** (key and certificate files are checked locally). `servicenow_ping`
   does, with the same request `ATTACH` makes.
 - **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. See
@@ -89,6 +95,8 @@ queries or credentials. `SET servicenow_telemetry_enabled = false` stops later e
 CREATE PERSISTENT SECRET me (TYPE servicenow, PROVIDER oauth_authorization_code, INSTANCE 'acme', CLIENT_ID '...');
 CALL servicenow_login('me');               -- secret | instance | user | persisted | stored_in | url
 ```
+
+Persistent, so the sign-in outlives the session (with the caveat above); with `CREATE SECRET` you sign in once per session.
 
 `user` is who you are signed in as, `stored_in` where the refresh token was saved (`memory` for a temporary secret). The refresh
 token stays in the secret, so later sessions need no login until it expires or is revoked; then every query says
@@ -297,15 +305,17 @@ SELECT op, sys_id, status, verification, error_message FROM servicenow_last_comm
   read-only columns, `RETURNING`, `MERGE` and `ON CONFLICT`. A `WRITE_ROUTES` route other than `'table'`, `'import_set'` or
   `'ire'` is an `ATTACH` error; import-set routes take only `INSERT`, IRE routes refuse `DELETE`.
 
-**Many records at once** come from a local table. Each `UPDATE` is one transaction, so keep it below
-`servicenow_max_write_rows`; split a larger change by a key, for example a range of numbers per statement:
+**Many records at once** come from a local table. Without `BEGIN`, each statement is one transaction, so keep it below
+`servicenow_max_write_rows`; split a larger change by a key, a range of numbers per statement. The range is sent to the
+instance; the join itself is not, so without it every incident is read:
 
 ```sql
 CREATE TABLE new_urgency AS SELECT * FROM (VALUES ('INC0010001', '3'), ('INC0010002', '3')) t(number, urgency);
 
 UPDATE snw.incident SET urgency = {'value': n.urgency}
 FROM new_urgency n
-WHERE incident.number = n.number;
+WHERE incident.number = n.number
+  AND incident.number BETWEEN 'INC0010001' AND 'INC0010002';
 
 SELECT status, count(*) FROM servicenow_last_commit() GROUP BY ALL;
 ```
@@ -351,27 +361,37 @@ SELECT transform_status, target_sys_id, ire_result->>'$.operation' FROM servicen
 
 `servicenow_sync` keeps a copy of a table in any attached DuckDB database and brings it up to date on every run: changed
 records, new fields and deleted records. Use a database file or DuckLake, so the copy outlives the session. A nightly job
-is a script that a fresh process runs with `duckdb -unsigned -bail`, so it stops at the first error; it loads the extension,
-creates the secret and attaches the instance as in [First query](#first-query), then:
+is a script: the lines of [First query](#first-query) up to the `ATTACH`, then:
 
 ```sql
 -- every night, also the first time
-ATTACH 'mirror.duckdb' AS lake;
+ATTACH '/srv/mirror/mirror.duckdb' AS lake;
 CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident', query := 'active=true',
                      fields := ['number', 'short_description', 'state', 'assigned_to']);
 SELECT mode, inserted, updated, deleted, deletes_by, note FROM lake._servicenow.sync_runs ORDER BY started DESC LIMIT 1;
 ```
 
+Save it as `/srv/mirror/nightly.sql` and schedule it, for example with cron:
+
+```text
+0 2 * * *  . /srv/mirror/env && duckdb -unsigned -bail -f /srv/mirror/nightly.sql
+```
+
+`/srv/mirror/env` exports `SN_PASSWORD` (mode 600, or use your scheduler's secret store; never the script). Use absolute
+paths: cron starts in the home directory. `-bail` stops at the first error, and a failed run exits non-zero.
+
 For DuckLake, attach it instead of the file:
 
 ```text
 INSTALL ducklake; LOAD ducklake;
-ATTACH 'ducklake:mirror.ducklake' AS lake (DATA_PATH 'mirror_data/');
+ATTACH 'ducklake:/srv/mirror/mirror.ducklake' AS lake (DATA_PATH '/srv/mirror/data/');
 ```
 
 The call returns one row: `run_id`, `target`, `mode` (`full` or `incremental`), `rows_read`, `inserted`, `updated`,
 `unchanged`, `left_query`, `deleted`, `restored`, `deletes_by`, `watermark`, `duration`, `conversion_failures`, `note`. A run
-that fails raises an error and leaves the mirror as it was; `_servicenow.sync_runs` keeps failed runs too.
+that fails raises an error and leaves the mirror as it was. Failures after the run has claimed the target are also recorded
+in `_servicenow.sync_runs` (`committed` false, with `error`); a run refused before that (another binding, a metadata error)
+leaves no row, so check the exit status.
 
 - **The first run loads everything; later runs read what changed** since the last one (`sys_updated_on`, minus an overlap of
   one hour by default, `overlap := INTERVAL ...`), and replace those records by `sys_id`. A run is one transaction on the target
@@ -390,8 +410,9 @@ that fails raises an error and leaves the mirror as it was; `_servicenow.sync_ru
   `active=true`) are removed. `deletes := 'audit' | 'reconcile' | 'none'` choose explicitly. Even with a readable audit,
   `auto` compares every 7 days, because the audit misses some deletes (tables without delete audit, cleanup jobs);
   `reconcile_every := INTERVAL 1 DAY` changes that, `reconcile_every := NULL` turns it off.
-- **Schema changes:** a field added in ServiceNow becomes a column, filled for every record in that run; a changed type stops the
-  run (`full := true` loads anew); a field that is gone keeps its column.
+- **Schema changes:** without `fields`, a field added in ServiceNow becomes a column, filled for every record in that run.
+  With `fields`, only those are mirrored; another list needs `full := true`, which loads the mirror anew. A changed type stops
+  the run (`full := true` loads anew); a field that is gone keeps its column.
 - **State** is kept in the target database: `_servicenow.sync_state` and `_servicenow.sync_runs` (also failed runs).
 
 Build reports and your own tables on the mirror with plain SQL: it is a local table.
@@ -444,8 +465,9 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 - Requests are sent when the query runs, not at `COMMIT`, and `ROLLBACK` does not undo them. They are not limited by
   `servicenow_max_write_rows` or `servicenow_max_delete_rows` and do not appear in `servicenow_last_commit()`. `EXPLAIN` sends
   nothing.
-- A request is repeated only after a 429, which the instance refused before doing anything. One that failed on the way, or that
-  the instance answered with 401, is not repeated if it could change something: check before you send it again. Each mention of
+- Methods other than `GET` are repeated only after a 429, which the instance refused before doing anything; one that failed on
+  the way is not repeated: check before you send it again. A `GET` is also repeated after a dropped connection or a 502, 503
+  or 504, and with OAuth after a 401 with a new token: use `GET` only for endpoints that are safe to repeat. Each mention of
   the call in a query is a call of its own.
 
 ## Large tables
@@ -480,10 +502,10 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 | `servicenow_aggregate_pushdown` | `false` | Let the instance answer `count(*)`, `sum`, `min`, `max` in plain SQL; it also counts records hidden from you. |
 | `servicenow_check_reference_values` | `true` | Refuse `ref.value = '<text with a space>'`. |
 | `servicenow_max_streams` | `2` | Requests at a time when a large table is read (1 to 32). |
-| `servicenow_partition_threshold` | `NULL` | Use several streams only above this many remaining rows; `NULL`: when about four seconds of reading remain. |
+| `servicenow_partition_threshold` | `NULL` | Use several streams only above this many remaining rows; `NULL`: when more than three pages and about four seconds of reading remain; `0`: whenever rows remain. |
 | `servicenow_page_size` | `NULL` | Rows per page; `NULL`: 200 to 10,000, the fewer columns the more. |
 | `servicenow_max_retries` | `5` | Repeats of a read after 429, 502, 503, 504 or a dropped connection, and of a write after 429. |
-| `servicenow_metadata_ttl` | `3600` | Seconds before a table's columns are read again. |
+| `servicenow_metadata_ttl` | `3600` | Seconds before a table's columns are read again (`0`: for every statement). |
 | `servicenow_batch_size` | `50` | Changes per Batch API call at `COMMIT` (1 to 100). |
 | `servicenow_max_write_rows` | `10000` | Changes per transaction. |
 | `servicenow_max_delete_rows` | `1000` | Deletes per transaction. |
@@ -491,7 +513,7 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 | `servicenow_ca_cert_file` | | CA bundle for TLS (default: `SSL_CERT_FILE`, else the system store). |
 | `servicenow_login_timeout` | `300` | Seconds `servicenow_login` waits for the browser. |
 | `servicenow_login_browser_command` | | A program that opens the login URL (absolute path, `SET GLOBAL` only). |
-| `servicenow_telemetry_enabled` | `true` | Usage telemetry (see [First query](#first-query)). |
+| `servicenow_telemetry_enabled` | `true` | Later telemetry events; there are none (see [Telemetry](#telemetry)). |
 | `servicenow_allow_insecure_loopback` | `false` | For tests only: allow `http://` on `127.0.0.1` or `localhost`. |
 
 The full descriptions: `SELECT name, value, description FROM duckdb_settings() WHERE name LIKE 'servicenow%';`
@@ -501,14 +523,14 @@ The full descriptions: `SELECT name, value, description FROM duckdb_settings() W
 | Function | Returns |
 |---|---|
 | `servicenow_ping(secret)` | whether the login works: `instance`, `http_status`, `ok`, `latency_ms` |
-| `servicenow_describe(catalog, table)` | the table's fields with their ServiceNow types, references and labels |
+| `servicenow_describe(catalog, table)` | the table's fields: `column_name`, `label`, `internal_type`, `reference`, `defined_on`, `duckdb_type`, `max_length`, `read_only`, `mandatory`, `has_choices`, `display` |
 | `servicenow_refresh_metadata(catalog [, table])` | reads the columns again: `table_name`, `was_cached` |
 | `servicenow_query(catalog, table, encoded_query)` | the records of an encoded query |
 | `servicenow_aggregate(catalog, table, ...)` | counts and sums computed by the instance |
 | `servicenow_choices(catalog, table, field)` | a dropdown's entries |
 | `servicenow_request(catalog, method, path, ...)` | one REST call: `http_status`, `headers`, `body` |
-| `servicenow_last_commit()` | the outcome of each change of the last `COMMIT` |
-| `servicenow_conversion_failures()` | values that did not parse in this connection |
+| `servicenow_last_commit()` | one row per change of the last `COMMIT`: `seq`, `instance`, `table_name`, `op`, `route`, `sys_id`, `status`, `verification`, `http_status`, `error_message`, `error_detail`, `transform_status`, `ire_result`, `target_table`, `target_sys_id` |
+| `servicenow_conversion_failures()` | values that did not parse in this connection: `table_name`, `column_name`, `sys_id`, `value`, `duckdb_type` |
 | `servicenow_sync(catalog, table, target := ...)` | brings a mirror up to date (one row per run) |
 | `servicenow_login(secret, ...)` | signs in with a browser (`oauth_authorization_code`) |
 | `servicenow_attach_writable(catalog)` | whether the catalog was attached with `READ_ONLY false` |

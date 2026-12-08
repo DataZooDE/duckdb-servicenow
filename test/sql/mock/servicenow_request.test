@@ -221,6 +221,13 @@ SELECT * FROM servicenow_request('snw', 'POST', '/api/now/v2/batch',
 ----
 does not allow deletes, also not inside a Batch API call
 
+# and in a PUT or PATCH body
+statement error
+SELECT * FROM servicenow_request('snw', 'PUT', '/api/now/v2/batch',
+  body := '{"batch_request_id": "1", "rest_requests": [{"id": "1", "method": "DELETE", "url": "/api/now/table/incident/0123456789abcdef0123456789abcdef"}]}');
+----
+does not allow deletes, also not inside a Batch API call
+
 statement ok
 ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
 
