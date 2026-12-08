@@ -21,10 +21,14 @@
 #include "duckdb_compat.hpp"
 
 #include <atomic>
+#include "yyjson.hpp"
+
 #include <chrono>
 #include <condition_variable>
 #include <random>
 #include <thread>
+
+using namespace duckdb_yyjson; // NOLINT
 
 namespace duckdb {
 namespace servicenow {
@@ -302,6 +306,21 @@ struct Removals {
 	}
 };
 
+std::set<string> Strings(const std::vector<std::vector<Value>> &rows);
+
+//! The ids among `ids` that `from` (a ServiceNow table or query) has, 100 at a time: one IN list longer than the share of a URL
+//! a filter may take would not be sent, and the whole table would be read.
+std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids) {
+	std::set<string> out;
+	for (size_t i = 0; i < ids.size(); i += 100) {
+		vector<string> chunk(ids.begin() + i, ids.begin() + MinValue<size_t>(ids.size(), i + 100));
+		for (auto &id : Strings(sql.Run("SELECT sys_id FROM " + from + " WHERE sys_id IN (" + InList(chunk) + ")"))) {
+			out.insert(id);
+		}
+	}
+	return out;
+}
+
 std::set<string> Strings(const std::vector<std::vector<Value>> &rows) {
 	std::set<string> out;
 	for (auto &r : rows) {
@@ -318,20 +337,59 @@ bool ReadAudit(Internal &sql, const string &catalog, const Value &from, string &
 		return false;
 	}
 	try {
-		auto probe = sql.Run("SELECT http_status, map_extract(headers, 'x-total-count')[1] FROM servicenow_request(" + Literal(catalog) +
-		                     ", 'GET', '/api/now/table/sys_audit_delete', params := MAP {'sysparm_query': " +
-		                     Literal("sys_created_on>=" + from_text) + ", 'sysparm_limit': '1', 'sysparm_fields': 'sys_id'})");
-		const auto status = probe.empty() || probe[0][0].IsNull() ? 0 : probe[0][0].GetValue<int32_t>();
-		const string count = probe.empty() || probe[0][1].IsNull() ? string() : probe[0][1].ToString();
+		// one counted request: the deletes since `from` and their total, hidden ones included. All of them fit one page
+		// almost always (the window is a run plus the overlap); otherwise the catalog reads them page by page.
+		auto answer = sql.Run("SELECT http_status, map_extract(headers, 'x-total-count')[1], body::VARCHAR FROM servicenow_request(" +
+		                      Literal(catalog) + ", 'GET', '/api/now/table/sys_audit_delete', params := MAP {'sysparm_query': " +
+		                      Literal("sys_created_on>=" + from_text + "^ORDERBYsys_id") +
+		                      ", 'sysparm_limit': '1000', 'sysparm_fields': 'documentkey,sys_created_on', 'sysparm_no_count': 'false'})");
+		const auto status = answer.empty() || answer[0][0].IsNull() ? 0 : answer[0][0].GetValue<int32_t>();
+		const string count = answer.empty() || answer[0][1].IsNull() ? string() : answer[0][1].ToString();
 		const bool numeric = !count.empty() && count.find_first_not_of("0123456789") == string::npos && count.size() < 18;
 		if (status != 200 || !numeric) {
 			why = "the request for sys_audit_delete was answered " + std::to_string(status);
 			return false;
 		}
-		sql.Run("CREATE OR REPLACE TEMP TABLE _sn_audit AS SELECT documentkey AS sys_id, sys_created_on FROM " + Quote(catalog) +
-		        ".main.sys_audit_delete WHERE sys_created_on >= " + from.ToSQLString());
+		const auto total = std::stoll(count);
+		vector<std::pair<string, string>> rows; // documentkey, sys_created_on
+		bool complete = false;
+		if (total <= 1000 && !answer[0][2].IsNull()) {
+			const auto body = answer[0][2].ToString();
+			auto doc = yyjson_read(body.data(), body.size(), 0);
+			auto result = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "result") : nullptr;
+			if (result && yyjson_is_arr(result)) {
+				complete = true;
+				size_t i, n;
+				yyjson_val *row;
+				yyjson_arr_foreach(result, i, n, row) {
+					auto key = yyjson_obj_get(row, "documentkey"), at = yyjson_obj_get(row, "sys_created_on");
+					if (!key || !at || !yyjson_is_str(key) || !yyjson_is_str(at)) {
+						complete = false;
+						break;
+					}
+					rows.emplace_back(yyjson_get_str(key), yyjson_get_str(at));
+				}
+			}
+			if (doc) {
+				yyjson_doc_free(doc);
+			}
+		}
+		if (complete) {
+			sql.Run("CREATE OR REPLACE TEMP TABLE _sn_audit (sys_id VARCHAR, sys_created_on TIMESTAMPTZ)");
+			for (size_t i = 0; i < rows.size(); i += 200) {
+				string values;
+				for (size_t j = i; j < MinValue<size_t>(rows.size(), i + 200); j++) {
+					values += (values.empty() ? "" : ", ") + string("(") + Literal(rows[j].first) + ", " +
+					          Literal(rows[j].second + "+00") + "::TIMESTAMPTZ)";
+				}
+				sql.Run("INSERT INTO _sn_audit VALUES " + values);
+			}
+		} else {
+			sql.Run("CREATE OR REPLACE TEMP TABLE _sn_audit AS SELECT documentkey AS sys_id, sys_created_on FROM " + Quote(catalog) +
+			        ".main.sys_audit_delete WHERE sys_created_on >= " + from.ToSQLString());
+		}
 		const auto visible = sql.One("SELECT count(*) FROM _sn_audit").GetValue<int64_t>();
-		if (visible < std::stoll(count)) {
+		if (visible < total) {
 			why = "sys_audit_delete is hidden (" + count + " deleted records counted, " + std::to_string(visible) + " visible)";
 			return false;
 		}
@@ -353,7 +411,7 @@ void FindRemovals(Internal &sql, ClientContext &context, const SyncBind &b, cons
 		                                  " EXCEPT SELECT sys_id FROM _sn_delta)"));
 		if (!candidates.empty()) {
 			vector<string> ids(candidates.begin(), candidates.end());
-			for (auto &still : Strings(sql.Run("SELECT sys_id FROM " + source + " WHERE sys_id IN (" + InList(ids) + ")"))) {
+			for (auto &still : Present(sql, source, ids)) {
 				candidates.erase(still);
 			}
 		}
@@ -384,7 +442,7 @@ void FindRemovals(Internal &sql, ClientContext &context, const SyncBind &b, cons
 			                                  "SELECT sys_id FROM _sn_delta)"));
 			if (!candidates.empty()) {
 				vector<string> ids(candidates.begin(), candidates.end());
-				for (auto &back : Strings(sql.Run("SELECT sys_id FROM " + source_table + " WHERE sys_id IN (" + InList(ids) + ")"))) {
+				for (auto &back : Present(sql, source_table, ids)) {
 					candidates.erase(back);
 				}
 			}

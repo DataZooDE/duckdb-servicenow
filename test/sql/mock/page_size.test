@@ -44,7 +44,7 @@ SELECT count(*) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-10000 10000 10000
+10000 10000
 
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
@@ -57,7 +57,7 @@ SELECT count(u_name) + count(u_value) + count(u_flag) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-5000 5000 5000 5000
+5000 5000 5000
 
 statement ok
 SET servicenow_page_size = 6000;
@@ -73,7 +73,7 @@ SELECT count(*) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-6000 6000 6000
+6000 6000
 
 statement ok
 RESET servicenow_page_size;
@@ -93,7 +93,7 @@ SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-10000 5000 2500 2500 2500 2500 2500 2500
+10000 5000 2500 2500 2500 2500 2500
 
 # a gateway that gives up on it
 statement ok
@@ -110,7 +110,7 @@ SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-10000 10000 5000 5000 2500 2500 2500 2500 2500 2500
+10000 10000 5000 5000 2500 2500 2500 2500 2500
 
 # in the middle of a scan: the rows so far are not read again
 statement ok
@@ -127,7 +127,7 @@ SELECT count(*), count(DISTINCT sys_id) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-10000 10000 10000 5000 5000
+10000 10000 10000 5000
 
 # it never works: give up with advice, after a few tries
 statement ok
@@ -173,7 +173,7 @@ SELECT count(*) FROM sn.u_synth_p;
 query I
 SELECT limits('u_synth_p');
 ----
-10000 10000 10000 10000
+10000 10000 10000
 
 # a wide table: all its fields are named, none is requested that was not asked for
 statement ok

@@ -35,6 +35,7 @@
 #include "yyjson.hpp"
 
 #include <random>
+#include <map>
 #include <set>
 #include <unordered_map>
 
@@ -129,6 +130,7 @@ struct WriteSinkState : public GlobalSinkState {
 	size_t bytes = 0;
 	std::set<string> seen;
 	std::unordered_map<string, string> resolved; // column + display text -> value, per statement
+	std::map<string, vector<Choice>> choices; // per column: one fetch however many labels
 	bool data_source_checked = false;
 	idx_t count = 0;
 	bool returned = false;
@@ -364,7 +366,14 @@ private:
 		if (c.kind == SnKind::CHOICE) {
 			std::set<string> values;
 			vector<string> labels;
-			auto list = NearestChoices(context, target->creds, target->catalog, target->schema.name, target->schema.chain, c.name);
+			auto cached = state.choices.find(c.name);
+			if (cached == state.choices.end()) {
+				cached = state.choices
+				             .emplace(c.name, NearestChoices(context, target->creds, target->catalog, target->schema.name,
+				                                             target->schema.chain, c.name))
+				             .first;
+			}
+			auto list = cached->second;
 			std::stable_sort(list.begin(), list.end(), [](const Choice &a, const Choice &b) { // as a form lists them
 				if (a.sequence.IsNull() != b.sequence.IsNull()) {
 					return b.sequence.IsNull();
@@ -739,17 +748,55 @@ string FlushStaged(ClientContext &context, SnTransaction &tx) {
 			flush.Lost(batch, Cause(e));
 		}
 	}
-	// an INSERT or DELETE whose answer was lost: its sys_id tells whether it happened
+	// an INSERT or DELETE whose answer was lost: its sys_id tells whether it happened. Up to 100 per table in one request;
+	// a record that is missing from the answer is what a 404 for it was (gone, or hidden from this user)
+	std::map<string, vector<idx_t>> unsettled;
 	for (auto i : flush.Unsettled()) {
-		auto &c = flush.Changes()[i];
-		try {
-			SnClient quick(context, tx.creds);
-			quick.BeQuick(10);
-			auto r = quick.SendRaw("GET", TablePath(c.table) + "/" + c.sys_id, {{"sysparm_fields", "sys_id"}}, "", "");
-			if (r.status == 200 || r.status == 404) {
-				flush.ReadBack(i, r.status == 200);
+		unsettled[flush.Changes()[i].table].push_back(i);
+	}
+	for (auto &group : unsettled) {
+		for (size_t from = 0; from < group.second.size(); from += 100) {
+			vector<idx_t> chunk(group.second.begin() + from, group.second.begin() + MinValue<size_t>(group.second.size(), from + 100));
+			string ids;
+			for (auto i : chunk) {
+				ids += (ids.empty() ? "" : ",") + flush.Changes()[i].sys_id;
 			}
-		} catch (std::exception &) { // stays unknown
+			try {
+				SnClient quick(context, tx.creds);
+				quick.BeQuick(10);
+				auto r = quick.SendRaw("GET", TablePath(group.first),
+				                       {{"sysparm_query", "sys_idIN" + ids}, {"sysparm_fields", "sys_id"}, {"sysparm_limit", "100"},
+				                        {"sysparm_no_count", "true"}},
+				                       "", "");
+				if (r.status != 200) {
+					continue; // stays unknown
+				}
+				using namespace duckdb_yyjson; // NOLINT
+				std::set<string> present;
+				auto doc = yyjson_read(r.body.data(), r.body.size(), 0);
+				auto result = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "result") : nullptr;
+				const bool readable = result && yyjson_is_arr(result);
+				if (readable) {
+					size_t k, n;
+					yyjson_val *row;
+					yyjson_arr_foreach(result, k, n, row) {
+						auto id = yyjson_obj_get(row, "sys_id");
+						if (id && yyjson_is_str(id)) {
+							present.insert(yyjson_get_str(id));
+						}
+					}
+				}
+				if (doc) {
+					yyjson_doc_free(doc);
+				}
+				if (!readable) {
+					continue;
+				}
+				for (auto i : chunk) {
+					flush.ReadBack(i, present.count(flush.Changes()[i].sys_id) > 0);
+				}
+			} catch (std::exception &) { // stays unknown
+			}
 		}
 	}
 	{

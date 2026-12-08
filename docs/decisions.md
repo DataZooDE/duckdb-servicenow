@@ -8,7 +8,9 @@ in [architecture.md](architecture.md).
 
 | Decision | Why |
 |---|---|
-| A page shorter than requested does not end a scan; only a page without a `rel="next"` link (or an empty page without one) does. `sysparm_offset` is used only to step over pages whose rows are all hidden. | Instances may cap `sysparm_limit`, and row-level ACLs hide records after the limit is applied. Ending on a short page loses rows silently. |
+| A page shorter than requested does not end a scan. Every page asks for the total of what is left (`X-Total-Count`, hidden records included); the scan ends when a page brings all of it, otherwise on a page without a `rel="next"` link. `sysparm_offset` is used only to step over pages whose rows are all hidden (those pages are read without a count). | Instances may cap `sysparm_limit`, and row-level ACLs hide records after the limit is applied: ending on a short page loses rows silently. The count costs 0 to 30 ms on an instance, the one more request it saves about 0.2 s (measured on 160,000 rows). |
+| Display values are asked for only where a query reads a `.display` member; `count(x)` and `x IS [NOT] NULL` on a reference or choice read `x.value` instead of the whole struct, and the page size counts only the fields whose display is read. | A display value costs about twice a value on the instance and halves the page. The struct is NULL exactly when its value is empty, so the answers do not change. |
+| Catalogs of one login in one process share table metadata (a reading and a writing ATTACH load each table once); `servicenow_refresh_metadata` reloads it for all of them. | Loading a table's metadata costs two requests; the same principal sees the same tables and fields. |
 | Keyset paging on `sys_id`, never offset paging. | Offsets skip or repeat rows when records change during a scan, and get slower the further they go. |
 | A filter is pushed into the encoded query only if the instance gives exactly DuckDB's answer for it; otherwise DuckDB filters locally (exact-or-refuse). | A pushed filter that matches differently (case, empty values, time zones, choice labels) returns wrong rows without an error. Each operator and type was measured. |
 | `NULL` and any value containing `javascript:` is never sent as a literal. | The instance interprets both: one loses rows, the other runs script from a SQL string. |
@@ -40,7 +42,7 @@ in [architecture.md](architecture.md).
 |---|---|
 | `INSERT`, `UPDATE` and `DELETE` are staged in the transaction and sent at COMMIT through the Batch API. | A ServiceNow write cannot be rolled back; sending at COMMIT keeps `ROLLBACK` meaningful and needs few requests. |
 | Only the columns a statement names are sent; an explicit NULL clears a field. | Sending every column would overwrite the instance's defaults and business rules. |
-| Each change gets an outcome in `servicenow_last_commit()`: `applied`, `rejected`, `skipped` or `unknown`. A batch whose answer was lost is `unknown`, never "not sent"; unknown inserts and deletes are read back by `sys_id`. | A re-run must not duplicate records, and the user must be able to see what happened. |
+| Each change gets an outcome in `servicenow_last_commit()`: `applied`, `rejected`, `skipped` or `unknown`. A batch whose answer was lost is `unknown`, never "not sent"; unknown inserts and deletes are read back by `sys_id`, 100 per request. | A re-run must not duplicate records, and the user must be able to see what happened. |
 | A value the instance stores differently from what was sent is reported in the `verification` column; `servicenow_strict_writes` makes COMMIT fail on it. | Business rules and field lengths change values; failing every such COMMIT would block normal work. |
 | `DELETE` without `WHERE` is refused (the filter must restrict the DELETE itself); more than `servicenow_max_write_rows` (10,000) changes per transaction are refused. | A mistake in one statement must not empty a table on the instance. |
 | `MERGE` and `ON CONFLICT` are refused; an `UPDATE` of a list column does not become delete-and-insert. | DuckDB would otherwise turn them into deletes and inserts of whole records. |
@@ -58,6 +60,7 @@ in [architecture.md](architecture.md).
 | A run is one transaction on the target and commits on its own, so it is refused inside `BEGIN ... COMMIT`; a target is claimed first, and a second run on it is refused. | The state and the data must change together, and two runs must not interleave. |
 | A target is bound to one instance, principal, table, query and field list; a table that is not a mirror is never taken over or dropped. | Mixing instances or users would mix data with different visibility. |
 | On DuckLake a run is two snapshots: the claim, then all changes. A failed run leaves the mirror unchanged. | The claim must be visible to other processes before the long run starts. |
+| The deletes since the last run come in one counted request to `sys_audit_delete`; ids are checked against the instance 100 at a time. | A run with nothing changed needs 5 requests instead of 9; one long `IN` list would not fit the URL, and the whole table would be read. |
 
 ## Logins
 

@@ -20,6 +20,14 @@ auto Children(const E &e, long) -> decltype((e.children)) {
 	return e.children;
 }
 template <class E>
+auto MutableChildren(E &e, int) -> decltype((e.GetChildrenMutable())) {
+	return e.GetChildrenMutable();
+}
+template <class E>
+auto MutableChildren(E &e, long) -> decltype((e.children)) {
+	return e.children;
+}
+template <class E>
 auto BindingOf(const E &e, int) -> decltype((e.Binding())) {
 	return e.Binding();
 }

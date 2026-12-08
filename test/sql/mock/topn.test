@@ -45,7 +45,7 @@ CREATE MACRO log(tbl) AS (SELECT coalesce(string_agg((e->>'$.args.sysparm_query'
 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
 WHERE e->>'$.path' = '/api/now/table/' || tbl);
 
-# the ten newest: one request for the bound, one for the records, one that proves the end
+# the ten newest: one request for the bound, one for the records (its count proves the end)
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
@@ -57,7 +57,7 @@ true
 query I
 SELECT regexp_replace(log('u_synth_big'), 'sys_id>[0-9a-f]+', 'sys_id>ID');
 ----
-u_tsISNOTEMPTY^ORDERBYDESCu_ts 100 | u_ts>=2025-01-02 14:52:10^ORDERBYsys_id 6666 | u_ts>=2025-01-02 14:52:10^sys_id>ID^ORDERBYsys_id 6666
+u_tsISNOTEMPTY^ORDERBYDESCu_ts 100 | u_ts>=2025-01-02 14:52:10^ORDERBYsys_id 6666
 
 # the oldest, with an offset, an expression and a filter the instance applies exactly
 statement ok

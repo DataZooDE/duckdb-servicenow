@@ -127,6 +127,7 @@ struct Stream {
 	unique_ptr<SnClient> client;
 	KeyRange range;
 	PageCursor cursor;
+	bool uncounted = false; // after a page whose rows were all hidden: a total says nothing about the next page
 	ResultDoc page;
 	idx_t pos = 0;
 	idx_t slow_pages = 0; // in a row
@@ -201,7 +202,9 @@ void FetchPage(const ScanBind &bind, ScanState &state, Stream &stream, idx_t lim
 	                                                : state.mode == DisplayMode::DISPLAY ? "true"
 	                                                                                     : "false"},
 	                      {"sysparm_exclude_reference_link", "true"},
-	                      {"sysparm_no_count", "true"}}; // the Link header stays: it tells whether a short page is the end
+	                      // the total of what is left (hidden rows included) ends a scan without one more request; it costs
+	                      // 0 to 30 ms on an instance, the extra request about 0.2 s (measured)
+	                      {"sysparm_no_count", stream.uncounted ? "true" : "false"}};
 	if (state.fields.size() <= kMaxFieldBytes) {
 		params.emplace_back("sysparm_fields", state.fields);
 	}
@@ -247,9 +250,15 @@ void FetchPage(const ScanBind &bind, ScanState &state, Stream &stream, idx_t lim
 	if (!rows.empty() && !IsSafeKey(previous)) { // it goes into the next query
 		throw IOException("ServiceNow table " + bind.schema.name + " has a record whose sys_id cannot be used in a query");
 	}
+	const bool counted = !stream.uncounted;
 	CheckStep(stream.cursor.Advance(rows.size(), limit, rows.empty() ? string() : SysId(rows.back()), r.Header("link"),
-	                                ParseCount(r.Header("x-total-count"))),
+	                                ParseCount(r.Header("x-total-count")), counted),
 	          bind.schema.name);
+	if (counted && rows.empty() && !stream.cursor.done) {
+		stream.uncounted = true; // the next request steps over hidden rows the way it did before counts
+	} else if (!rows.empty()) {
+		stream.uncounted = false;
+	}
 }
 
 //! After a page of a range with a lot more to read: cuts off work for other streams (or for itself, later).
@@ -408,6 +417,7 @@ unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFun
 	bool has_sys_id = false;
 	bool any_raw = false;     // a column that needs the wire value
 	bool any_display = false; // a struct whose display member is read
+	idx_t displayed = 0;      // structs whose display member is read: each costs a display cell
 	for (auto &index : input.column_indexes) {
 		auto id = index.GetPrimaryIndex();
 		if (id >= bind.schema.columns.size()) { // row id
@@ -430,13 +440,10 @@ unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFun
 		}
 		any_raw = any_raw || value;
 		any_display = any_display || display;
+		displayed += display;
 	}
 	if (!has_sys_id) {
 		state->fields += string(state->fields.empty() ? "" : ",") + "sys_id";
-	}
-	idx_t displayed = 0;
-	for (auto i : state->cols) {
-		displayed += any_display && i != DConstants::INVALID_INDEX && bind.schema.columns[i].name != "sys_id";
 	}
 	const bool all_fields = state->fields.size() > kMaxFieldBytes;
 	const idx_t fields = all_fields ? bind.schema.columns.size() : StringUtil::Split(state->fields, ',').size();
@@ -1039,6 +1046,12 @@ void HintFirstPage(FunctionData &bind_data, idx_t rows) {
 	if (bind) {
 		bind->first_page = rows;
 	}
+}
+
+bool StructColumnOf(const FunctionData &bind_data, idx_t column, bool lists) {
+	auto bind = dynamic_cast<const ScanBind *>(&bind_data);
+	return bind && column < bind->schema.columns.size() && IsStruct(bind->schema.columns[column].kind) &&
+	       (lists || bind->schema.columns[column].kind != SnKind::LIST);
 }
 
 ScanSource ExactSource(const FunctionData &bind_data) {

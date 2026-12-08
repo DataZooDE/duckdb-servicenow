@@ -1,0 +1,74 @@
+# name: test/sql/mock/display_needed.test
+# description: display values are asked for only where a query reads them: count(ref) and ref IS NULL need the value only, and the page size counts only the fields whose display is read
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+SELECT count(*) FROM sn.incident;
+
+statement ok
+CREATE MACRO scans() AS TABLE SELECT e->>'$.args.sysparm_display_value' AS display, e->>'$.args.sysparm_limit' AS lim
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE (e->>'$.path') = '/api/now/table/incident';
+
+statement ok
+CREATE TABLE expected AS SELECT count(caller_id.value) AS callers, count(*) FILTER (WHERE assigned_to.value IS NULL) AS unassigned,
+  count(*) FILTER (WHERE problem_id.value IS NOT NULL) AS with_problem FROM sn.incident;
+
+# count(ref), ref IS NULL, ref IS NOT NULL: the same answers ...
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT (count(caller_id), count(*) FILTER (WHERE assigned_to IS NULL), count(*) FILTER (WHERE problem_id IS NOT NULL))
+  = (SELECT (callers, unassigned, with_problem) FROM expected) FROM sn.incident;
+----
+true
+
+# ... without asking the instance for display values
+query I
+SELECT list(DISTINCT coalesce(display, 'none')) FROM scans();
+----
+[false]
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) FROM sn.incident WHERE caller_id IS NOT NULL AND assigned_to IS NULL;
+----
+<REGEX>:\d+
+
+query I
+SELECT list(DISTINCT coalesce(display, 'none')) FROM scans();
+----
+[false]
+
+# a display read: 'all' is needed, but only that field costs a display cell (4 fields + 1 display: 20000 / 5 rows a page)
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT number, short_description, caller_id.display, caller_id.value FROM sn.incident;
+
+query II
+SELECT DISTINCT display, lim FROM scans();
+----
+all	4000

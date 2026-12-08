@@ -227,10 +227,29 @@ private:
 };
 
 // --- Schema `main` ----------------------------------------------------------------------------
+//! Table metadata of one instance as one principal sees it, shared by the catalogs of this process that attach it (a reading
+//! and a writing ATTACH of one secret load each table once). The class is safe for concurrent use.
+shared_ptr<MetadataCache> SharedMetadata(const Credentials &creds) {
+	static mutex registry_lock;
+	static std::map<string, weak_ptr<MetadataCache>> registry;
+	const auto key = creds.instance + '\x1f' + std::to_string(static_cast<int>(creds.kind)) + '\x1f' + Principal(creds);
+	lock_guard<mutex> guard(registry_lock);
+	for (auto it = registry.begin(); it != registry.end();) { // drop caches no catalog uses any more
+		it = it->second.expired() ? registry.erase(it) : std::next(it);
+	}
+	auto &slot = registry[key];
+	auto cache = slot.lock();
+	if (!cache) {
+		cache = make_shared_ptr<MetadataCache>();
+		slot = cache;
+	}
+	return cache;
+}
+
 class SnSchema : public SchemaCatalogEntry {
 public:
 	SnSchema(Catalog &catalog, CreateSchemaInfo &info, const AttachConfig &config_p)
-	    : SchemaCatalogEntry(catalog, info), config(config_p) {
+	    : SchemaCatalogEntry(catalog, info), config(config_p), meta_owner(SharedMetadata(config_p.creds)), meta(*meta_owner) {
 	}
 
 	void Scan(ClientContext &context, CatalogType type, const std::function<void(CatalogEntry &)> &callback) override {
@@ -553,7 +572,8 @@ private:
 	}
 
 	const AttachConfig &config;
-	MetadataCache meta;
+	shared_ptr<MetadataCache> meta_owner;
+	MetadataCache &meta;
 	mutex lock;
 	std::map<string, unique_ptr<SnTable>> tables;
 	vector<unique_ptr<SnTable>> retired;

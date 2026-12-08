@@ -33,7 +33,7 @@ FROM used();
 ----
 1	sys_db_object
 
-# the ancestors in one request, the dictionary in one, the rows, and the proof that no more follow
+# the ancestors in one request, the dictionary in one, the rows (their count proves that no more follow)
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
 
@@ -43,7 +43,7 @@ SELECT count(*) FROM sn.incident WHERE active;
 query II
 FROM used();
 ----
-4	sys_db_object sys_dictionary incident incident
+3	sys_db_object sys_dictionary incident
 
 # columns are known now
 statement ok
@@ -55,7 +55,7 @@ SELECT count(*) FROM sn.incident;
 query II
 FROM used();
 ----
-2	incident incident
+1	incident
 
 # a sibling reads its own columns only; those of task are known
 statement ok

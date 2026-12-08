@@ -139,6 +139,7 @@ Comparing the struct itself is the most common first mistake:
 | `priority = '1 - Critical'` | `can't be cast to the destination type STRUCT(...` | `priority.display = '1 - Critical'` |
 | `priority.value <= 2` | `Cannot compare values of type VARCHAR and type INTEGER_LITERAL` | `priority.value IN ('1', '2')` |
 | `caller_id.name` | `Could not find key "name" in struct` | `caller_id.display`, or join `sn.sys_user` |
+| `caller_id.value = 'Abel Tuter'` | nothing: no rows, because `value` is the `sys_id` | `caller_id.display = 'Abel Tuter'` |
 
 ## What runs on the instance
 
@@ -375,8 +376,13 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 
 - **Name the columns you need.** ServiceNow takes time per field. On a developer instance, 1,000 records of `cmdb_ci` took
   1 second with 5 fields, 6 seconds with all of them, and 10 seconds when the `.display` members were read too.
+- **Read `.display` only where you show it.** A display value costs the instance about twice a value and halves the page.
+  `count(caller_id)` and `caller_id IS NULL` need no display (the extension reads the value), but `SELECT caller_id` does;
+  write `caller_id.value` when the name is not needed. `count(DISTINCT ...)` together with other aggregates is planned
+  differently by DuckDB and still reads the display of the reference columns it counts.
 - **Two requests at a time by default**, once more than about four seconds of reading remain. `SET servicenow_max_streams = 4`
-  allows more: 134,000 records with 5 fields took 229 s with one request at a time, 116 s with two and 62 s with four. Ask
+  allows more: 134,000 records with 5 fields, one of them a reference, took 198 s with one request at a time, 99 s with two
+  and 55 s with four (40 s when no `count(DISTINCT ...)` is mixed in, see below). Ask
   the instance's administrator first, because other integrations share the same capacity.
 - **The limit applies to all reads of one instance in one DuckDB process together.** Two jobs at the same time each have
   their own. The extension asks for less when the instance throttles it or answers much more slowly.

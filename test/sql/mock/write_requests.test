@@ -1,0 +1,80 @@
+# name: test/sql/mock/write_requests.test
+# description: what writes cost: a choice list is fetched once per column however many labels a statement uses, and lost inserts are read back 100 at a time
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+CREATE MACRO used() AS TABLE SELECT e->>'$.method' AS m, e->>'$.path' AS path, coalesce(e->>'$.args.sysparm_query', '') AS q
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e);
+
+statement ok
+SELECT count(*) FROM sn.incident;
+
+# four labels of two choice fields in one statement: each choice list once
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id, urgency, impact) VALUES
+  ('a', 'write_requests', {'display': '1 - High'}, {'display': '1 - High'}),
+  ('b', 'write_requests', {'display': '2 - Medium'}, {'display': '2 - Medium'}),
+  ('c', 'write_requests', {'display': '3 - Low'}, {'display': '3 - Low'}),
+  ('d', 'write_requests', {'display': '1 - High'}, {'display': '3 - Low'});
+
+query I
+SELECT count(*) FROM used() WHERE path = '/api/now/table/sys_choice';
+----
+2
+
+query II
+SELECT count(*), count(DISTINCT urgency.value) FROM sn.incident WHERE correlation_id = 'write_requests';
+----
+4	3
+
+# 100 inserts in one batch whose answer is lost after the instance ran it: read back in one request, not 100
+statement ok
+SET servicenow_batch_size = 100;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/faults', '[{"path": "/api/now/v1/batch", "drop": true, "apply": true, "times": 1}]');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) SELECT 'lost ' || i, 'write_requests_lost' FROM range(100) t(i);
+
+query II
+SELECT status, count(*) FROM servicenow_last_commit() GROUP BY ALL;
+----
+applied	100
+
+query I
+SELECT count(*) FROM used() WHERE m = 'GET' AND path = '/api/now/table/incident' AND q LIKE 'sys_idIN%';
+----
+1
+
+query I
+SELECT count(*) FROM used() WHERE m = 'GET' AND path LIKE '/api/now/table/incident/%';
+----
+0

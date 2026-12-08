@@ -97,6 +97,10 @@ TEST_CASE("reference and choice members", "[pushdown]") {
 	Check(P(PredOp::IS_NOT_NULL, "caller_id", {}), Pushed::SUPERSET, "caller_idISNOTEMPTY");
 	Check(P(PredOp::EQ, "caller_id", {"x"}, Member::LINK), Pushed::REFUSED, "");
 	Check(P(PredOp::LT, "priority", {"2"}, Member::VALUE), Pushed::REFUSED, "");
+	// x.value IS [NOT] NULL is x IS [NOT] NULL: a struct is NULL exactly when its value is empty (the optimizer writes the one
+	// as the other so that no display value is fetched)
+	Check(P(PredOp::IS_NULL, "caller_id", {}, Member::VALUE), Pushed::SUPERSET, "caller_idISEMPTY");
+	Check(P(PredOp::IS_NOT_NULL, "priority", {}, Member::VALUE), Pushed::SUPERSET, "priorityISNOTEMPTY");
 	Check(P(PredOp::EQ, "watch_list", {"x"}, Member::VALUE), Pushed::REFUSED, "");
 	Check(P(PredOp::EQ, "caller_id", {"x"}), Pushed::REFUSED, ""); // whole struct
 }

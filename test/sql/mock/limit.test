@@ -118,7 +118,7 @@ SELECT count(*) FROM (SELECT * FROM sn.u_synth_big ORDER BY u_name LIMIT 10);
 query I
 SELECT limits('u_synth_big');
 ----
-1000 1000 1000 1000 1000 1000
+1000 1000 1000 1000 1000
 
 statement ok
 SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
@@ -131,7 +131,7 @@ SELECT count(*) FROM (SELECT DISTINCT u_flag FROM sn.u_synth_big LIMIT 10);
 query I
 SELECT limits('u_synth_big');
 ----
-1000 1000 1000 1000 1000 1000
+1000 1000 1000 1000 1000
 
 # the limit of one side of a join is not the limit of the scan below it
 statement ok

@@ -7,8 +7,13 @@
 
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
@@ -215,11 +220,68 @@ void AggregatesToStats(ClientContext &context, unique_ptr<LogicalOperator> &node
 	node = std::move(stats);
 }
 
+//! `x.value` for a reference, choice or list column `x` of a ServiceNow scan, else nothing.
+unique_ptr<Expression> ValueOf(ClientContext &context, const Expression &e, LogicalOperator &op, bool lists) {
+	for (auto &child : op.children) {
+		LogicalGet *get = nullptr;
+		idx_t column = 0;
+		if (!ToScanColumn(e, *child, get, column) || !StructColumnOf(*get->bind_data, column, lists)) {
+			continue;
+		}
+		vector<unique_ptr<Expression>> args;
+		args.push_back(e.Copy());
+		args.push_back(make_uniq<BoundConstantExpression>(Value("value")));
+		ErrorData error;
+		auto extract = FunctionBinder(context).BindScalarFunction(duckdb_compat::Ident(DEFAULT_SCHEMA),
+		                                                          duckdb_compat::Ident("struct_extract"), std::move(args), error);
+		return extract;
+	}
+	return nullptr;
+}
+
+//! count(x), x IS NULL and x IS NOT NULL on a struct column ask only for x.value: the struct is NULL exactly when its wire value
+//! is empty (sn_decode.cpp), so the answer is the same, and the scan needs no display values for it (twice the cost per cell on
+//! the instance, and smaller pages). Rewritten before DuckDB prunes struct members, which then keeps only the value.
+void ValueOnlyWhereEnough(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		ValueOnlyWhereEnough(context, *child);
+	}
+	// in a WHERE, x.value IS NULL goes to the instance as xISEMPTY as x IS NULL does; a list's value is not pushed, so lists stay
+	const bool filter = op.type == LogicalOperatorType::LOGICAL_FILTER;
+	std::function<void(unique_ptr<Expression> &)> visit = [&](unique_ptr<Expression> &e) {
+		if (e->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+			auto &agg = e->Cast<BoundAggregateExpression>();
+			auto &args = compat::MutableChildren(agg, 0);
+			if (compat::FunctionName(agg, 0) == "count" && args.size() == 1 && compat::IsPlain(agg, 0)) {
+				if (auto v = ValueOf(context, *args[0], op, true)) {
+					args[0] = std::move(v);
+				}
+			}
+		} else if (e->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
+		           e->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+			auto &is = compat::MutableChildren(e->Cast<BoundOperatorExpression>(), 0);
+			if (is.size() == 1) {
+				if (auto v = ValueOf(context, *is[0], op, !filter)) {
+					is[0] = std::move(v);
+				}
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*e, [&](unique_ptr<Expression> &child) { visit(child); });
+	};
+	for (auto &e : op.expressions) {
+		visit(e);
+	}
+}
+
 } // namespace
 
 void RegisterOptimizer(ExtensionLoader &loader) {
 	OptimizerExtension extension;
-	extension.pre_optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) { CheckWritePlan(*plan); };
+	extension.pre_optimize_function = [](OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+		CheckWritePlan(*plan);
+		ValueOnlyWhereEnough(input.context, *plan);
+	};
 	extension.optimize_function = [](OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 		Value on;
 		if (duckdb_compat::TryGetContextSetting(input.context, "servicenow_aggregate_pushdown", on) && !on.IsNull() && BooleanValue::Get(on)) {

@@ -28,6 +28,10 @@ struct ScanSource {
 };
 ScanSource ExactSource(const FunctionData &bind_data);
 
+//! A reference, choice or list column of a ServiceNow scan: a STRUCT whose NULL-ness is that of its value member. Lists only
+//! with `lists`: a filter on a list's value is not pushed to the instance.
+bool StructColumnOf(const FunctionData &bind_data, idx_t column, bool lists = true);
+
 //! A function whose identity lives in its bind data, which DuckDB does not serialize.
 void ForbidSerialization(TableFunction &fn);
 

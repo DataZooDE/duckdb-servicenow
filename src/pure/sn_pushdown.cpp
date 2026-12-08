@@ -138,7 +138,8 @@ Pushed Classify(const Pred &p, const ColumnSpec &c) {
 		}
 	case SnKind::REFERENCE:
 	case SnKind::CHOICE:
-		if (p.member == Member::NONE) {
+		if (p.member == Member::NONE || (p.member == Member::VALUE && (p.op == PredOp::IS_NULL || p.op == PredOp::IS_NOT_NULL))) {
+			// x.value IS [NOT] NULL is x IS [NOT] NULL: a struct is NULL exactly when its value is empty
 			return p.op == PredOp::IS_NULL || p.op == PredOp::IS_NOT_NULL ? Pushed::SUPERSET : Pushed::REFUSED;
 		}
 		if (p.member != Member::VALUE) {

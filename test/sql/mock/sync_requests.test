@@ -1,0 +1,79 @@
+# name: test/sql/mock/sync_requests.test
+# description: what a mirror run costs: a nightly run with nothing changed needs few requests, and many removals are checked in small chunks, never by reading the whole table
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+ATTACH ':memory:' AS lake;
+
+statement ok
+CREATE MACRO used() AS TABLE SELECT e->>'$.path' AS path, coalesce(e->>'$.args.sysparm_query', '') AS q
+FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e);
+
+statement ok
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.incident');
+
+# nothing changed: the table's metadata (2), the instance's clock (1), the changed records (1), the deletes (1)
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query II
+SELECT mode, deletes_by FROM servicenow_sync('sn', 'incident', target := 'lake.main.incident');
+----
+incremental	audit
+
+query I
+SELECT count(*) FROM used();
+----
+5
+
+# --- 250 records leave the query at once: they are confirmed 100 at a time, the table is never read whole
+statement ok
+INSERT INTO snd.incident (short_description, correlation_id) SELECT 'many ' || i, 'sync_requests' FROM range(250) t(i);
+
+statement ok
+CALL servicenow_sync('sn', 'incident', target := 'lake.main.many', query := 'correlation_id=sync_requests', fields := ['number']);
+
+statement ok
+UPDATE snd.incident SET correlation_id = 'moved' WHERE correlation_id = 'sync_requests';
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT left_query FROM servicenow_sync('sn', 'incident', target := 'lake.main.many', query := 'correlation_id=sync_requests',
+  fields := ['number'], deletes := 'none', max_delete := 250);
+----
+250
+
+query I
+SELECT count(*) FROM used() WHERE path = '/api/now/table/incident' AND q LIKE '%sys_idIN%';
+----
+3
+
+# no request for incident without a condition that narrows it
+query I
+SELECT count(*) FROM used() WHERE path = '/api/now/table/incident' AND q NOT LIKE '%sys_idIN%' AND q NOT LIKE '%sys_updated_on%'
+  AND q NOT LIKE '%correlation_id%';
+----
+0

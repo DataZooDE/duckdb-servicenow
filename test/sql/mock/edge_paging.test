@@ -127,6 +127,10 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"m
 statement ok
 ATTACH '' AS capped (TYPE servicenow, SECRET sn);
 
+# catalogs of one login share their metadata: read it again under this instance's limits
+statement ok
+CALL servicenow_refresh_metadata('capped');
+
 query I
 SELECT count(*) = (SELECT count(*) FROM (DESCRIBE sn.incident)) AND count(*) > 30 FROM (DESCRIBE capped.incident);
 ----
@@ -138,6 +142,10 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/config', '{"m
 
 statement ok
 ATTACH '' AS capped2 (TYPE servicenow, SECRET sn);
+
+# catalogs of one login share their metadata: read it again under this instance's limits
+statement ok
+CALL servicenow_refresh_metadata('capped2');
 
 query I
 SELECT count(*) = (SELECT count(*) FROM (DESCRIBE sn.incident)) FROM (DESCRIBE capped2.incident);
@@ -157,6 +165,10 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[
 
 statement ok
 ATTACH '' AS capped3 (TYPE servicenow, SECRET sn);
+
+# catalogs of one login share their metadata: read it again under this instance's limits
+statement ok
+CALL servicenow_refresh_metadata('capped3');
 
 query I
 SELECT count(*) > 20 FROM (DESCRIBE capped3.incident);

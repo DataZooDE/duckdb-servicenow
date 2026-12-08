@@ -1,0 +1,62 @@
+# name: test/sql/mock/metadata_shared.test
+# description: a reading and a writing ATTACH of one login load each table's metadata once; another login loads its own
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+statement ok
+CREATE MACRO metadata() AS (SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+  WHERE (e->>'$.path') IN ('/api/now/table/sys_db_object', '/api/now/table/sys_dictionary'));
+
+statement ok
+SELECT count(*) FROM sn.incident;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) > 0 FROM snw.incident;
+----
+true
+
+query I
+SELECT metadata();
+----
+0
+
+# another user may see other tables and fields: its own metadata
+statement ok
+CREATE SECRET other (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', PROVIDER oauth_client_credentials, CLIENT_ID 'mock-client', CLIENT_SECRET 'mock-secret');
+
+statement ok
+ATTACH '' AS so (TYPE servicenow, SECRET other);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM so.incident;
+
+query I
+SELECT metadata() > 0;
+----
+true
