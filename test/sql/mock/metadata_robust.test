@@ -194,6 +194,43 @@ endloop
 
 endloop
 
+# refreshes through one catalog racing with listings and display filters through another of the same login (shared
+# metadata): every answer stays exact
+statement ok
+ATTACH '' AS sn_b (TYPE servicenow, SECRET sn);
+
+statement ok
+CREATE TABLE expected_display AS SELECT count(*) FILTER (u_computer.display LIKE '%1%') AS n FROM sn.sc_req_item;
+
+concurrentloop i 0 8
+
+loop k 0 5
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn');
+
+query I
+SELECT count(*) = (SELECT n FROM expected_display) FROM sn_b.sc_req_item WHERE u_computer.display LIKE '%1%';
+----
+true
+
+query I
+SELECT count(*) > 10 FROM (SHOW TABLES FROM sn_b);
+----
+true
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn_b', 'incident');
+
+query I
+SELECT count(*) FROM sn.incident;
+----
+60
+
+endloop
+
+endloop
+
 # reloads racing with lookups never make a table disappear
 statement ok
 SET GLOBAL servicenow_metadata_ttl = 0;

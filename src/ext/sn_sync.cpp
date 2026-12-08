@@ -340,12 +340,16 @@ std::set<string> Strings(const std::vector<std::vector<Value>> &rows);
 //! a filter may take would not be sent, and the whole table would be read.
 //! `query`: the encoded query `from` runs. Each of its ^NQ groups carries the list, and all must fit the URL share a
 //! pushed filter has: the chunks shrink with it. If not even one id fits, the query result is read once.
-std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids, const string &query = string()) {
+std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids, const string &query = string(),
+                         bool *read_once = nullptr) {
 	std::set<string> out;
 	const size_t groups = query.empty() ? 1 : MaxValue<size_t>(1, QueryGroups(query).size());
 	const size_t per_id = UrlEncode("," + string(32, 'f')).size() * groups;
 	const size_t fixed = UrlEncode(query).size() + (UrlEncode("^sys_idIN").size() + 8) * groups + 64; // and ORDERBY, keys
 	if (fixed + per_id > kMaxQueryBytes) {
+		if (read_once) {
+			*read_once = true;
+		}
 		std::set<string> wanted(ids.begin(), ids.end());
 		for (auto &id : Strings(sql.Run("SELECT sys_id FROM " + from))) {
 			if (wanted.count(id)) {
@@ -454,7 +458,14 @@ void FindRemovals(Internal &sql, ClientContext &context, const SyncBind &b, cons
 		                                  " EXCEPT SELECT sys_id FROM _sn_delta)"));
 		if (!candidates.empty()) {
 			vector<string> ids(candidates.begin(), candidates.end());
-			for (auto &still : Present(sql, source, ids, b.query)) {
+			bool read_once = false;
+			auto present = Present(sql, source, ids, b.query, &read_once);
+			if (read_once) {
+				out.note += string(out.note.empty() ? "" : "; ") +
+				            "the query is too long to check records that left it by sys_id, so its whole result was read once: "
+				            "a shorter query makes runs cheaper";
+			}
+			for (auto &still : present) {
 				candidates.erase(still);
 			}
 		}
@@ -475,7 +486,7 @@ void FindRemovals(Internal &sql, ClientContext &context, const SyncBind &b, cons
 				          "; deletes := 'auto' compares the mirror with the instance instead, or ask for read access to "
 				          "sys_audit_delete");
 			}
-			out.note = "for the user of secret '" + secret + "', " + why +
+			out.note += string(out.note.empty() ? "" : "; ") + "for the user of secret '" + secret + "', " + why +
 			           ": compared the mirror with the instance instead; read access to sys_audit_delete makes runs cheaper";
 			compare = true;
 		} else {

@@ -200,3 +200,26 @@ query I
 SELECT (SELECT list(name ORDER BY name) FROM (SHOW TABLES FROM sn2)) = (SELECT list(DISTINCT name ORDER BY name) FROM sn.sys_db_object WHERE name IS NOT NULL);
 ----
 true
+
+# one request at a time when the user asked for one stream
+statement ok
+SET servicenow_max_streams = 1;
+
+statement ok
+ATTACH '' AS sn3 (TYPE servicenow, SECRET sn);
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+query I
+SELECT count(*) > 10 FROM (SHOW TABLES FROM sn3);
+----
+true
+
+query II
+FROM used();
+----
+1	sys_db_object
+
+statement ok
+RESET servicenow_max_streams;

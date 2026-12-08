@@ -120,6 +120,31 @@ WHERE (e->>'$.path') = '/api/now/table/sys_dictionary';
 ----
 true
 
+# a refresh of a table the refreshing catalog has not loaded still clears only that table's rows
+statement ok
+ATTACH '' AS snfresh (TYPE servicenow, SECRET sn);
+
+statement ok
+SELECT count(*) FROM snw.problem;
+
+statement ok
+CALL servicenow_refresh_metadata('snfresh', 'incident');
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM snw.problem;
+
+statement ok
+DESCRIBE snw.change_request;
+
+query I
+SELECT count(*) FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e)
+WHERE (e->>'$.path') = '/api/now/table/sys_dictionary' AND contains(e->>'$.args.sysparm_query', 'nameIN') AND contains(e->>'$.args.sysparm_query', 'task');
+----
+0
+
 # a refresh of all tables through one catalog also renews the other catalog's list of names
 statement ok
 SELECT count(*) FROM (SHOW TABLES FROM snw);
@@ -135,11 +160,11 @@ SELECT count(*) FROM (SHOW TABLES FROM snw) WHERE name = 'u_synth_shared_new';
 ----
 1
 
-# a catalog attached with INCLUDE suggests only tables it would list
+# a catalog attached with INCLUDE lists fewer tables, but all can be queried: a hint names any of them
 statement ok
 ATTACH '' AS sninc (TYPE servicenow, SECRET sn, INCLUDE ['inc*']);
 
 statement error
 SELECT * FROM sninc.problm;
 ----
-<!REGEX>:.*Did you mean "problem".*
+Did you mean "problem"?

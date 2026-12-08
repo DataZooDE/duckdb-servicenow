@@ -219,6 +219,7 @@ public:
 	std::chrono::steady_clock::time_point loaded = std::chrono::steady_clock::now();
 	uint64_t generation = 0; // of the shared metadata it was built from
 	bool shown_known = false; // under the schema's lock
+	uint64_t shown_epoch = 0; // rises when shown_known is reset: an answer asked for before is not kept
 	string shown_field;
 
 private:
@@ -349,16 +350,14 @@ public:
 					client.BeQuick(5);
 					for (auto &row : FetchAll(client, "sys_db_object", string("nameSTARTSWITH") + first, "name")) {
 						auto it = row.find("name");
-						bool keep = config.include.empty(); // a catalog suggests only what it lists
-						for (auto &p : config.include) {
-							keep = keep || (it != row.end() && MatchGlob(p, it->second));
-						}
-						if (it != row.end() && keep) {
+						if (it != row.end()) { // INCLUDE limits what is listed, not what can be queried: no filter here
 							starting.push_back(it->second);
 						}
 					}
 					lock_guard<mutex> guard(lock);
-					names_by_first[first] = starting;
+					if (meta.LastClear({}) == names_clear) { // read after the latest refresh of all tables: keep it
+						names_by_first[first] = starting;
+					}
 				}
 				names.insert(names.end(), starting.begin(), starting.end());
 			} catch (const InterruptException &) {
@@ -404,11 +403,13 @@ public:
 		if (!table) {
 			return "";
 		}
+		uint64_t epoch;
 		{
 			lock_guard<mutex> guard(lock);
 			if (table->shown_known) {
 				return table->shown_field;
 			}
+			epoch = table->shown_epoch;
 		}
 		auto field = DisplayFilterField(table->sn);
 		if (!field.empty() && table->sn.chain.size() > 1) { // a child table may show another of its inherited fields
@@ -433,6 +434,9 @@ public:
 			}
 		}
 		lock_guard<mutex> guard(lock);
+		if (table->shown_epoch != epoch) {
+			return ""; // revalidated while we asked: this answer may be old, and no display filter is pushed is always exact
+		}
 		table->shown_known = true;
 		table->shown_field = field;
 		return field;
@@ -534,17 +538,23 @@ private:
 	vector<string> Names(ClientContext &context, SnClient &client) {
 		const auto now = std::chrono::steady_clock::now();
 		uint64_t started;
+		uint64_t clear;
 		{
 			lock_guard<mutex> guard(lock);
 			ForgetNamesIfRefreshed();
+			clear = names_clear;
 			started = version;
 			if (names_valid && now - names_loaded < std::chrono::seconds(Ttl(context))) {
 				return known_names;
 			}
 		}
-		auto names = meta.List(client, config.include);
+		Value streams; // one request at a time for a user who asked for one stream
+		const bool parallel = !(duckdb_compat::TryGetContextSetting(context, "servicenow_max_streams", streams) &&
+		                        !streams.IsNull() && streams.GetValue<int64_t>() <= 1);
+		auto names = meta.List(client, config.include, parallel);
 		lock_guard<mutex> guard(lock);
-		if (version == started) { // not after a refresh that came in between
+		// not after a refresh that came in between, through this catalog or another one of this login
+		if (version == started && meta.LastClear({}) == clear) {
 			known_names = names;
 			names_loaded = now;
 			names_valid = true;
@@ -614,6 +624,7 @@ private:
 						it->second->loaded = kv.second.since;
 						it->second->generation = generation;
 						it->second->shown_known = false; // the field it shows comes from overrides, not the columns: ask again
+						it->second->shown_epoch++;
 						continue;
 					}
 					Retire(it);

@@ -28,10 +28,11 @@ public:
 	std::map<string, Loaded> Load(SnClient &client, const vector<string> &tables, int64_t max_age_s, bool fresh = false);
 
 	//! Table names matching INCLUDE (all tables when empty), sorted.
-	vector<string> List(SnClient &client, const vector<string> &include);
+	//! `parallel`: all names as two halves of the sys_ids at once (servicenow_max_streams above 1).
+	vector<string> List(SnClient &client, const vector<string> &include, bool parallel = true);
 
 	//! Forget the table hierarchy and dictionary rows; the next Load reads them again. With a table: out of date are that
-	//! table and those that extend it, and its own and inherited rows are read again (all rows when `chain` is empty).
+	//! table and those that extend it, and its own and inherited rows are read again (the ancestors this cache knows when `chain` is empty; all rows if it knows none).
 	void Clear(const string &table = string(), const std::vector<string> &chain = {});
 
 	//! Rises with every Clear(): take it before a Load and keep it with what the Load built.

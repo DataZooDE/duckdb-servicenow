@@ -292,8 +292,13 @@ uint64_t MetadataCache::Generation() {
 	return generation;
 }
 
-void MetadataCache::Clear(const string &table, const std::vector<string> &chain) {
+void MetadataCache::Clear(const string &table, const std::vector<string> &chain_p) {
 	std::lock_guard<std::mutex> guard(lock);
+	auto chain = chain_p;
+	if (!table.empty() && chain.empty()) { // the caller has not loaded it: the hierarchy may know its ancestors
+		string missing;
+		chain = cached.Chain(table, missing);
+	}
 	cached = Hierarchy(); // one request to read again, and a changed super class must show
 	hierarchy_since = std::chrono::steady_clock::time_point();
 	generation++;
@@ -301,7 +306,7 @@ void MetadataCache::Clear(const string &table, const std::vector<string> &chain)
 		levels.clear();
 		all_cleared = generation;
 	} else {
-		if (chain.empty()) {
+		if (chain.empty()) { // its ancestors are not known here: every level may hold its inherited rows
 			levels.clear();
 		}
 		for (auto &t : chain) { // the rows it inherits, too: a field added to 'task' belongs to 'problem'
@@ -324,7 +329,7 @@ uint64_t MetadataCache::LastClear(const std::vector<string> &chain) {
 	return last;
 }
 
-vector<string> MetadataCache::List(SnClient &client, const vector<string> &include) {
+vector<string> MetadataCache::List(SnClient &client, const vector<string> &include, bool parallel) {
 	const auto now = std::chrono::steady_clock::now();
 	uint64_t started;
 	{
@@ -332,7 +337,7 @@ vector<string> MetadataCache::List(SnClient &client, const vector<string> &inclu
 		started = generation;
 	}
 	vector<std::map<string, string>> rows;
-	if (include.empty()) {
+	if (include.empty() && parallel) {
 		// every name: two halves of the sys_ids at once, which split every value exactly (1.4 s instead of 2.3 s for about
 		// 6,700 names, measured; the instance spends its time per row)
 		auto other = client.Sibling();

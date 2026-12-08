@@ -289,6 +289,12 @@ SELECT * FROM servicenow_login('pa');
 statement ok
 SELECT count(*) FROM pa.incident;
 
+# all names, read as two halves at once: the second on its own thread with this login's token
+query I
+SELECT count(*) > 10 FROM (SHOW TABLES FROM pa);
+----
+true
+
 statement ok
 SELECT * FROM servicenow_login('pb');
 
