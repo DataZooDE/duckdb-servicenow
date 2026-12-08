@@ -108,6 +108,7 @@ vector<Choice> NearestChoices(ClientContext &context, const Credentials &creds, 
 			             {"sysparm_display_value", "false"},
 			             {"sysparm_exclude_reference_link", "true"},
 			             {"sysparm_offset", std::to_string(offset)}, // with a count: without one there is no Link header
+			             {"sysparm_suppress_pagination_header", "false"}, // it pages by Link; the query is short
 			             {"sysparm_limit", std::to_string(kMaxChoices)}},
 			            *pages.back());
 		} catch (ForbiddenException &e) {

@@ -346,7 +346,12 @@ def create_app() -> Flask:
         total = store.count(table, cq.where, cq.params)
         resp.headers["X-Total-Count"] = str(total)
         if not _truthy(request.args.get("sysparm_suppress_pagination_header")) and total > limit and not ctl.no_link:
-            resp.headers["Link"] = link_header(max(limit, 1), offset, total)
+            link = link_header(max(limit, 1), offset, total)
+            # Observed on a PDI: a Link header of 6,994 bytes passed, one of about 7,200 did not; the answer is this 400.
+            if len(link) > 7000:
+                return envelope(400, "Pagination not supported",
+                                "The requested query is too long to build the response pagination header URLs.")
+            resp.headers["Link"] = link
         return resp
 
     @app.get("/api/now/table/<table>/<sys_id>")

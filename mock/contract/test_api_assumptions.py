@@ -29,6 +29,21 @@ def test_fields_limit_and_total_count(client, records):
 
 
 @pytest.mark.assumption("A-1")
+def test_long_query_needs_suppressed_pagination_header(client, records):
+    """A counted page of a long query fails when its Link header (about three times the URL) gets too long; without the
+    header the count stays, so paging by the count still works."""
+    for i in range(3):
+        records.create(short_description=f"long{i}")
+    # sys_ids that match nothing make the query long without changing which records match
+    q = f"correlation_id={records.tag}^sys_idNOT IN" + ",".join(secrets.token_hex(16) for _ in range(90)) + "^ORDERBYsys_id"
+    params = {"sysparm_query": q, "sysparm_fields": "sys_id", "sysparm_limit": 1}
+    r = client.get(INC, params=params)
+    assert r.status_code == 400 and r.json()["error"]["message"] == "Pagination not supported"
+    quiet = client.get(INC, params=params | {"sysparm_suppress_pagination_header": "true"})
+    assert quiet.status_code == 200 and quiet.headers["X-Total-Count"] == "3" and "Link" not in quiet.headers
+
+
+@pytest.mark.assumption("A-1")
 def test_display_value_modes_and_reference_links(records, client):
     user = client.get("/api/now/table/sys_user", params={"sysparm_limit": 1, "sysparm_fields": "sys_id,name",
                                                          "sysparm_query": "nameISNOTEMPTY^active=true"}).json()["result"][0]
