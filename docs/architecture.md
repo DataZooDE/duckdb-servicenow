@@ -33,6 +33,7 @@ sends the filters that cannot lose rows, stages writes until COMMIT, and offers 
 | Logins | `src/ext/sn_secret.cpp`, `sn_login.cpp`, `src/pure/sn_oauth.cpp` | Secret providers (basic, client credentials, authorization code, JWT bearer, mTLS), `servicenow_login`, token state. See [design/logins.md](design/logins.md). |
 | Writes | `src/ext/sn_write.cpp`, `src/pure/sn_flush.cpp`, `sn_encode.cpp` | Staging, the transaction manager, batching, outcomes and read-back; import-set and IRE routes. See [design/writes.md](design/writes.md). |
 | History | `src/ext/sn_history.cpp` | `servicenow_history`: `sys_audit` rows, checked against the records and fields the user may read. |
+| Attachments, text | `src/ext/sn_attachment.cpp`, `src/ext/sn_text.cpp`, `src/pure/sn_html.cpp` | `servicenow_attachment_content` (through `SnClient::Download`), `servicenow_html_text`. |
 | Internal SQL | `src/ext/sn_internal.cpp` | The connection that sync and history run their SQL on, and the chunked id check they share. |
 | Mirror | `src/ext/sn_sync.cpp` | `servicenow_sync`: incremental copies into any attached database. See [design/mirror-governed-writes.md](design/mirror-governed-writes.md). |
 | Functions | `src/ext/sn_functions.cpp`, `sn_ping.cpp`, `sn_fields.cpp` | `servicenow_query`, `servicenow_choices`, `servicenow_request`, `servicenow_last_commit`, `servicenow_ping`, `servicenow_describe`; `servicenow_refresh_metadata` and `servicenow_attach_writable` live in `sn_catalog.cpp`, `servicenow_conversion_failures` in `sn_scan.cpp`. |

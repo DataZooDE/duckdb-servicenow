@@ -50,6 +50,8 @@ def q(ident: str) -> str:
 
 class Store:
     def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.seed_files: dict[str, bytes] = {}  # attachments of the seeded records
         self.lock = threading.RLock()
         self.con: duckdb.DuckDBPyConnection | None = None
         self._snapshot: list[str] = []
@@ -62,6 +64,7 @@ class Store:
         from . import seed as seed_mod
 
         with self.lock:
+            self.files = dict(self.seed_files)  # attachment sys_id -> bytes
             for name in [n for n in registry.TABLES if n.startswith("u_synth_")]:
                 del registry.TABLES[name]
             for table, f in self._added:
@@ -90,6 +93,8 @@ class Store:
                     "SELECT table_name FROM duckdb_tables() WHERE database_name = 'memory'").fetchall()]
                 for t in self._snapshot:
                     self.con.execute(f"CREATE TABLE snap.main.{q(t)} AS SELECT * FROM memory.main.{q(t)}")
+
+            self.files = dict(self.seed_files)
 
     def _create_physical(self, root_name: str) -> None:
         cols = registry.hierarchy_fields(root_name)

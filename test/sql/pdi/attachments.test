@@ -1,0 +1,84 @@
+# name: test/sql/pdi/attachments.test
+# description: servicenow_attachment_content on the developer instance: a tagged file attached to a tagged incident is read back as it was sent, then both are deleted
+# group: [servicenow_pdi]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+CREATE SECRET pdi (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET pdi);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET pdi, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+SET VARIABLE tag = 'duckdb-sn-test:attachment ' || left(md5(gen_random_uuid()::VARCHAR), 12);
+
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) VALUES (getvariable('tag'), getvariable('tag'));
+
+statement ok
+SET VARIABLE inc = (SELECT sys_id FROM sn.incident WHERE short_description = getvariable('tag'));
+
+# the file: JSON, with characters beyond ASCII (servicenow_request sends a JSON body)
+statement ok
+SET VARIABLE body = '{"tag": "' || getvariable('tag') || '", "rows": [{"id": 1, "name": "Müller ½ €"}, {"id": 2, "name": "<b>x</b>"}]}';
+
+statement ok
+SET VARIABLE att = (SELECT body->>'$.result.sys_id' FROM servicenow_request('snw', 'POST', '/api/now/attachment/file',
+  body := getvariable('body'),
+  params := MAP {'table_name': 'incident', 'table_sys_id': getvariable('inc'), 'file_name': 'duckdb-sn-test.json'}));
+
+query I
+SELECT length(getvariable('att')) = 32;
+----
+true
+
+query IIII
+SELECT file_name, table_name, table_sys_id = getvariable('inc'), content = encode(getvariable('body'))
+FROM servicenow_attachment_content('sn', getvariable('att'));
+----
+duckdb-sn-test.json	incident	true	true
+
+statement ok
+COPY (SELECT content FROM servicenow_attachment_content('sn', getvariable('att'))) TO '__TEST_DIR__/att.json' (FORMAT blob);
+
+query II
+SELECT r.id, r.name FROM (SELECT unnest(rows) AS r FROM read_json('__TEST_DIR__/att.json')) ORDER BY r.id;
+----
+1	Müller ½ €
+2	<b>x</b>
+
+# the metadata recipe: attachments of records you may read, found through the record
+query I
+SELECT count(*) FROM sn.sys_attachment WHERE table_name = 'incident' AND table_sys_id IN (SELECT sys_id FROM sn.incident WHERE short_description = getvariable('tag'));
+----
+1
+
+statement ok
+SELECT http_status FROM servicenow_request('snw', 'DELETE', '/api/now/attachment/' || getvariable('att'));
+
+statement ok
+DELETE FROM snw.incident WHERE sys_id = getvariable('inc');
+
+query I
+SELECT count(*) FROM sn.incident WHERE short_description = getvariable('tag');
+----
+0
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', getvariable('att'));
+----
+<REGEX>:(?s).*servicenow_attachment_content: no attachment [0-9a-f]+ that you may read: it does not exist, or you may not read the record it belongs to.*

@@ -309,6 +309,9 @@ void RegisterSettings(ExtensionLoader &loader) {
 	                          "run); at COMMIT, how often a change that ServiceNow did not run is sent again. An authorization code is never "
 	                          "sent twice, a refresh token only after a 429.", LogicalType::INTEGER,
 	                          Value::INTEGER(5));
+	config.AddExtensionOption("servicenow_max_attachment_bytes",
+	                          "servicenow_attachment_content: the largest attachment read, in bytes; a larger one is an error before it is "
+	                          "downloaded.", LogicalType::BIGINT, Value::BIGINT(64LL << 20));
 	config.AddExtensionOption("servicenow_check_reference_values",
 	                          "Refuse ref.value = '<text with a space>': a reference's value is a sys_id, so such a filter matches "
 	                          "nothing (ref.display compares the name). false for a reference field keyed by another field.",

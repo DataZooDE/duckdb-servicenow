@@ -64,6 +64,7 @@ class Control:
     jti_seen: set[str] = field(default_factory=set)
     rules: list[dict[str, Any]] = field(default_factory=list)
     acls: list[dict[str, Any]] = field(default_factory=list)
+    attachment_redirect: bool = False
     row_acls: list[dict[str, Any]] = field(default_factory=list)  # {table, hide: encoded query}
     field_acls: list[dict[str, Any]] = field(default_factory=list)  # {table, field, walk}: hidden, and not allowed in a query
     faults: list[dict[str, Any]] = field(default_factory=list)
@@ -415,6 +416,93 @@ def create_app() -> Flask:
             store.insert("sys_audit_delete", {"tablename": row["sys_class_name"], "documentkey": sys_id}, user=g.user)
             store.audit(row["sys_class_name"], sys_id, "DELETED", "DELETED", "DELETED", -1, g.user)
         return Response(status=204)
+
+    # ------------------------------------------------------------ attachment api
+    def attachment_meta(sys_id: str) -> dict[str, Any] | None:
+        """The attachment, if the user may read the record it belongs to (the instance answers 404 otherwise)."""
+        rows = store.select("sys_attachment", "sys_id = ?", [sys_id], limit=1)
+        if not rows:
+            return None
+        att = rows[0]
+        parent = att["table_name"]
+        if registry.get(parent) is None:
+            return None
+        for acl in ctl.acls:
+            if acl["table"] in registry.ancestors(parent) and "read" in acl.get("operations", []):
+                return None
+        rec = store.get(parent, att["table_sys_id"])
+        if rec is None or not visible(parent, [rec]):
+            return None
+        return att
+
+    def attachment_json(att: dict[str, Any]) -> dict[str, Any]:
+        base = request.host_url.rstrip("/")
+        return {"sys_id": att["sys_id"], "file_name": att["file_name"], "content_type": att["content_type"],
+                "size_bytes": str(att["size_bytes"]), "table_name": att["table_name"], "table_sys_id": att["table_sys_id"],
+                "download_link": f"{base}/api/now/attachment/{att['sys_id']}/file"}
+
+    @app.get("/api/now/attachment/<sys_id>")
+    @app.get("/api/now/v1/attachment/<sys_id>")
+    def attachment_get(sys_id: str) -> Response:
+        att = attachment_meta(sys_id)
+        if att is None:
+            return envelope(404, "Record doesn't exist or ACL restricts the record retrieval")
+        return jsonify({"result": attachment_json(att)})
+
+    @app.get("/api/now/attachment/<sys_id>/file")
+    @app.get("/api/now/v1/attachment/<sys_id>/file")
+    def attachment_file(sys_id: str) -> Response:
+        att = attachment_meta(sys_id)
+        if att is None:
+            return envelope(404, "Record doesn't exist or ACL restricts the record retrieval")
+        if ctl.attachment_redirect:
+            return Response(status=302, headers={"Location": "https://files.example.com/blob/" + sys_id})
+        return Response(store.files.get(sys_id, b""), status=200, mimetype=att["content_type"])
+
+    @app.post("/api/now/attachment/file")
+    @app.post("/api/now/v1/attachment/file")
+    def attachment_upload() -> Response:
+        table = request.args.get("table_name", "")
+        parent = request.args.get("table_sys_id", "")
+        name = request.args.get("file_name", "")
+        check_table(table)
+        check_acl(table, "write")
+        if not name or store.get(table, parent) is None:
+            return envelope(400, "Failed to create the attachment. File part might be missing in the request.")
+        data = request.get_data()
+        ctype = request.content_type or "application/octet-stream"
+        sys_id = store.insert("sys_attachment", {"file_name": name, "content_type": ctype, "size_bytes": len(data),
+                                                 "table_name": table, "table_sys_id": parent}, user=g.user)
+        store.files[sys_id] = data
+        resp = jsonify({"result": attachment_json(store.get("sys_attachment", sys_id))})
+        resp.status_code = 201
+        return resp
+
+    @app.delete("/api/now/attachment/<sys_id>")
+    @app.delete("/api/now/v1/attachment/<sys_id>")
+    def attachment_delete(sys_id: str) -> Response:
+        att = attachment_meta(sys_id)
+        if att is None:
+            return envelope(404, "Record doesn't exist or ACL restricts the record retrieval")
+        store.delete("sys_attachment", sys_id)
+        store.files.pop(sys_id, None)
+        return Response(status=204)
+
+    @app.post("/__mock/attachment")
+    def mock_attachment() -> Response:
+        """A file attached to a record, bytes in base64: {table_name, table_sys_id, file_name, content_type, content_b64}."""
+        spec = request.get_json() or {}
+        data = base64.b64decode(spec.get("content_b64", ""))
+        sys_id = store.insert("sys_attachment", {"file_name": spec["file_name"], "content_type": spec.get("content_type", "application/octet-stream"),
+                                                 "size_bytes": spec.get("size_bytes", len(data)), "table_name": spec["table_name"],
+                                                 "table_sys_id": spec["table_sys_id"]}, user="admin")
+        store.files[sys_id] = data
+        return jsonify({"sys_id": sys_id})
+
+    @app.post("/__mock/attachment_redirect")
+    def mock_attachment_redirect() -> Response:
+        ctl.attachment_redirect = bool((request.get_json() or {}).get("on"))
+        return jsonify({"ok": True})
 
     # ------------------------------------------------------------ aggregate api
     @app.get("/api/now/stats/<table>")

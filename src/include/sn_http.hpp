@@ -51,6 +51,11 @@ public:
 	HttpResponse Get(const string &path, const QueryParams &query = {});
 	HttpResponse Send(const string &method, const string &path, const QueryParams &query, const string &json_body);
 
+	//! A file's bytes (a GET of `path`), as they came: not redacted, not re-encoded, any content type, at most `max_bytes`
+	//! (more is an error before the rest is received). A redirect is an error: credentials go to the instance only.
+	//! A non-2xx answer is an error, its text redacted.
+	HttpResponse Download(const string &path, size_t max_bytes);
+
 	//! Like Send but returns non-2xx responses instead of throwing (retries still apply).
 	HttpResponse SendRaw(const string &method, const string &path, const QueryParams &query,
 	                     const string &body, const string &content_type);
@@ -113,8 +118,10 @@ private:
 	string AuthorizationHeader(bool force_refresh);
 	//! Whether a request may be sent again after a dropped connection or a 429/502/503/504. By the method: only GET.
 	enum class Repeat { BY_METHOD, SAFE, NEVER };
+	//! `accept`: the Accept header; `max_bytes`: the most a GET may receive (0: the default limit).
 	HttpResponse Exchange(const string &method, const string &target, const string &body,
-	                      const string &content_type, const string &authorization, Repeat repeat = Repeat::BY_METHOD);
+	                      const string &content_type, const string &authorization, Repeat repeat = Repeat::BY_METHOD,
+	                      const string &accept = "application/json", size_t max_bytes = 0);
 	//! A token from the instance for these credentials (not cached here).
 	struct Token {
 		string access_token;

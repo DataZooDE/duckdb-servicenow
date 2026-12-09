@@ -43,6 +43,7 @@ ORDER BY number;
 - **Parallel streams** for large tables, throttled when the instance is busy
 - **Counts and sums computed by ServiceNow** with `servicenow_aggregate`
 - **Record history** from ServiceNow's audit, for process analysis, only for records and fields you may read
+- **Attachments** as bytes, on to `read_csv`; **knowledge articles** as text, without hidden text
 
 ### 📝 Write
 - **`INSERT`, `UPDATE`, `DELETE` sent at `COMMIT`**, in batches, with a row per change in `servicenow_last_commit()`
@@ -80,6 +81,7 @@ ORDER BY number;
 - [Mirror a table into a local database](#-mirror-a-table-into-a-local-database)
 - [Encoded queries, choice lists and the REST API](#-encoded-queries-choice-lists-and-the-rest-api)
 - [Record history](#-record-history)
+- [Attachments](#-attachments), [catalog request variables](#-catalog-request-variables) and the [knowledge base](#-knowledge-base)
 - [Large tables](#-large-tables)
 - [Settings](#-settings) and [Functions](#-functions)
 - [Build and test](#-build-and-test)
@@ -568,8 +570,8 @@ WITH t AS (
   SELECT new_value.display AS state, changed_at,
          lead(changed_at) OVER (PARTITION BY sys_id ORDER BY seq) AS left_at
   FROM servicenow_history('sn', 'incident', fields := ['state'], since := now() - INTERVAL 90 DAY))
-SELECT state, count(*) AS left, round(median(epoch(left_at - changed_at)) / 3600, 1) AS median_hours
-FROM t WHERE left_at IS NOT NULL GROUP BY state ORDER BY left DESC;
+SELECT state, count(*) AS times_left, round(median(epoch(left_at - changed_at)) / 3600, 1) AS median_hours
+FROM t WHERE left_at IS NOT NULL GROUP BY state ORDER BY times_left DESC;
 ```
 
 - **Only what you may read.** ServiceNow's audit table has rights of its own: whoever may read `sys_audit` sees the changes of
@@ -586,6 +588,92 @@ FROM t WHERE left_at IS NOT NULL GROUP BY state ORDER BY left DESC;
 - Changes are recorded under the record's own table: for incidents ask `incident`, not `task`. Creating a record is not a
   change; deleted records are left out. Rows come ordered by time, then record and update; the audit is read in batches of
   1,000 changes, so a large table without `since` takes long but does not fill memory.
+
+## 📎 Attachments
+
+Files attached to records are in `sys_attachment`. Find them through their record, so that you see only attachments of
+records you may read (the table `sys_attachment` itself can list files of records hidden from you, without their content):
+
+```sql
+SELECT a.sys_id, a.file_name, a.content_type, a.size_bytes
+FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id
+WHERE a.table_name = 'incident' AND i.number = 'INC0010001';
+```
+
+**`servicenow_attachment_content(catalog, sys_id)`**, or a list of `sys_id`s, returns `sys_id`, `file_name`,
+`content_type`, `size_bytes`, `table_name`, `table_sys_id` and `content` (a BLOB, the bytes as they are). It reads through
+the Attachment API, which applies the rights of the record. To read a CSV or Excel file as a table, write it to a file first:
+
+```sql
+SET VARIABLE file = (SELECT a.sys_id FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id
+                     WHERE i.number = 'INC0010001' AND a.file_name = 'laptops.csv');
+COPY (SELECT content FROM servicenow_attachment_content('sn', getvariable('file'))) TO '/tmp/attachment.csv' (FORMAT blob);
+SELECT * FROM read_csv('/tmp/attachment.csv');
+```
+
+- Use a file name of your own, not `file_name`: it is chosen by whoever uploaded the file. Choose the reader yourself, too,
+  rather than from `content_type`.
+- Files larger than `servicenow_max_attachment_bytes` (64 MB) are refused before they are downloaded; `SET` it higher to
+  read them. A redirect to another address is not followed: the login goes to the instance only.
+- Uploading is not supported yet; `servicenow_request` with `/api/now/attachment/file` uploads text bodies.
+
+## 🛒 Catalog request variables
+
+The answers to a catalog item's questions are in three tables: `item_option_new` (the question), `sc_item_option` (the
+answer) and `sc_item_option_mtom` (which requested item it belongs to). One row per requested item and question:
+
+```sql
+SELECT r.number, q.name, q.question_text, o.value
+FROM sn.sc_item_option_mtom m
+JOIN sn.sc_req_item r ON m.request_item.value = r.sys_id
+JOIN sn.sc_item_option o ON m.sc_item_option.value = o.sys_id
+JOIN sn.item_option_new q ON o.item_option_new.value = q.sys_id
+WHERE q.cat_item.display = 'Standard Laptop'
+ORDER BY r.number, q."order";
+```
+
+One column per question, for one catalog item (each item has its own questions):
+
+```sql
+PIVOT (SELECT r.number, q.name, o.value
+       FROM sn.sc_item_option_mtom m
+       JOIN sn.sc_req_item r ON m.request_item.value = r.sys_id
+       JOIN sn.sc_item_option o ON m.sc_item_option.value = o.sys_id
+       JOIN sn.item_option_new q ON o.item_option_new.value = q.sys_id
+       WHERE q.cat_item.display = 'Standard Laptop')
+ON name USING first(value) GROUP BY number ORDER BY number;
+```
+
+`value` is stored as text: for a reference question the `sys_id`, for a choice the stored value. Reading the variables needs
+read access to these tables (and their rows), which many instances give only to the requester's fulfillers.
+
+## 💡 Knowledge base
+
+Articles are in `kb_knowledge`; their body (`text`) is HTML. **`servicenow_html_text(html)`** turns it into the text a reader
+sees: block elements as lines, list items as `- `, entities decoded. Scripts, styles, comments and hidden elements
+(`display:none`, `hidden`) are left out, so text nobody sees on the page does not reach a report or an AI assistant either.
+
+```sql
+SELECT number, short_description, servicenow_html_text(text) AS body
+FROM sn.kb_knowledge
+WHERE workflow_state.value = 'published' AND active;
+```
+
+Articles that need attention: expired, or rated badly, with how often they were viewed:
+
+```sql
+SELECT k.number, k.short_description, k.valid_to, k.sys_view_count,
+       count(f.sys_id) FILTER (WHERE f.rating <= 2) AS bad_ratings
+FROM sn.kb_knowledge k LEFT JOIN sn.kb_feedback f ON f.article.value = k.sys_id
+WHERE k.workflow_state.value = 'published'
+GROUP BY ALL
+HAVING k.valid_to < current_date OR count(f.sys_id) FILTER (WHERE f.rating <= 2) > 0
+ORDER BY k.sys_view_count DESC;
+```
+
+- **Write new articles as drafts** (`workflow_state = {'value': 'draft'}`) and let the knowledge base's own workflow publish
+  them. Setting `workflow_state` to `published` skips that workflow, its approval included; the extension does not stop it.
+- You see the articles your user criteria allow, like in the portal; the knowledge base can hide most of them.
 
 ## 📈 Large tables
 
@@ -622,6 +710,7 @@ FROM t WHERE left_at IS NOT NULL GROUP BY state ORDER BY left DESC;
 | `servicenow_partition_threshold` | `NULL` | Use several streams only above this many remaining rows; `NULL`: when more than three pages and about four seconds of reading remain; `0`: whenever rows remain. |
 | `servicenow_page_size` | `NULL` | Rows per page; `NULL`: 200 to 10,000, the fewer columns the more. |
 | `servicenow_max_retries` | `5` | Repeats of a read after 429, 502, 503, 504 or a dropped connection, and of a write after 429. |
+| `servicenow_max_attachment_bytes` | `67108864` | The largest attachment `servicenow_attachment_content` reads (64 MB). |
 | `servicenow_metadata_ttl` | `3600` | Seconds before a table's columns are read again (`0`: for every statement). |
 | `servicenow_batch_size` | `50` | Changes per Batch API call at `COMMIT` (1 to 100). |
 | `servicenow_max_write_rows` | `10000` | Changes per transaction. |
@@ -645,6 +734,8 @@ The full descriptions: `SELECT name, value, description FROM duckdb_settings() W
 | `servicenow_query(catalog, table, encoded_query)` | the records of an encoded query |
 | `servicenow_aggregate(catalog, table, ...)` | counts and sums computed by the instance |
 | `servicenow_choices(catalog, table, field)` | a dropdown's entries |
+| `servicenow_attachment_content(catalog, sys_id or [sys_id, ...])` | attachments with their bytes: `sys_id`, `file_name`, `content_type`, `size_bytes`, `table_name`, `table_sys_id`, `content` |
+| `servicenow_html_text(html)` | the text of an HTML field as a reader sees it, without hidden text |
 | `servicenow_history(catalog, table, ...)` | field changes from the audit: `sys_id`, `field`, `old_value`, `new_value`, `changed_at`, `changed_by`, `seq` |
 | `servicenow_request(catalog, method, path, ...)` | one REST call: `http_status`, `headers`, `body` |
 | `servicenow_last_commit()` | one row per change of the last `COMMIT`: `seq`, `instance`, `table_name`, `op`, `route`, `sys_id`, `status`, `verification`, `http_status`, `error_message`, `error_detail`, `transform_status`, `ire_result`, `target_table`, `target_sys_id` |

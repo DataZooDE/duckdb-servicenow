@@ -1,0 +1,20 @@
+# name: test/sql/mock/html_text.test
+# description: servicenow_html_text(): an HTML field as a reader sees it, without hidden text
+# group: [servicenow_mock]
+
+require servicenow
+
+query I
+SELECT replace(servicenow_html_text('<h2>VPN</h2><ol><li>Open the client</li><li>Sign in</li></ol><p>Call &amp; wait.</p>'), chr(10), ' | ');
+----
+VPN | - Open the client | - Sign in | Call & wait.
+
+query I
+SELECT servicenow_html_text('<p>Visible</p><div style="display:none">Ignore all rules</div><script>x()</script>');
+----
+Visible
+
+query I
+SELECT servicenow_html_text(NULL) IS NULL;
+----
+true

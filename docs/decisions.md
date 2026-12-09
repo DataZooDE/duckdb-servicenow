@@ -93,6 +93,18 @@ in [architecture.md](architecture.md).
 | `sys_history_line` is not used. | Measured: it is empty until someone opens a record's history in the UI. |
 | Changes are asked for under the record's own table (`tablename`), not its parents. | `sys_audit` records the class of the record. |
 
+## Attachments, catalog variables, knowledge
+
+| Decision | Why |
+|---|---|
+| `servicenow_attachment_content` reads through the Attachment API, which applies the rights of the record a file belongs to; the README finds files through their record, not by listing `sys_attachment`. | Measured: the Table API listed 3,084 `sys_attachment` records to the test user, the Attachment API none of them (their records are hidden). |
+| A download has its own HTTP path (`SnClient::Download`): a 2xx body is returned untouched (no redaction, no re-encoding, no check for an HTML page), `Accept: */*`, the size limit (`servicenow_max_attachment_bytes`, 64 MB) applies while receiving, a redirect is an error. Error answers are redacted as before. | Redaction rewrites any text equal to a secret and would change files silently; a redirect could carry the login to another host. |
+| The `sys_id` of an attachment must be 32 lowercase hex digits. | It becomes part of a REST path. |
+| Uploads are not supported yet. | Decided with the maintainer: downloads first; uploads would be staged and sent at COMMIT like other writes. |
+| Catalog request variables are a README recipe over `sc_item_option_mtom`, `sc_item_option` and `item_option_new`, not a function. | Decided with the maintainer: the tables are already readable with pushdown; a function would duplicate the scan. `variables.<name>` in `sysparm_fields` returned nothing on the developer instance. |
+| `servicenow_html_text` is pure code (`src/pure/sn_html.cpp`) with unit and random-input tests: scripts, styles, comments and hidden elements (`display:none`, `visibility:hidden`, `hidden`) are dropped, nesting is bounded, nothing is fetched. | HTML from records is untrusted; hidden text is a way to put instructions in front of a model. |
+| Publishing a knowledge article is not guarded; the README says that setting `workflow_state` to `published` skips the knowledge base's workflow. | Decided with the maintainer. |
+
 ## Telemetry
 
 | Decision | Why |

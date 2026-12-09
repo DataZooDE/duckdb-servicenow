@@ -26,6 +26,9 @@ STORAGE = {
     "reference": "VARCHAR",
     "glide_list": "VARCHAR",
     "password2": "VARCHAR",
+    "translated_html": "VARCHAR",
+    "translated_field": "VARCHAR",
+    "workflow": "VARCHAR",
     "integer": "INTEGER",
     "longint": "BIGINT",
     "boolean": "BOOLEAN",
@@ -41,7 +44,8 @@ STORAGE = {
 NUMERIC = {"integer", "longint", "decimal", "float", "currency", "glide_duration"}
 TEMPORAL = {"glide_date_time", "due_date", "glide_date"}
 STRINGY = {"GUID", "string", "translated_text", "html", "email", "url", "sys_class_name",
-           "journal_input", "reference", "glide_list", "password2"}
+           "journal_input", "reference", "glide_list", "password2", "translated_html",
+           "translated_field", "workflow"}
 
 
 @dataclass(frozen=True)
@@ -239,6 +243,14 @@ def _install() -> None:
         Field("internal_checkpoint", "string", "Internal checkpoint", max_length=40),
         Field("reason", "string", "Reason", max_length=255),
     ]))
+    # attachment records; their bytes are kept by the store. Read through the Attachment API with the parent's rights.
+    define(Table("sys_attachment", "Attachment", fields=_sys(False) + [
+        Field("file_name", "string", "File name", max_length=100, display=True),
+        Field("content_type", "string", "Content type", max_length=100),
+        Field("size_bytes", "integer", "Size bytes"),
+        Field("table_name", "string", "Table name", max_length=80),
+        Field("table_sys_id", "string", "Table sys ID", max_length=32),
+    ]))
     define(Table("sys_audit_delete", "Deleted Record", fields=_sys(False) + [
         Field("tablename", "string", "Table", max_length=80, display=True),
         Field("documentkey", "GUID", "Document key", max_length=32),
@@ -342,6 +354,66 @@ def _install() -> None:
         Field("price", "currency", "Price"),
         Field("u_computer", "reference", "Computer", reference="cmdb_ci_computer", max_length=32),
         Field("u_sap_po", "string", "SAP purchase order", max_length=10),
+    ]))
+
+    # knowledge (field names and types as on an instance)
+    define(Table("kb_knowledge_base", "Knowledge Base", fields=_sys(False) + [
+        Field("title", "translated_text", "Title", max_length=100, display=True),
+        Field("active", "boolean", "Active"),
+        Field("owner", "reference", "Owner", reference="sys_user", max_length=32),
+    ]))
+    define(Table("kb_category", "Category", fields=_sys(False) + [
+        Field("label", "translated_text", "Label", max_length=100, display=True),
+    ]))
+    define(Table("kb_knowledge", "Knowledge", number_prefix="KB", fields=_sys(False) + [
+        Field("number", "string", "Number", max_length=40, display=True),
+        Field("short_description", "string", "Short description", max_length=160),
+        Field("text", "translated_html", "Article body", max_length=65000),
+        Field("workflow_state", "workflow", "Workflow", max_length=40,
+              choices=(("draft", "Draft"), ("review", "Review"), ("published", "Published"), ("retired", "Retired"))),
+        Field("kb_knowledge_base", "reference", "Knowledge base", reference="kb_knowledge_base", max_length=32),
+        Field("kb_category", "reference", "Category", reference="kb_category", max_length=32),
+        Field("author", "reference", "Author", reference="sys_user", max_length=32),
+        Field("valid_to", "glide_date", "Valid to"),
+        Field("sys_view_count", "integer", "View count"),
+        Field("active", "boolean", "Active"),
+    ]))
+    define(Table("kb_use", "Knowledge Use", fields=_sys(False) + [
+        Field("article", "reference", "Article", reference="kb_knowledge", max_length=32),
+        Field("user", "reference", "User", reference="sys_user", max_length=32),
+        Field("viewed", "boolean", "Viewed"),
+        Field("used", "boolean", "Used"),
+        Field("times_viewed", "integer", "Times viewed"),
+    ]))
+    define(Table("kb_feedback", "Knowledge Feedback", fields=_sys(False) + [
+        Field("article", "reference", "Article", reference="kb_knowledge", max_length=32),
+        Field("user", "reference", "User", reference="sys_user", max_length=32),
+        Field("rating", "integer", "Rating"),
+        Field("useful", "string", "Helpful", max_length=40),
+        Field("comments", "string", "Comments", max_length=4000),
+        Field("flagged", "boolean", "Flagged"),
+    ]))
+
+    # the variables of requested items: question (item_option_new), answer (sc_item_option), link (sc_item_option_mtom)
+    define(Table("sc_cat_item", "Catalog Item", fields=_sys(False) + [
+        Field("name", "translated_field", "Name", max_length=100, display=True),
+    ]))
+    define(Table("item_option_new", "Variable", fields=_sys(False) + [
+        Field("name", "string", "Name", max_length=100),
+        Field("question_text", "translated_field", "Question", max_length=255, display=True),
+        Field("type", "string", "Type", max_length=40),
+        Field("cat_item", "reference", "Catalog item", reference="sc_cat_item", max_length=32),
+        Field("order", "integer", "Order"),
+        Field("active", "boolean", "Active"),
+    ]))
+    define(Table("sc_item_option", "Options", fields=_sys(False) + [
+        Field("item_option_new", "reference", "Question", reference="item_option_new", max_length=32),
+        Field("value", "string", "Value", max_length=4000, display=True),
+        Field("order", "integer", "Order"),
+    ]))
+    define(Table("sc_item_option_mtom", "Variable Ownership", fields=_sys(False) + [
+        Field("request_item", "reference", "Parent item", reference="sc_req_item", max_length=32),
+        Field("sc_item_option", "reference", "Dependent item", reference="sc_item_option", max_length=32, display=True),
     ]))
 
 

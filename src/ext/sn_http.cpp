@@ -568,7 +568,8 @@ void SnClient::Sleep(long ms) {
 }
 
 HttpResponse SnClient::Exchange(const string &method, const string &target, const string &body,
-                                const string &content_type, const string &authorization, Repeat repeat) {
+                                const string &content_type, const string &authorization, Repeat repeat,
+                                const string &accept, size_t max_bytes) {
 	const auto key = PoolKey(instance, creds, ca_file);
 	// what may be sent twice: reads, and what the caller says is safe (the client credentials grant). Anything else gets a
 	// connection of its own: an authorization code, a refresh token or a JWT id works once.
@@ -604,7 +605,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		open();
 	}
 	duckdb_httplib_openssl::Headers headers = {
-	    {"Accept", "application/json"}, {"User-Agent", UserAgent()}, {"X-UserAgent", UserAgent()}};
+	    {"Accept", accept}, {"User-Agent", UserAgent()}, {"X-UserAgent", UserAgent()}};
 	if (!authorization.empty()) {
 		headers.emplace("Authorization", authorization);
 	}
@@ -617,7 +618,8 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		const auto sent = std::chrono::steady_clock::now();
 		HttpResponse r;
 		auto request = [&] {
-			r = Do(*lease.client, method, target, body, content_type, headers, page ? MaxPageBytes() : size_t(1) << 30, failure);
+			r = Do(*lease.client, method, target, body, content_type, headers,
+			       max_bytes ? max_bytes : page ? MaxPageBytes() : size_t(1) << 30, failure);
 		};
 		if (repeatable) {
 			RunAbortable(*lease.client, [&] { return context.IsInterrupted() || (stop && *stop); }, request);
@@ -1045,6 +1047,26 @@ HttpResponse SnClient::Send(const string &method, const string &path, const Quer
 		                  "proxy or single sign-on page answers for it");
 	}
 	return r;
+}
+
+HttpResponse SnClient::Download(const string &path, size_t max_bytes) {
+	auto r = Exchange("GET", path, "", "", AuthorizationHeader(false), Repeat::BY_METHOD, "*/*", max_bytes);
+	if (r.status == 401 && creds.kind != AuthKind::BASIC) {
+		r = Exchange("GET", path, "", "", AuthorizationHeader(true), Repeat::BY_METHOD, "*/*", max_bytes);
+	}
+	if (r.status >= 300 && r.status < 400) {
+		throw IOException("ServiceNow answered GET " + PathOnly(path) + " with " + std::to_string(r.status) +
+		                  ", a redirect to another address; it is not followed, so that the login goes to the instance only");
+	}
+	if (r.status < 200 || r.status >= 300) {
+		auto err = ParseError(r.status, Redact(r.body));
+		auto text = FormatError(err, "GET", PathOnly(path));
+		if (r.status == 403) {
+			throw ForbiddenException(text + Advice(r.status), text);
+		}
+		throw IOException(text + Advice(r.status));
+	}
+	return r; // 2xx: the file's bytes, untouched
 }
 
 HttpResponse SnClient::Get(const string &path, const QueryParams &query) {

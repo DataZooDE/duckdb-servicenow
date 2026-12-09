@@ -1,0 +1,138 @@
+# name: test/sql/mock/attachments.test
+# description: servicenow_attachment_content(): an attachment's bytes as they are, only of records the user may read
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require-env SERVICENOW_MOCK_URL
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+SET VARIABLE inc = (SELECT sys_id FROM sn.incident ORDER BY number LIMIT 1);
+
+statement ok
+SET VARIABLE bytes = (SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment',
+  '{"table_name": "incident", "table_sys_id": "' || getvariable('inc') || '", "file_name": "all.bin", "content_type": "application/octet-stream", "content_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="}')::JSON->>'$.sys_id');
+
+statement ok
+SET VARIABLE csv = (SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment',
+  '{"table_name": "incident", "table_sys_id": "' || getvariable('inc') || '", "file_name": "list.csv", "content_type": "text/csv", "content_b64": "aWQsbmFtZQoxLG1vY2twYXNzIGluc2lkZQoyLDxiPng8L2I+Cg=="}')::JSON->>'$.sys_id');
+
+statement ok
+SET VARIABLE page = (SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment',
+  '{"table_name": "incident", "table_sys_id": "' || getvariable('inc') || '", "file_name": "page.html", "content_type": "text/html", "content_b64": "PGh0bWw+PGJvZHk+cGFnZTwvYm9keT48L2h0bWw+"}')::JSON->>'$.sys_id');
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM servicenow_attachment_content('sn', getvariable('bytes')));
+----
+sys_id	VARCHAR
+file_name	VARCHAR
+content_type	VARCHAR
+size_bytes	BIGINT
+table_name	VARCHAR
+table_sys_id	VARCHAR
+content	BLOB
+
+# every byte value comes back as it is: no re-encoding
+query IIII
+SELECT file_name, size_bytes, md5(content), table_sys_id = getvariable('inc') FROM servicenow_attachment_content('sn', getvariable('bytes'));
+----
+all.bin	256	e2c865db4162bed963bfaa9ef6ac18f0	true
+
+# a file that holds the login's password is not altered (only error texts are redacted)
+query II
+SELECT size_bytes, contains(content::VARCHAR, 'mockpass inside') FROM servicenow_attachment_content('sn', getvariable('csv'));
+----
+37	true
+
+# an HTML file is a file, not a login page
+query I
+SELECT content::VARCHAR FROM servicenow_attachment_content('sn', getvariable('page'));
+----
+<html><body>page</body></html>
+
+# several at once, and on to read_csv through a file
+query I
+SELECT count(*) FROM servicenow_attachment_content('sn', [getvariable('bytes'), getvariable('csv')]);
+----
+2
+
+statement ok
+COPY (SELECT content FROM servicenow_attachment_content('sn', getvariable('csv'))) TO '__TEST_DIR__/list.csv' (FORMAT blob);
+
+query II
+SELECT id, name FROM read_csv('__TEST_DIR__/list.csv') ORDER BY id;
+----
+1	mockpass inside
+2	<b>x</b>
+
+# larger than the limit: refused before the download, and also when the size given is wrong
+statement ok
+SET servicenow_max_attachment_bytes = 100;
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', getvariable('bytes'));
+----
+<REGEX>:(?s).*servicenow_attachment_content: attachment [0-9a-f]+ \(all\.bin\) has 256 bytes, more than servicenow_max_attachment_bytes \(100\): SET servicenow_max_attachment_bytes = 256 to read it.*
+
+statement ok
+SET VARIABLE liar = (SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment',
+  '{"table_name": "incident", "table_sys_id": "' || getvariable('inc') || '", "file_name": "liar.bin", "size_bytes": 10, "content_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="}')::JSON->>'$.sys_id');
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', getvariable('liar'));
+----
+<REGEX>:(?s).*servicenow_attachment_content: attachment [0-9a-f]+ \(liar\.bin\) is longer than servicenow_max_attachment_bytes \(100\); raise it to read it.*
+
+statement ok
+RESET servicenow_max_attachment_bytes;
+
+# the record it belongs to is hidden: as if it did not exist
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "incident", "hide": "sys_id=' || getvariable('inc') || '"}]');
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', getvariable('csv'));
+----
+<REGEX>:(?s).*servicenow_attachment_content: no attachment [0-9a-f]+ that you may read: it does not exist, or you may not read the record it belongs to \(the Attachment API applies that record's rights\).*
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+# a redirect elsewhere is not followed: the login goes to the instance only
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment_redirect', '{"on": true}');
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', getvariable('csv'));
+----
+<REGEX>:(?s).*ServiceNow answered GET /api/now/attachment/[0-9a-f]+/file with 302, a redirect to another address; it is not followed, so that the login goes to the instance only.*
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment_redirect', '{"on": false}');
+
+# not a sys_id: refused before anything is sent
+statement error
+SELECT * FROM servicenow_attachment_content('sn', '../../table/sys_user');
+----
+servicenow_attachment_content: '../../table/sys_user' is not the sys_id of an attachment (32 lowercase hex digits, from sys_attachment)
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', NULL);
+----
+servicenow_attachment_content: the catalog and the sys_id must not be NULL

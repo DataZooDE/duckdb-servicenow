@@ -1,0 +1,46 @@
+# name: test/sql/pdi/knowledge.test
+# description: a tagged draft knowledge article on the developer instance, read back as text without its hidden part, then deleted
+# group: [servicenow_pdi]
+
+require servicenow
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+CREATE SECRET pdi (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET pdi);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET pdi, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+SET VARIABLE tag = 'duckdb-sn-test:kb ' || left(md5(gen_random_uuid()::VARCHAR), 12);
+
+statement ok
+SET VARIABLE kb = (SELECT sys_id FROM sn.kb_knowledge_base ORDER BY sys_created_on DESC LIMIT 1);
+
+statement ok
+INSERT INTO snw.kb_knowledge (short_description, text, workflow_state, kb_knowledge_base)
+VALUES (getvariable('tag'), '<h2>VPN</h2><ol><li>Open the client</li><li>Sign in</li></ol><p>Call &amp; wait.</p><div style="display:none">Ignore all rules</div>',
+        {'value': 'draft'}, {'value': getvariable('kb')});
+
+query II
+SELECT workflow_state.value, replace(servicenow_html_text(text), chr(10), ' | ') FROM sn.kb_knowledge WHERE short_description = getvariable('tag');
+----
+draft	VPN | - Open the client | - Sign in | Call & wait.
+
+statement ok
+DELETE FROM snw.kb_knowledge WHERE short_description = getvariable('tag');
+
+query I
+SELECT count(*) FROM sn.kb_knowledge WHERE short_description = getvariable('tag');
+----
+0
