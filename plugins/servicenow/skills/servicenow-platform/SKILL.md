@@ -20,7 +20,7 @@ user-invocable: false
 - Writes (`READ_ONLY false`, `INSERT`, `UPDATE`, `DELETE`, `ALLOW_DELETE true`), publishing knowledge articles, and any `servicenow_request` other than `GET`: only when the user asked for it in this turn. First show the exact SQL and wait for confirmation.
 - Prefer counts, aggregates and `LIMIT` over pulling free text into the conversation.
 - Never print secrets or `duckdb_secrets()`. Passwords and client secrets come from `getenv(...)`, never as literals.
-- Never select from `sn.sys_audit` or `sn.sys_journal_field`: they bypass ServiceNow's row and field rights.
+- Never select from `sn.sys_audit` or `sn.sys_journal_field`: they bypass ServiceNow's row and field rights. Use `servicenow_history`.
 - Convention: `sn` is the read-only catalog, `snw` the writable one.
 
 Most of an application built on ServiceNow is tables: custom tables (`u_*`, `x_<vendor>_*`), app metadata, flow runs,
@@ -72,6 +72,38 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
   `servicenow_last_commit()`. `EXPLAIN` sends nothing. Each mention in a query is a call of its own.
 - Non-`GET` calls repeat only after a 429. `GET` also repeats after a dropped connection or a 502, 503, 504.
 
+## Record history: servicenow_history(catalog, table, fields := [...], query := ..., since := ..., until := ...)
+
+Needs an extension newer than 2026.12.09 (`SELECT servicenow_version()`). One row per changed field: `sys_id`, `field`,
+`old_value` and `new_value` (`STRUCT(value, display)`: `value` as stored, `display` as a form shows it), `changed_at`,
+`changed_by` (a `user_name`: join `sys_user` on `user_name`), `seq` (the record's update number; order by it).
+
+- Shows a change only if the user may read the record on the table (checked per record, with `query`) and the field;
+  password fields never. A field in `fields` the user may not read is an error; without `fields` it is left out.
+- `query` is an encoded query on the table (records that match it now); `since`/`until` bound the time of the change.
+- Ask for the record's own table (`incident`, not `task`). Inserts are not changes; deleted records are left out.
+- Values: times as UTC text, references as sys_id (display: the name), choices as codes (display: the label), booleans
+  `true`/`false`, journal entries (`work_notes`, `comments`) as the new text with no old value.
+- Needs read access to `sys_audit` (role `audit_viewer`).
+
+```sql
+-- time in each state, a start for process analysis
+WITH t AS (
+  SELECT new_value.display AS state, changed_at,
+         lead(changed_at) OVER (PARTITION BY sys_id ORDER BY seq) AS left_at
+  FROM servicenow_history('sn', 'incident', fields := ['state'], since := now() - INTERVAL 90 DAY))
+SELECT state, count(*) AS entered, round(median(epoch(coalesce(left_at, now()) - changed_at)) / 3600, 1) AS median_hours
+FROM t GROUP BY state ORDER BY entered DESC;
+```
+
+```sql
+-- tickets passed between groups more than twice
+SELECT i.number, count(*) AS handoffs
+FROM servicenow_history('sn', 'incident', fields := ['assignment_group'], since := now() - INTERVAL 30 DAY) h
+JOIN sn.incident i USING (sys_id)
+GROUP BY i.number HAVING count(*) > 2 ORDER BY handoffs DESC;
+```
+
 ## Recipes for the platform's own tables
 
 These read platform tables a test mock does not have; check the table and column names with `DESCRIBE` on the instance
@@ -91,6 +123,7 @@ GROUP BY ALL ORDER BY users DESC;
 
 ```sql
 -- needs a real instance
+-- and read access to sys_security_acl (security_admin; a plain user gets 403)
 SELECT name, operation.display AS operation, admin_overrides, script IS NOT NULL AS has_script
 FROM sn.sys_security_acl
 WHERE active AND name LIKE 'incident%'
@@ -101,6 +134,7 @@ ORDER BY name, operation;
 
 ```sql
 -- needs a real instance
+-- and read access to sys_app and its scope field (admin; a plain user sees no apps)
 SELECT name, scope, version, active FROM sn.sys_app ORDER BY name;
 SET VARIABLE app = (SELECT sys_id FROM sn.sys_app WHERE scope = 'x_acme_onboarding');
 SELECT sys_class_name, count(*) AS files
@@ -113,6 +147,7 @@ compare an app's files by `sys_update_name` and `sys_updated_on`:
 
 ```sql
 -- needs a real instance
+-- and read access to sys_app and its scope field (admin; a plain user sees no apps)
 ATTACH 'acme-dev.service-now.com' AS dev (TYPE servicenow);
 SET VARIABLE dev_app = (SELECT sys_id FROM dev.sys_app WHERE scope = 'x_acme_onboarding');
 SET VARIABLE prod_app = (SELECT sys_id FROM sn.sys_app WHERE scope = 'x_acme_onboarding');
@@ -131,6 +166,7 @@ ORDER BY diff, file;
 
 ```sql
 -- needs a real instance
+-- and read access to sys_update_xml (admin; a plain user gets 403)
 SELECT type, action, count(*) AS changes
 FROM sn.sys_update_xml
 WHERE update_set.display = 'Onboarding 1.4'

@@ -183,7 +183,7 @@ def session(name: str, text: str) -> str:
 BAD_EXAMPLES = {
     "a parameter that does not exist, in prose":
         "Group with `servicenow_aggregate('sn', 'incident', group := ['priority'])`.",
-    "a function that does not exist": "Use `servicenow_history('sn', 'incident')`.",
+    "a function that does not exist": "Use `servicenow_flows('sn', 'incident')`.",
     "a setting that does not exist": "`SET servicenow_max_stream = 4`",
     "an ATTACH option that does not exist": "```text\nATTACH 'acme.service-now.com' AS snw (TYPE servicenow, WRITABLE true);\n```",
     "a literal password": "CREATE SECRET s (TYPE servicenow, INSTANCE 'acme', USERNAME 'u', PASSWORD 'hunter2');",
