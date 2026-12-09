@@ -1,6 +1,6 @@
-# name: test/sql/mock/html_text.test
+# name: test/sql/servicenow_html_text.test
 # description: servicenow_html_text(): an HTML field as a reader sees it, without hidden text
-# group: [servicenow_mock]
+# group: [servicenow]
 
 require servicenow
 
