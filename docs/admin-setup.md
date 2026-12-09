@@ -1,7 +1,7 @@
 # Setting up ServiceNow for DuckDB
 
 For the ServiceNow administrator who prepares the user and, if needed, the OAuth application that DuckDB logs in with.
-The [README](../README.md#connect) shows the DuckDB side.
+The [README](../README.md#-connect) shows the DuckDB side.
 
 ## The user
 
@@ -68,6 +68,6 @@ certificate on every connection, the token endpoint included. This is tested aga
   call.
 - Apart from the instance, one telemetry request goes to DataZoo's PostHog project (`https://eu.i.posthog.com`) when the
   extension loads, unless `DATAZOO_DISABLE_TELEMETRY=1`. It holds no ServiceNow data; the
-  [README](../README.md#telemetry) lists what it holds.
+  [README](../README.md#-telemetry) lists what it holds.
 - Two requests at a time by default (`servicenow_max_streams`), fewer when the instance throttles. Other integrations share the
   same capacity: agree on a higher number with the people who run the instance.

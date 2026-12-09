@@ -1,41 +1,21 @@
-# duckdb-servicenow
+<h1 align="center">DuckDB ServiceNow</h1>
+<p align="center"><strong>Query, change and mirror ServiceNow with SQL</strong></p>
 
-A DuckDB extension that attaches a ServiceNow instance as a SQL catalog: every table your user may read
-becomes a SQL table, and filters run on the instance where possible.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSL%201.1-blue.svg" alt="License: BSL 1.1"></a>
+  <a href="https://duckdb.org/community_extensions/extensions/servicenow"><img src="https://img.shields.io/badge/DuckDB-2.0.1%20%7C%201.5.6-green.svg" alt="DuckDB 2.0.1 | 1.5.6"></a>
+  <a href="https://github.com/DataZooDE/duckdb-servicenow/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/duckdb-servicenow/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build"></a>
+  <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg" alt="Linux | macOS | Windows">
+</p>
 
-**Status:** reads with filter pushdown and parallel streams; `INSERT`, `UPDATE` and `DELETE` (sent at `COMMIT`), also through
-import sets and IRE; an incremental mirror into any DuckDB database, DuckLake included; logins with a password, OAuth client
-credentials, a browser sign-in (authorization code) or a JWT, optionally with a client certificate. Tested on DuckDB 2.0.1 and
-1.5.6 against a mock ServiceNow, and against a real ServiceNow developer instance.
+A DuckDB extension that attaches a ServiceNow instance as a SQL catalog. Every table your user may read becomes a SQL
+table: filter, join and aggregate it with DuckDB, change records in a transaction, or keep an incremental copy in your own
+database or DuckLake. Filters run on the instance where possible.
 
-- Setting up the ServiceNow side (user, roles, OAuth applications): [docs/admin-setup.md](docs/admin-setup.md)
-- How it works inside: [docs/architecture.md](docs/architecture.md); why it behaves as it does: [docs/decisions.md](docs/decisions.md)
-- Measured speed: [docs/perf.md](docs/perf.md)
-
-## Install
-
-From DuckDB's community extensions, signed, for DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64):
-
-```text
-INSTALL servicenow FROM community;
-LOAD servicenow;
-```
-
-**The newest builds** of `main` are on DataZoo's extension repository. They are not signed, so start DuckDB with
-`duckdb -unsigned`, which turns off the signature check for every extension that process loads; the extension runs with your
-ServiceNow credentials, so install from this address only. In Python: `duckdb.connect(config={'allow_unsigned_extensions': 'true'})`.
-
-```text
-INSTALL servicenow FROM 'https://get.erpl.io';
-LOAD servicenow;
-```
-
-To build it yourself, see [Build and test](#build-and-test); then load the file instead:
-`LOAD 'build/release/extension/servicenow/servicenow.duckdb_extension';`
-
-## First query
+## 🚀 Quick start
 
 ```sql
+INSTALL servicenow FROM community;
 LOAD servicenow;
 
 CREATE SECRET acme_login (TYPE servicenow, INSTANCE 'https://acme.service-now.com',
@@ -53,20 +33,77 @@ ORDER BY number;
 `getenv` is a function of the DuckDB CLI: set `SN_PASSWORD` before you start it (a password typed into the CLI is saved in
 `~/.duckdb_history`). In Python, read it with `os.environ['SN_PASSWORD']` and put it into the statement, doubling any single quote.
 
-## Telemetry
+## ✨ Key features
 
-On by default. When it loads, the extension sends one request to DataZoo's PostHog project (`https://eu.i.posthog.com`)
-with three events: `extension_loaded`, the same under its old name `extension_load`, and `$groupidentify`, which ties them
-to the deployment. They hold the extension and DuckDB versions, the operating system, architecture and platform, whether it runs in
-CI or a container, a random id of the process, and a deployment id: a salted SHA-256 hash of the operating system's machine
-id, else of the network card's address, else of the process id. As with any request, PostHog sees the sending IP address.
-They never hold instance addresses, table names, queries or credentials, and nothing is sent later. The fields are those of
-the shared DataZoo schema (`posthog-telemetry/TELEMETRY-SCHEMA.md`).
+### 🔎 Read
+- **Every table is a SQL table**, with ServiceNow's types: references and choices are structs (`caller_id.display`, `priority.value`)
+- **Filters run on the instance** (`=`, `IN`, ranges, `LIKE`, `IS NULL`, references by name), and `EXPLAIN` shows what is sent
+- **Top-N on the instance**: the newest ten incidents are one small request
+- **Parallel streams** for large tables, throttled when the instance is busy
+- **Counts and sums computed by ServiceNow** with `servicenow_aggregate`
 
-To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before DuckDB starts. The setting
-`servicenow_telemetry_enabled` comes too late for these events.
+### 📝 Write
+- **`INSERT`, `UPDATE`, `DELETE` sent at `COMMIT`**, in batches, with a row per change in `servicenow_last_commit()`
+- **Checks what ServiceNow stored**: business rules and field ACLs that changed a value show up as `different`
+- **Guard rails**: read-only by default, deletes need `ALLOW_DELETE`, limits per transaction
+- **Import sets and IRE** for writes that go through transform maps or the CMDB's identification rules
 
-## Connect
+### 🪞 Mirror
+- **`servicenow_sync`** keeps a copy in any DuckDB database or DuckLake: changed records, new fields and deleted records
+- **One transaction per run**, with its history in `_servicenow.sync_runs`, so a nightly job is a short SQL script run by cron
+
+### 🔐 Logins
+- **Password, OAuth client credentials, browser sign-in or JWT**, optionally with a client certificate (mTLS)
+- **`ATTACH 'acme.service-now.com'`** finds the secret for the instance; credentials go only to that instance
+
+### 🧰 When SQL is not enough
+- **Encoded queries** pasted from a ServiceNow list: `servicenow_query`
+- **Choice lists** as a form shows them: `servicenow_choices`
+- **Any REST API** of the instance with the same login: `servicenow_request`
+
+### ✅ Tested
+- **DuckDB 2.0.1 and 1.5.6** on Linux, macOS and Windows
+- **Against a mock ServiceNow and a real instance**; every SQL block in this README runs in the test suite
+
+## 📋 Contents
+
+- [Install](#-install)
+- [Connect](#-connect)
+- [References and choices are structs](#-references-and-choices-are-structs)
+- [Check your data](#-check-your-data)
+- [What runs on the instance](#-what-runs-on-the-instance)
+- [Change records](#-change-records)
+- [Write through import sets and IRE](#-write-through-import-sets-and-ire)
+- [Mirror a table into a local database](#-mirror-a-table-into-a-local-database)
+- [Encoded queries, choice lists and the REST API](#-encoded-queries-choice-lists-and-the-rest-api)
+- [Large tables](#-large-tables)
+- [Settings](#-settings) and [Functions](#-functions)
+- [Build and test](#-build-and-test)
+- [Documentation](#-documentation)
+- [Telemetry](#-telemetry) and [License](#-license)
+
+## 📦 Install
+
+From DuckDB's community extensions, signed, for DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64):
+
+```text
+INSTALL servicenow FROM community;
+LOAD servicenow;
+```
+
+**The newest builds** of `main` are on DataZoo's extension repository. They are not signed, so start DuckDB with
+`duckdb -unsigned`, which turns off the signature check for every extension that process loads; the extension runs with your
+ServiceNow credentials, so install from this address only. In Python: `duckdb.connect(config={'allow_unsigned_extensions': 'true'})`.
+
+```text
+INSTALL servicenow FROM 'https://get.erpl.io';
+LOAD servicenow;
+```
+
+To build it yourself, see [Build and test](#-build-and-test); then load the file instead:
+`LOAD 'build/release/extension/servicenow/servicenow.duckdb_extension';`
+
+## 🔐 Connect
 
 | Provider | Options |
 |---|---|
@@ -77,7 +114,7 @@ To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before
 | any of them, for mTLS | `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH` (absolute, both or neither; the key must belong to the certificate) |
 
 - **`INSTANCE`** is the URL, the host name, or just the instance name (`acme`). Only `https` is accepted (tests may allow
-  `http` on loopback, see [Settings](#settings)). Check it carefully: the credentials are sent there.
+  `http` on loopback, see [Settings](#-settings)). Check it carefully: the credentials are sent there.
 - **`CREATE SECRET` does not contact the instance** (key and certificate files are checked locally). `servicenow_ping`
   does, with the same request `ATTACH` makes.
 - **`ATTACH 'acme.service-now.com'` finds its secret:** the path is the instance's host, without `https://` (DuckDB 1.5
@@ -85,7 +122,7 @@ To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before
   several secrets for one instance, for example a service account and your own login, name one:
   `ATTACH 'acme.service-now.com' AS sn (TYPE servicenow, SECRET acme_login)`.
 - **`ATTACH` is read-only** unless you add `READ_ONLY false`; deleting also needs `ALLOW_DELETE true`. See
-  [Change records](#change-records).
+  [Change records](#-change-records).
 - **Keep secrets out of scripts:** `PASSWORD getenv('SN_PASSWORD')`, `CLIENT_SECRET getenv('SN_CLIENT_SECRET')`.
   `CREATE PERSISTENT SECRET` writes every option, passwords and client secrets included, **unencrypted** to
   `~/.duckdb/stored_secrets`. Prefer a temporary secret; if you persist one, keep that directory private (mode 700) and out of
@@ -151,7 +188,7 @@ complete, too.
 A field added in ServiceNow shows up after an hour (`servicenow_metadata_ttl`), or at once after
 `SELECT * FROM servicenow_refresh_metadata('sn', 'incident');`
 
-## References and choices are structs
+## 🧩 References and choices are structs
 
 | Member | Reference (`caller_id`) | Choice (`priority`) |
 |---|---|---|
@@ -182,7 +219,7 @@ Comparing the struct itself is the most common first mistake:
 The last check refuses only values with a space. For a reference keyed by another field, whose values may hold spaces,
 `SET servicenow_check_reference_values = false`.
 
-## Check your data
+## 🩺 Check your data
 
 - **Missing rows or columns full of NULL can be a rights problem.** ServiceNow hides records and fields the
   user may not read, without an error. Compare `SELECT count(*)` with the number of records an administrator sees in the ServiceNow list.
@@ -194,7 +231,7 @@ SELECT count(*) FROM sn.incident WHERE assigned_to IS NULL;
 SELECT * FROM servicenow_conversion_failures();
 ```
 
-## What runs on the instance
+## ⚡ What runs on the instance
 
 `EXPLAIN` shows the encoded query each scan sends; `none (reads the whole table)` means every row is
 transferred and filtered in DuckDB.
@@ -260,7 +297,7 @@ SELECT active, count(*), max(sys_updated_on) FROM sn.incident GROUP BY active;
 RESET servicenow_aggregate_pushdown;
 ```
 
-## Change records
+## 📝 Change records
 
 ```sql
 ATTACH 'acme.service-now.com' AS snw (TYPE servicenow, READ_ONLY false);
@@ -339,7 +376,7 @@ ATTACH 'acme.service-now.com' AS snd (TYPE servicenow, READ_ONLY false, ALLOW_DE
 DELETE FROM snd.incident WHERE correlation_id = 'readme';
 ```
 
-## Write through import sets and IRE
+## 🏭 Write through import sets and IRE
 
 Where the platform team wants its transform maps or the CMDB's identification rules to decide, `WRITE_ROUTES` sends writes there:
 
@@ -367,11 +404,11 @@ SELECT transform_status, target_sys_id, ire_result->>'$.operation' FROM servicen
   sent, and nothing is repeated: check by the coalesce or identifying fields first.
 - Without a route, a staging table is written with the Table API like any table.
 
-## Mirror a table into a local database
+## 🪞 Mirror a table into a local database
 
 `servicenow_sync` keeps a copy of a table in any attached DuckDB database and brings it up to date on every run: changed
 records, new fields and deleted records. Use a database file or DuckLake, so the copy outlives the session. A nightly job
-is a script: the lines of [First query](#first-query) up to and including the `ATTACH`, then:
+is a script: the lines of [Quick start](#-quick-start) up to and including the `ATTACH`, then:
 
 ```sql
 -- every night, also the first time
@@ -429,7 +466,7 @@ leaves no row, so check the exit status.
 
 Build reports and your own tables on the mirror with plain SQL: it is a local table.
 
-## Encoded queries, choice lists and the REST API
+## 🧰 Encoded queries, choice lists and the REST API
 
 **`servicenow_query(catalog, table, encoded_query)`** reads the records of an encoded query, with the columns of the table. Paste a
 filter from a ServiceNow list (*Copy query*) as it is; how the list was sorted does not matter. `^NQ` (a new query, OR'ed with
@@ -482,7 +519,7 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
   or 504, and with OAuth after a 401 with a new token: use `GET` only for endpoints that are safe to repeat. Each mention of
   the call in a query is a call of its own.
 
-## Large tables
+## 📈 Large tables
 
 - **Name the columns you need.** ServiceNow takes time per field: on a developer instance, 1,000 records of `cmdb_ci` took
   1 second with 5 fields, 6 seconds with all of them, and 10 seconds when the `.display` members were read too.
@@ -506,7 +543,7 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 - **A scan is not a snapshot.** A record created, changed or deleted while the scan runs may appear in its old state, its new
   state or not at all. That is why `servicenow_sync` reads with an overlap.
 
-## Settings
+## 🔧 Settings
 
 | Setting | Default | |
 |---|---|---|
@@ -525,12 +562,12 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 | `servicenow_ca_cert_file` | | CA bundle for TLS (default: `SSL_CERT_FILE`, else the system store). |
 | `servicenow_login_timeout` | `300` | Seconds `servicenow_login` waits for the browser. |
 | `servicenow_login_browser_command` | | A program that opens the login URL (absolute path, `SET GLOBAL` only). |
-| `servicenow_telemetry_enabled` | `true` | Telemetry sent after loading; there is none (see [Telemetry](#telemetry)). |
+| `servicenow_telemetry_enabled` | `true` | Telemetry sent after loading; there is none (see [Telemetry](#-telemetry)). |
 | `servicenow_allow_insecure_loopback` | `false` | For tests only: allow `http://` on `127.0.0.1` or `localhost`. |
 
 The full descriptions: `SELECT name, value, description FROM duckdb_settings() WHERE name LIKE 'servicenow%';`
 
-## Functions
+## 📚 Functions
 
 | Function | Returns |
 |---|---|
@@ -550,7 +587,7 @@ The full descriptions: `SELECT name, value, description FROM duckdb_settings() W
 
 `servicenow_mock_http` reaches only `http://` addresses on loopback and exists for the test suites.
 
-## Build and test
+## 🔨 Build and test
 
 ```bash
 git submodule update --init --recursive
@@ -573,6 +610,34 @@ make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 | API assumptions, mock and real instance | `mock/contract/` |
 | ServiceNow mock (Flask + DuckDB) | `mock/` |
 
-## License
+## 📖 Documentation
 
-Business Source License 1.1, see [LICENSE](LICENSE).
+- [docs/admin-setup.md](docs/admin-setup.md): the ServiceNow side: user, roles, OAuth applications, what is sent where
+- [docs/architecture.md](docs/architecture.md): how it works inside
+- [docs/decisions.md](docs/decisions.md): why it behaves as it does
+- [docs/perf.md](docs/perf.md): measured speed
+
+Found a bug or a confusing error? [Open an issue](https://github.com/DataZooDE/duckdb-servicenow/issues).
+
+## 📊 Telemetry
+
+On by default. When it loads, the extension sends one request to DataZoo's PostHog project (`https://eu.i.posthog.com`)
+with three events: `extension_loaded`, the same under its old name `extension_load`, and `$groupidentify`, which ties them
+to the deployment. They hold the extension and DuckDB versions, the operating system, architecture and platform, whether it runs in
+CI or a container, a random id of the process, and a deployment id: a salted SHA-256 hash of the operating system's machine
+id, else of the network card's address, else of the process id. As with any request, PostHog sees the sending IP address.
+They never hold instance addresses, table names, queries or credentials, and nothing is sent later. The fields are those of
+the shared DataZoo schema (`posthog-telemetry/TELEMETRY-SCHEMA.md`).
+
+To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before DuckDB starts. The setting
+`servicenow_telemetry_enabled` comes too late for these events.
+
+## 📄 License
+
+**Business Source License 1.1**, see [LICENSE](LICENSE) for the full terms.
+
+- ✅ **Production use** inside your organisation, development and research
+- ❌ **Not as a hosted or embedded offering** to third parties
+- 🔄 **Becomes MPL 2.0** five years after first publication
+
+ServiceNow is a trademark of ServiceNow, Inc. This project is not affiliated with or endorsed by ServiceNow.

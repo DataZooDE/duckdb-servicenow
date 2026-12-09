@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the README's ```sql blocks as one session, top to bottom, in a stock DuckDB CLI against the mock.
 
-A reader follows the page the same way. Its first block loads the installed extension (`LOAD servicenow;`); here that is
+A reader follows the page the same way. Its first block installs and loads the extension; here that is
 the build under test. The instance and user are replaced by the mock's, the password comes from SN_PASSWORD, and
 /srv/mirror/ is a temporary directory. The nightly block then runs again in a new process started in another directory,
 as a scheduler does. Usage: CLI=<duckdb> scripts/with_mock.sh python3 scripts/run_readme.py
@@ -24,9 +24,11 @@ def main() -> int:
     # a login needs a browser: test/sql/mock/auth_code.test runs the same calls with a stand-in browser
     interactive = [b for b in blocks if "servicenow_login(" in b]
     blocks = [b for b in blocks if b not in interactive]
-    if "duckdb -unsigned" not in text or not blocks or not blocks[0].startswith("LOAD servicenow;"):
-        print("FAIL: the README must say how to start DuckDB (-unsigned), and its first SQL must LOAD the extension")
+    install = "INSTALL servicenow FROM community;\n"
+    if "duckdb -unsigned" not in text or not blocks or not blocks[0].startswith(install + "LOAD servicenow;"):
+        print("FAIL: the README must say how to start DuckDB (-unsigned), and its first SQL must INSTALL and LOAD the extension")
         return 1
+    blocks[0] = blocks[0][len(install):]  # the reader installs it; here the build under test is loaded
     built = f"LOAD '{ROOT / 'build/release/extension/servicenow/servicenow.duckdb_extension'}';"
     def session(parts: list[str], db: str, cwd: str) -> str:
         # the reader installed it; here it is the build under test
