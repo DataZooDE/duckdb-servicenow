@@ -413,6 +413,7 @@ def create_app() -> Flask:
             check_rules(row["sys_class_name"], "delete", sys_id)
             store.delete(table, sys_id)
             store.insert("sys_audit_delete", {"tablename": row["sys_class_name"], "documentkey": sys_id}, user=g.user)
+            store.audit(row["sys_class_name"], sys_id, "DELETED", "DELETED", "DELETED", -1, g.user)
         return Response(status=204)
 
     # ------------------------------------------------------------ aggregate api

@@ -1,0 +1,190 @@
+# name: test/sql/mock/history.test
+# description: servicenow_history(): the field changes of a table from sys_audit, only for records and fields the user may read
+# group: [servicenow_mock]
+
+require servicenow
+
+require json
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET sn, READ_ONLY false);
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM servicenow_history('sn', 'incident'));
+----
+sys_id	VARCHAR
+field	VARCHAR
+old_value	STRUCT("value" VARCHAR, display VARCHAR)
+new_value	STRUCT("value" VARCHAR, display VARCHAR)
+changed_at	TIMESTAMP WITH TIME ZONE
+changed_by	VARCHAR
+seq	INTEGER
+
+# nothing changed yet: inserts are not audited
+query I
+SELECT count(*) FROM servicenow_history('sn', 'incident');
+----
+0
+
+statement ok
+SET VARIABLE a = (SELECT sys_id FROM sn.incident WHERE state.value = '1' ORDER BY number LIMIT 1);
+
+statement ok
+SET VARIABLE b = (SELECT sys_id FROM sn.incident WHERE state.value = '1' ORDER BY number LIMIT 1 OFFSET 1);
+
+statement ok
+SET VARIABLE user_b = (SELECT sys_id FROM sn.sys_user WHERE user_name <> 'admin' ORDER BY user_name LIMIT 1);
+
+statement ok
+UPDATE snw.incident SET state = {'value': '2'}, assigned_to = {'value': getvariable('user_b')}, active = false
+WHERE sys_id = getvariable('a');
+
+statement ok
+UPDATE snw.incident SET work_notes = 'Called the vendor', short_description = 'renamed' WHERE sys_id = getvariable('a');
+
+statement ok
+UPDATE snw.incident SET state = {'value': '3'} WHERE sys_id = getvariable('b');
+
+# values as stored and as a form shows them: the choice label, the referenced record's display value, booleans as text
+query IIIIII
+SELECT field, old_value.value, old_value.display, new_value.display, changed_by, seq - min(seq) OVER () AS update_no
+FROM servicenow_history('sn', 'incident') WHERE sys_id = getvariable('a') AND field IN ('state', 'active', 'work_notes')
+ORDER BY seq, field;
+----
+active	true	true	false	admin	0
+state	1	New	In Progress	admin	0
+work_notes	NULL	NULL	Called the vendor	admin	1
+
+query I
+SELECT new_value.display = (SELECT name FROM sn.sys_user WHERE sys_id = getvariable('user_b'))
+FROM servicenow_history('sn', 'incident') WHERE sys_id = getvariable('a') AND field = 'assigned_to';
+----
+true
+
+# fields := sends the list; query := limits the records, as an encoded query on the table
+query II
+SELECT sys_id = getvariable('b'), new_value.value FROM servicenow_history('sn', 'incident', fields := ['state'], query := 'state=3');
+----
+true	3
+
+# since and until: the time of the change
+query I
+SELECT count(*) FROM servicenow_history('sn', 'incident', since := now() + INTERVAL 1 HOUR);
+----
+0
+
+query I
+SELECT count(*) > 0 FROM servicenow_history('sn', 'incident', since := now() - INTERVAL 1 HOUR, until := now() + INTERVAL 1 HOUR);
+----
+true
+
+# sys_audit ignores ServiceNow's row ACLs: records the user may not read are left out
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[{"table": "incident", "hide": "state=3"}]');
+
+query I
+SELECT count(*) FROM sn.sys_audit WHERE documentkey = getvariable('b');
+----
+1
+
+query I
+SELECT count(*) FROM servicenow_history('sn', 'incident') WHERE sys_id = getvariable('b');
+----
+0
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
+
+# and its field ACLs: a field the user may not read is left out, and naming it is an error
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field_acls', '[{"table": "task", "field": "short_description"}]');
+
+query I
+SELECT count(*) FROM servicenow_history('sn', 'incident') WHERE field = 'short_description';
+----
+0
+
+query I
+SELECT count(*) FROM servicenow_history('sn', 'incident') WHERE field = 'state';
+----
+2
+
+statement error
+SELECT * FROM servicenow_history('sn', 'incident', fields := ['state', 'short_description']);
+----
+servicenow_history: you may not read the field short_description of incident, so its changes are not shown (sys_audit would show them). Leave it out of fields
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field_acls', '[]');
+
+# a field the table does not have
+statement error
+SELECT * FROM servicenow_history('sn', 'incident', fields := ['stat']);
+----
+servicenow_history: incident has no field stat
+
+# deleted records are left out, and so is the audit row of the delete
+statement ok
+ATTACH '' AS snd (TYPE servicenow, SECRET sn, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+DELETE FROM snd.incident WHERE sys_id = getvariable('b');
+
+query I
+SELECT count(*) FROM servicenow_history('sn', 'incident') WHERE sys_id = getvariable('b') OR field = 'DELETED';
+----
+0
+
+# password fields are never shown, even to a user who may read them
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field', '{"table": "incident", "name": "u_pin", "internal_type": "password2"}');
+
+statement ok
+SELECT * FROM servicenow_refresh_metadata('sn', 'incident');
+
+statement ok
+SELECT http_status FROM servicenow_request('snw', 'PATCH', '/api/now/table/incident/' || getvariable('a'), body := '{"u_pin": "4711"}');
+
+query I
+SELECT count(*) FROM sn.sys_audit WHERE documentkey = getvariable('a') AND fieldname = 'u_pin';
+----
+1
+
+query I
+SELECT count(*) FROM servicenow_history('sn', 'incident') WHERE field = 'u_pin';
+----
+0
+
+statement error
+SELECT * FROM servicenow_history('sn', 'incident', fields := ['u_pin']);
+----
+servicenow_history: u_pin of incident is a password field; its changes are never shown
+
+# arguments
+statement error
+SELECT * FROM servicenow_history('sn', NULL);
+----
+servicenow_history: the catalog and the table must not be NULL
+
+statement error
+SELECT * FROM servicenow_history('nosuch', 'incident');
+----
+nosuch

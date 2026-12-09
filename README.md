@@ -41,6 +41,7 @@ ORDER BY number;
 - **Top-N on the instance**: the newest ten incidents are one small request
 - **Parallel streams** for large tables, throttled when the instance is busy
 - **Counts and sums computed by ServiceNow** with `servicenow_aggregate`
+- **Record history** from ServiceNow's audit, for process analysis, only for records and fields you may read
 
 ### 📝 Write
 - **`INSERT`, `UPDATE`, `DELETE` sent at `COMMIT`**, in batches, with a row per change in `servicenow_last_commit()`
@@ -76,6 +77,7 @@ ORDER BY number;
 - [Write through import sets and IRE](#-write-through-import-sets-and-ire)
 - [Mirror a table into a local database](#-mirror-a-table-into-a-local-database)
 - [Encoded queries, choice lists and the REST API](#-encoded-queries-choice-lists-and-the-rest-api)
+- [Record history](#-record-history)
 - [Large tables](#-large-tables)
 - [Settings](#-settings) and [Functions](#-functions)
 - [Build and test](#-build-and-test)
@@ -519,6 +521,44 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
   or 504, and with OAuth after a 401 with a new token: use `GET` only for endpoints that are safe to repeat. Each mention of
   the call in a query is a call of its own.
 
+## 🕓 Record history
+
+**`servicenow_history(catalog, table, fields := [...], query := ..., since := ..., until := ...)`** returns the field changes
+of a table's records, one row per changed field: `sys_id`, `field`, `old_value` and `new_value` (each with `value`, as stored,
+and `display`, as a form shows it), `changed_at`, `changed_by` (a `user_name`) and `seq` (the record's update number). It
+reads ServiceNow's audit, so the table must be audited (most task tables are).
+
+```sql
+SELECT i.number, h.old_value.display AS from_state, h.new_value.display AS to_state, h.changed_at, h.changed_by
+FROM servicenow_history('sn', 'incident', fields := ['state'], since := now() - INTERVAL 30 DAY) h
+JOIN sn.incident i USING (sys_id)
+ORDER BY i.number, h.seq;
+```
+
+How long tickets stay in each state, a start for process analysis:
+
+```sql
+WITH t AS (
+  SELECT new_value.display AS state, changed_at,
+         lead(changed_at) OVER (PARTITION BY sys_id ORDER BY seq) AS left_at
+  FROM servicenow_history('sn', 'incident', fields := ['state'], since := now() - INTERVAL 90 DAY))
+SELECT state, count(*) AS entered, round(median(epoch(coalesce(left_at, now()) - changed_at)) / 3600, 1) AS median_hours
+FROM t GROUP BY state ORDER BY entered DESC;
+```
+
+- **Only what you may read.** ServiceNow's audit table has rights of its own: whoever may read `sys_audit` sees the changes of
+  every record and field, also those hidden on the table. `servicenow_history` shows a change only if you may read the record
+  on the table (checked for each record) and the field (checked once per field); password fields never. A field in `fields`
+  that you may not read is an error; without `fields`, such fields are left out. Do not query `sn.sys_audit` or
+  `sn.sys_journal_field` directly where this matters, and do not give their read right to people who should not see everything.
+- **`query`** is an encoded query on the table, as in `servicenow_query`: only changes of records that match it now.
+  `since` and `until` limit the time of the change, and are sent to the instance with the table name and `fields`.
+- **What a change holds:** times as UTC text, references as the `sys_id` (`display`: the record's name, if you may read it),
+  choices as the stored code (`display`: the label), booleans as `true`/`false`, a journal entry (`work_notes`, `comments`)
+  as the new text without an old value. `changed_by` is a `user_name`: join `sn.sys_user` on `user_name`, not `sys_id`.
+- Changes are recorded under the record's own table: for incidents ask `incident`, not `task`. Creating a record is not a
+  change; deleted records are left out.
+
 ## 📈 Large tables
 
 - **Name the columns you need.** ServiceNow takes time per field: on a developer instance, 1,000 records of `cmdb_ci` took
@@ -577,6 +617,7 @@ The full descriptions: `SELECT name, value, description FROM duckdb_settings() W
 | `servicenow_query(catalog, table, encoded_query)` | the records of an encoded query |
 | `servicenow_aggregate(catalog, table, ...)` | counts and sums computed by the instance |
 | `servicenow_choices(catalog, table, field)` | a dropdown's entries |
+| `servicenow_history(catalog, table, ...)` | field changes from the audit: `sys_id`, `field`, `old_value`, `new_value`, `changed_at`, `changed_by`, `seq` |
 | `servicenow_request(catalog, method, path, ...)` | one REST call: `http_status`, `headers`, `body` |
 | `servicenow_last_commit()` | one row per change of the last `COMMIT`: `seq`, `instance`, `table_name`, `op`, `route`, `sys_id`, `status`, `verification`, `http_status`, `error_message`, `error_detail`, `transform_status`, `ire_result`, `target_table`, `target_sys_id` |
 | `servicenow_conversion_failures()` | values that did not parse in this connection: `table_name`, `column_name`, `sys_id`, `value`, `duckdb_type` |

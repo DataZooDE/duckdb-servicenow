@@ -25,6 +25,7 @@ STORAGE = {
     "journal_input": "VARCHAR",
     "reference": "VARCHAR",
     "glide_list": "VARCHAR",
+    "password2": "VARCHAR",
     "integer": "INTEGER",
     "longint": "BIGINT",
     "boolean": "BOOLEAN",
@@ -40,7 +41,7 @@ STORAGE = {
 NUMERIC = {"integer", "longint", "decimal", "float", "currency", "glide_duration"}
 TEMPORAL = {"glide_date_time", "due_date", "glide_date"}
 STRINGY = {"GUID", "string", "translated_text", "html", "email", "url", "sys_class_name",
-           "journal_input", "reference", "glide_list"}
+           "journal_input", "reference", "glide_list", "password2"}
 
 
 @dataclass(frozen=True)
@@ -223,6 +224,20 @@ def _install() -> None:
         Field("element", "string", "Element", max_length=80),
         Field("element_id", "GUID", "Element ID", max_length=32),
         Field("value", "string", "Value", max_length=4000, display=True),
+    ]))
+    # one row per changed field of an update, as text: '1'/'0' for booleans, UTC times, sys_ids for references; a journal
+    # entry has oldvalue 'JOURNAL FIELD ADDITION'; a delete is fieldname 'DELETED' with record_checkpoint -1. Inserts are
+    # not audited. Like on an instance, its read ACL is the table's own, not that of the audited records.
+    define(Table("sys_audit", "Audit", fields=_sys(False) + [
+        Field("tablename", "string", "Table name", max_length=80),
+        Field("fieldname", "string", "Field name", max_length=80),
+        Field("documentkey", "string", "Document key", max_length=32),
+        Field("oldvalue", "string", "Old value", max_length=8000),
+        Field("newvalue", "string", "New value", max_length=8000),
+        Field("user", "string", "User", max_length=255),
+        Field("record_checkpoint", "integer", "Record checkpoint"),
+        Field("internal_checkpoint", "string", "Internal checkpoint", max_length=40),
+        Field("reason", "string", "Reason", max_length=255),
     ]))
     define(Table("sys_audit_delete", "Deleted Record", fields=_sys(False) + [
         Field("tablename", "string", "Table", max_length=80, display=True),

@@ -81,6 +81,17 @@ in [architecture.md](architecture.md).
 | `oauth_jwt_bearer` requires `CLIENT_SECRET`. | Measured: ServiceNow's JWT grant refuses an assertion without the application's client secret. |
 | `JWT_KEY_ID` is optional; without it the assertion has no `kid`. | Measured (`test/sql/pdi/auth_jwt.test`): with one certificate in the JWT verifier map, the instance accepts an assertion without a key id. |
 
+## Record history
+
+| Decision | Why |
+|---|---|
+| `servicenow_history` reads `sys_audit` (by table, time and field on the instance) and shows a row only if the user may read the record on the table: its `sys_id`s are checked with the same chunked query as the mirror (`Present`, `src/ext/sn_internal.cpp`), with `query` applied. | Measured on the developer instance: `sys_audit` held 7 changed knowledge articles, none of which the user could read. Its read ACL is its own. |
+| Fields are checked with one zero-row query (`f1ISNOTEMPTY^ORf2ISNOTEMPTY...^sys_id=0`); a 403 is split until each unreadable field is found; any other answer is an error. A field named in `fields` that is unreadable is an error; otherwise it is left out. | Measured: a condition on a field the user may not read is refused with 403 as a whole, also inside an OR; an unknown field is ignored (200), so fields are also checked against the dictionary. |
+| Password and encrypted fields (`password`, `password2`, `encrypted_text`, `masked`) are never returned. | A rights check is not enough for secrets. |
+| Values stay text (`value` as stored, `display` as a form shows it), not typed per field. | One column holds changes of fields of different types. |
+| `sys_history_line` is not used. | Measured: it is empty until someone opens a record's history in the UI. |
+| Changes are asked for under the record's own table (`tablename`), not its parents. | `sys_audit` records the class of the record. |
+
 ## Telemetry
 
 | Decision | Why |

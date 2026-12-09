@@ -1,0 +1,90 @@
+# name: test/sql/pdi/history.test
+# description: servicenow_history on the developer instance: the transitions of a tagged incident, and sys_audit rows of records the user may not read stay hidden
+# group: [servicenow_pdi]
+
+require servicenow
+
+require icu
+
+require-env SERVICENOW_PDI_URL
+
+require-env SERVICENOW_PDI_USER
+
+require-env SERVICENOW_PDI_PASSWORD
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+CREATE SECRET pdi (TYPE servicenow, INSTANCE '${SERVICENOW_PDI_URL}', USERNAME '${SERVICENOW_PDI_USER}', PASSWORD '${SERVICENOW_PDI_PASSWORD}');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET pdi);
+
+statement ok
+ATTACH '' AS snw (TYPE servicenow, SECRET pdi, READ_ONLY false, ALLOW_DELETE true);
+
+statement ok
+SET VARIABLE tag = 'duckdb-sn-test:history ' || left(md5(gen_random_uuid()::VARCHAR), 12);
+
+statement ok
+SET VARIABLE started = now() - INTERVAL 1 MINUTE;
+
+statement ok
+INSERT INTO snw.incident (short_description, correlation_id) VALUES (getvariable('tag'), 'duckdb-sn-test');
+
+statement ok
+SET VARIABLE id = (SELECT sys_id FROM sn.incident WHERE short_description = getvariable('tag'));
+
+statement ok
+UPDATE snw.incident SET state = {'value': '2'}, work_notes = 'duckdb-sn-test: taken over' WHERE sys_id = getvariable('id');
+
+statement ok
+UPDATE snw.incident SET state = {'value': '3'}, hold_reason = {'value': '1'} WHERE sys_id = getvariable('id');
+
+# both transitions of state, with labels, in order; the work note without the instance's placeholder as its old value
+query III
+SELECT old_value.display, new_value.display, changed_by = '${SERVICENOW_PDI_USER}'
+FROM servicenow_history('sn', 'incident', fields := ['state'], query := 'correlation_id=duckdb-sn-test',
+                        since := getvariable('started'))
+WHERE sys_id = getvariable('id') ORDER BY seq;
+----
+New	In Progress	true
+In Progress	On Hold	true
+
+query II
+SELECT old_value.value IS NULL, new_value.value
+FROM servicenow_history('sn', 'incident', since := getvariable('started')) WHERE sys_id = getvariable('id') AND field = 'work_notes';
+----
+true	duckdb-sn-test: taken over
+
+# without fields: every readable field that changed, the journal field included (the field check covers it)
+query I
+SELECT count(DISTINCT field) >= 3 FROM servicenow_history('sn', 'incident', since := getvariable('started')) WHERE sys_id = getvariable('id');
+----
+true
+
+# sys_audit holds changes of knowledge articles the user may not read; servicenow_history shows none of them
+query I
+SELECT count(*) > 0 FROM (SELECT DISTINCT documentkey FROM sn.sys_audit WHERE tablename = 'kb_knowledge') a
+WHERE documentkey NOT IN (SELECT sys_id FROM sn.kb_knowledge);
+----
+true
+
+query I
+SELECT count(*) FROM servicenow_history('sn', 'kb_knowledge') WHERE sys_id NOT IN (SELECT sys_id FROM sn.kb_knowledge);
+----
+0
+
+# a password field is never shown
+statement error
+SELECT * FROM servicenow_history('sn', 'sys_user', fields := ['user_password']);
+----
+servicenow_history: user_password of sys_user is a password field; its changes are never shown
+
+statement ok
+DELETE FROM snw.incident WHERE sys_id = getvariable('id');
+
+query I
+SELECT count(*) FROM sn.incident WHERE short_description = getvariable('tag');
+----
+0

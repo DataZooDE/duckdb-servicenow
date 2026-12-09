@@ -19,6 +19,19 @@ import duckdb
 from . import registry
 
 
+def audit_text(v: Any) -> str | None:
+    """A value as sys_audit stores it."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, dt.datetime):
+        return v.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
 def now() -> dt.datetime:
     return dt.datetime.now(dt.UTC).replace(tzinfo=None)
 
@@ -221,6 +234,22 @@ class Store:
         return row["sys_id"]
 
     def update(self, table: str, sys_id: str, values: dict[str, Any], user: str = "admin") -> None:
+        before = self.get(table, sys_id) if table not in ("sys_audit",) else None
+        self._update(table, sys_id, values, user)
+        if before is not None:
+            after = self.get(table, sys_id) or {}
+            for name in values:
+                if name.startswith("sys_") or audit_text(before.get(name)) == audit_text(after.get(name)):
+                    continue
+                self.audit(before["sys_class_name"], sys_id, name, audit_text(before.get(name)),
+                           audit_text(after.get(name)), after.get("sys_mod_count", 0), user)
+
+    def audit(self, table: str, sys_id: str, field: str, old: Any, new: Any, checkpoint: int, user: str) -> None:
+        self.insert("sys_audit", {"tablename": table, "fieldname": field, "documentkey": sys_id, "oldvalue": old,
+                                  "newvalue": new, "user": user, "record_checkpoint": checkpoint,
+                                  "internal_checkpoint": f"{checkpoint:018x}"}, user=user)
+
+    def _update(self, table: str, sys_id: str, values: dict[str, Any], user: str = "admin") -> None:
         values = dict(values)
         values["sys_updated_on"] = now()
         values["sys_updated_by"] = user

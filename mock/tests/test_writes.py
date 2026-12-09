@@ -130,3 +130,18 @@ def test_duration_is_written_in_the_format_it_is_read(client):
     r = client.post(f"{T}/incident", json={"short_description": "d", "business_duration": "1970-01-02 03:04:05"})
     assert r.status_code == 201
     assert r.json()["result"]["business_duration"] == "1970-01-02 03:04:05"
+
+
+def test_sys_audit_records_updates_journals_and_deletes_as_an_instance_does(client):
+    sid = client.post(f"{T}/incident", json={"short_description": "audited", "active": "true", "state": "1"}).json()["result"]["sys_id"]
+    audit = lambda: client.get(f"{T}/sys_audit", params={"sysparm_query": f"documentkey={sid}^ORDERBYsys_created_on",
+                                                         "sysparm_fields": "fieldname,oldvalue,newvalue,record_checkpoint,tablename"}).json()["result"]
+    assert audit() == []  # inserts are not audited
+    client.patch(f"{T}/incident/{sid}", json={"state": "2", "active": "false", "work_notes": "on it"})
+    rows = {r["fieldname"]: r for r in audit()}
+    assert rows["state"]["oldvalue"] == "1" and rows["state"]["newvalue"] == "2"
+    assert rows["active"]["oldvalue"] == "1" and rows["active"]["newvalue"] == "0"
+    assert rows["work_notes"]["oldvalue"] == "JOURNAL FIELD ADDITION" and rows["work_notes"]["newvalue"] == "on it"
+    assert rows["state"]["record_checkpoint"] == "1" and rows["state"]["tablename"] == "incident"
+    client.delete(f"{T}/incident/{sid}")
+    assert [r for r in audit() if r["fieldname"] == "DELETED"][0]["record_checkpoint"] == "-1"

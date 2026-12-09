@@ -64,3 +64,6 @@ def write_journals(store: Store, table: str, sys_id: str, journals: dict[str, st
     for element, value in journals.items():
         store.insert("sys_journal_field", {"name": table, "element": element, "element_id": sys_id,
                                            "value": value, "sys_created_on": now()}, user=user)
+        row = store.get(table, sys_id) or {}
+        store.audit(row.get("sys_class_name", table), sys_id, element, "JOURNAL FIELD ADDITION", value,
+                    row.get("sys_mod_count", 0), user)
