@@ -24,7 +24,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # a release must report the version of its tag (servicenow_version() is a literal in src/pure/sn_version.cpp)
+  # a release must report the version of its tag (servicenow_version() is a literal in src/pure/sn_version.cpp), and so must
+  # the Claude Code plugin's manifest and skills
   version-matches-tag:
     name: Version matches the tag
     if: startsWith(github.ref, 'refs/tags/v')
@@ -34,6 +35,10 @@ jobs:
       - run: |
           want="${GITHUB_REF_NAME#v}"
           grep -q "return \"$want\";" src/pure/sn_version.cpp || { echo "src/pure/sn_version.cpp does not say $want"; exit 1; }
+          # the Claude Code plugin is released with the extension: its manifest and skills carry the same version
+          grep -q "\"version\": \"$want\"" plugins/servicenow/.claude-plugin/plugin.json || { echo "plugins/servicenow/.claude-plugin/plugin.json does not say $want"; exit 1; }
+          bad="$(grep -L "^version: $want\$" plugins/servicenow/skills/*/SKILL.md || true)"
+          [ -z "$bad" ] || { echo "skills without version $want: $bad"; exit 1; }
 
   build-v1-5:
     name: Build (v1.5.6)

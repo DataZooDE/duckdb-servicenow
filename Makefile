@@ -25,7 +25,7 @@ ifneq ($(filter test,$(MAKECMDGOALS)),)
 test_release test_release_internal: release
 endif
 .PHONY: test
-test: check_scripts unit_test test_release mock_test mock_contract test_mock test_stories test_readme test_e2e
+test: check_scripts unit_test test_release mock_test mock_contract test_mock test_stories test_readme test_skills test_e2e
 
 # Catch2: pure logic, no DuckDB linkage, no network.
 .PHONY: unit_test
@@ -63,12 +63,14 @@ test_mock: release
 test_pdi: release
 	@./scripts/run_pdi_sql_tests.sh
 
-# End-user stories (test/sql/stories) against the mock, and the README's SQL in a stock CLI.
-.PHONY: test_stories test_readme
+# End-user stories (test/sql/stories) against the mock, the README's SQL in a stock CLI, and the Claude Code plugin's skills.
+.PHONY: test_stories test_readme test_skills
 test_stories: release
 	scripts/run_story_tests.sh
 test_readme: release
 	scripts/run_readme_tests.sh
+test_skills: release
+	scripts/run_skills_tests.sh
 
 # Every native suite under AddressSanitizer and UBSan, with DuckDB's assertions on (build/sanitize).
 .PHONY: sanitize sanitize_build

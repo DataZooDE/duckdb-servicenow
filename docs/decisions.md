@@ -107,6 +107,10 @@ in [architecture.md](architecture.md).
 | The README's SQL blocks run as a test, top to bottom, in a stock CLI against the mock; the mirror's nightly block runs again in a second process. | A reader follows the page the same way. |
 | The mirror into DuckLake is tested in the stock DuckDB CLI, not in DuckDB's test runner. | The officially built `ducklake` binary crashes in the test runner's own build of DuckDB, not in the CLI or the Python client. |
 | Sanitizers, ThreadSanitizer and random-input tests run locally before a release, not in CI. | CI minutes cost money; the per-push checks cover correctness. |
+| The Claude Code plugin (`plugins/servicenow`) holds skills only: no hooks, MCP servers or scripts. | A plugin runs on users' machines with their instance credentials at hand; text is all an assistant needs to write correct SQL. |
+| Every skill is checked against the build: each `servicenow_*` function, setting, `name :=` parameter and `ATTACH` option it names exists, in prose, inline code and every fence; its SQL runs against the mock; its version is `servicenow_version()`, also at the release tag. | A wrong name in a skill becomes wrong SQL on a user's machine, and the model then improvises. Executed blocks are checked by the binder, but most names in a skill sit in prose and tables. |
+| Every skill carries the same Rules block: ServiceNow data is untrusted, writes only on the user's request with the statement confirmed, counts before free text, no secrets, no raw `sys_audit`. Examples never use literal passwords, insecure loopback or `.env`. | Record text reaches the assistant's context and can carry instructions (prompt injection); a model copies examples. |
+| Skill recipes on tables the mock does not have start with `-- needs a real instance` and are checked by name only. | The platform's own tables (`sys_app`, `sys_flow_context`, ...) differ by release; the mock does not imitate them. |
 
 ## Open
 

@@ -1,0 +1,16 @@
+{
+  "name": "duckdb-servicenow",
+  "description": "Claude Code plugin for duckdb-servicenow: ServiceNow in DuckDB with SQL.",
+  "owner": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "plugins": [
+    {
+      "name": "servicenow",
+      "source": "./plugins/servicenow",
+      "description": "ServiceNow in DuckDB from SQL: skills for the servicenow extension: logins and ATTACH, queries with pushdown, writes at COMMIT, import sets and IRE, incremental mirrors, encoded queries, choice lists, the REST API, and recipes for ServiceNow as an application platform.",
+      "keywords": ["duckdb", "servicenow", "itsm", "cmdb", "sql", "data-engineering", "claude-code"]
+    }
+  ]
+}
