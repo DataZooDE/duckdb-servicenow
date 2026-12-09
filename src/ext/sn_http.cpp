@@ -648,6 +648,9 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 				if (page) {
 					throw PageTooHeavy {text, PageTooHeavy::BYTES};
 				}
+				if (max_bytes) {
+					throw ResponseTooLong(text);
+				}
 				throw IOException(text);
 			}
 			if (reused && !failure.tls && took < std::chrono::seconds(1)) {

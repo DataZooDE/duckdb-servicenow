@@ -1,0 +1,100 @@
+# name: test/sql/mock/platform_recipes.test
+# description: the README's recipes for attachments, catalog request variables and knowledge articles, with their results
+# group: [servicenow_mock]
+
+require servicenow
+
+require icu
+
+require-env SERVICENOW_MOCK_URL
+
+set ignore_error_messages ZZZ_NEVER_MATCHES
+
+statement ok
+SET servicenow_allow_insecure_loopback = true;
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/reset');
+
+statement ok
+CREATE SECRET sn (TYPE servicenow, INSTANCE '${SERVICENOW_MOCK_URL}', USERNAME 'admin', PASSWORD 'mockpass');
+
+statement ok
+ATTACH '' AS sn (TYPE servicenow, SECRET sn);
+
+# attachments of an incident, found through the incident
+query III
+SELECT a.file_name, a.content_type, a.size_bytes
+FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id
+WHERE a.table_name = 'incident' AND i.number = 'INC0010001';
+----
+laptops.csv	text/csv	84
+
+statement ok
+SET VARIABLE file = (SELECT a.sys_id FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id
+                     WHERE i.number = 'INC0010001' AND a.file_name = 'laptops.csv');
+
+statement ok
+COPY (SELECT content FROM servicenow_attachment_content('sn', getvariable('file'))) TO '__TEST_DIR__/laptops.csv' (FORMAT blob);
+
+query III
+SELECT * FROM read_csv('__TEST_DIR__/laptops.csv') ORDER BY serial;
+----
+VMW-4711	ThinkPad T14	beth.anglin
+VMW-4712	ThinkPad X1	abel.tuter
+
+# several at once
+statement ok
+SET VARIABLE files = (SELECT list(a.sys_id) FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id
+                      WHERE a.table_name = 'incident' AND i.active);
+
+query I
+SELECT count(*) >= 0 FROM servicenow_attachment_content('sn', coalesce(getvariable('files'), []::VARCHAR[]));
+----
+true
+
+# catalog request variables, one row per question, then one column per question
+query IIII
+SELECT r.number, q.name, q.question_text, o.value
+FROM sn.sc_item_option_mtom m
+JOIN sn.sc_req_item r ON m.request_item.value = r.sys_id
+JOIN sn.sc_item_option o ON m.sc_item_option.value = o.sys_id
+JOIN sn.item_option_new q ON o.item_option_new.value = q.sys_id
+WHERE q.cat_item.display = 'Standard Laptop' AND r.number = 'RITM0010001'
+ORDER BY r.number, q."order";
+----
+RITM0010001	ram	Memory	16 GB
+RITM0010001	os	Operating system	Windows 11
+RITM0010001	needed_by	Needed by	2026-12-20
+
+query IIII
+PIVOT (SELECT r.number, q.name, o.value
+       FROM sn.sc_item_option_mtom m
+       JOIN sn.sc_req_item r ON m.request_item.value = r.sys_id
+       JOIN sn.sc_item_option o ON m.sc_item_option.value = o.sys_id
+       JOIN sn.item_option_new q ON o.item_option_new.value = q.sys_id
+       WHERE q.cat_item.display = 'Standard Laptop')
+ON name USING first(value) GROUP BY number ORDER BY number;
+----
+RITM0010001	2026-12-20	Windows 11	16 GB
+RITM0010002	2027-01-15	Linux	32 GB
+RITM0010003	2026-12-31	Linux	16 GB
+
+# knowledge articles as text: the hidden instruction in KB0010002 does not come through
+query II
+SELECT number, replace(servicenow_html_text(text), chr(10), ' | ')
+FROM sn.kb_knowledge WHERE workflow_state.value = 'published' AND active ORDER BY number;
+----
+KB0010001	VPN | - Open the client | - Sign in with your account | Call the service desk & wait if it fails.
+KB0010002	Use the self-service portal.
+
+# articles that need attention: expired or rated badly
+query III
+SELECT k.number, k.sys_view_count, count(f.sys_id) FILTER (WHERE f.rating <= 2) AS bad_ratings
+FROM sn.kb_knowledge k LEFT JOIN sn.kb_feedback f ON f.article.value = k.sys_id
+WHERE k.workflow_state.value = 'published'
+GROUP BY ALL
+HAVING k.valid_to < DATE '2026-12-09' OR count(f.sys_id) FILTER (WHERE f.rating <= 2) > 0
+ORDER BY k.sys_view_count DESC;
+----
+KB0010002	45	1

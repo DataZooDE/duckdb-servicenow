@@ -25,7 +25,12 @@ statement ok
 SET VARIABLE tag = 'duckdb-sn-test:kb ' || left(md5(gen_random_uuid()::VARCHAR), 12);
 
 statement ok
-SET VARIABLE kb = (SELECT sys_id FROM sn.kb_knowledge_base ORDER BY sys_created_on DESC LIMIT 1);
+SET VARIABLE kb = (SELECT sys_id FROM sn.kb_knowledge_base WHERE title = 'Known Error');
+
+# the test user may contribute to 'Known Error' only ('Knowledge' refuses it by a business rule); leftovers of an earlier
+# run are removed first
+statement ok
+DELETE FROM snw.kb_knowledge WHERE short_description LIKE 'duckdb-sn-test:kb %';
 
 statement ok
 INSERT INTO snw.kb_knowledge (short_description, text, workflow_state, kb_knowledge_base)

@@ -56,6 +56,12 @@ bool IsVoid(const std::string &name) {
 	return OneOf(name, {"br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"});
 }
 
+//! Elements whose end tag may be left out: an end tag of an element around them closes them.
+bool EndsImplicitly(const std::string &name) {
+	return OneOf(name, {"p", "li", "dt", "dd", "option", "optgroup", "tr", "td", "th", "thead", "tbody", "tfoot", "colgroup",
+	                    "caption", "rb", "rt", "rp"});
+}
+
 bool IsBlock(const std::string &name) {
 	return OneOf(name, {"p",       "div",     "br",       "li",     "tr",    "h1",     "h2",     "h3",  "h4",
 	                    "h5",      "h6",      "ul",       "ol",     "table", "thead",  "tbody",  "pre", "blockquote",
@@ -106,8 +112,15 @@ const Entity kEntities[] = {
 
 //! Decodes the entity at text[i] ('&') into out; returns the characters consumed, 0 if it is not an entity.
 size_t DecodeEntity(const std::string &text, size_t i, std::string &out) {
-	auto semi = text.find(';', i);
-	if (semi == std::string::npos || semi - i > 12 || semi == i + 1) {
+	// an entity is short: look for its ';' only nearby, so that a run of '&' stays linear
+	size_t semi = std::string::npos;
+	for (size_t k = i + 1; k < text.size() && k <= i + 13; k++) {
+		if (text[k] == ';') {
+			semi = k;
+			break;
+		}
+	}
+	if (semi == std::string::npos || semi == i + 1) {
 		return 0;
 	}
 	auto body = text.substr(i + 1, semi - i - 1);
@@ -200,14 +213,39 @@ bool IsHidden(const std::string &attributes) {
 	if (present) {
 		return true;
 	}
-	auto style = Attribute(attributes, "style", present);
-	std::string compact;
-	for (auto c : style) {
-		if (!IsSpace(c)) {
-			compact += c;
+	auto raw = Attribute(attributes, "style", present);
+	std::string style;
+	for (size_t k = 0; k < raw.size();) { // entities in the attribute value, as a browser decodes them
+		if (raw[k] == '&') {
+			if (auto n = DecodeEntity(raw, k, style)) {
+				k += n;
+				continue;
+			}
+		}
+		style += raw[k++];
+	}
+	std::string compact; // without CSS comments, escapes and spaces
+	for (size_t k = 0; k < style.size(); k++) {
+		if (style.compare(k, 2, "/*") == 0) {
+			auto end = style.find("*/", k + 2);
+			if (end == std::string::npos) {
+				break;
+			}
+			k = end + 1;
+			continue;
+		}
+		if (!IsSpace(style[k]) && style[k] != '\\') {
+			compact += static_cast<char>(std::tolower(static_cast<unsigned char>(style[k])));
 		}
 	}
-	return compact.find("display:none") != std::string::npos || compact.find("visibility:hidden") != std::string::npos;
+	compact = ";" + compact + ";";
+	for (auto hiding : {";display:none", ";visibility:hidden", ";font-size:0;", ";font-size:0px", ";font-size:0pt", ";font-size:0em",
+	                    ";opacity:0;", ";opacity:0.0;", ";opacity:0%"}) {
+		if (compact.find(hiding) != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
 }
 
 class Writer {
@@ -221,12 +259,12 @@ public:
 				continue;
 			}
 			if (pre && c == '\n') {
-				Raw('\n');
+				Raw('\n', true);
 				space = false;
 				continue;
 			}
 			Flush();
-			Raw(c);
+			Raw(c, pre);
 		}
 	}
 	void Break() {
@@ -281,22 +319,27 @@ private:
 			space = false;
 		}
 	}
-	void Raw(char c) {
+	void Raw(char c, bool keep = false) {
 		if (full) {
 			return;
 		}
 		if (out.size() >= max) {
 			full = true;
-			// do not end inside a UTF-8 character
-			while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) {
-				out.pop_back();
+			// do not end inside a UTF-8 character: drop the last one only if it is incomplete
+			size_t lead = out.size();
+			while (lead > 0 && out.size() - lead < 4 && (static_cast<unsigned char>(out[lead - 1]) & 0xC0) == 0x80) {
+				lead--;
 			}
-			if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0x80)) {
-				out.pop_back();
+			if (lead > 0) {
+				auto b = static_cast<unsigned char>(out[lead - 1]);
+				size_t need = b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+				if (out.size() - (lead - 1) < need) {
+					out.resize(lead - 1);
+				}
 			}
 			return;
 		}
-		if (out.empty() && (c == '\n' || c == ' ')) {
+		if (out.empty() && !keep && (c == '\n' || c == ' ')) {
 			return;
 		}
 		out += c;
@@ -308,16 +351,54 @@ private:
 
 } // namespace
 
+//! The end of the raw element `name` that starts at `from` (just after its start tag): the position after its end tag, or the
+//! end of the input. The end tag must be the name followed by whitespace, '/' or '>'; elements that can nest in themselves
+//! (template, svg, math, ...) are counted. Script, style and title hold text, never elements.
+size_t SkipRaw(const std::string &html, const std::string &name, size_t from) {
+	const bool nests = !OneOf(name, {"script", "style", "title"});
+	auto boundary = [&](size_t at) {
+		return at >= html.size() || IsSpace(html[at]) || html[at] == '/' || html[at] == '>';
+	};
+	size_t depth = 1;
+	for (size_t i = from; i < html.size(); i++) {
+		if (html[i] != '<') {
+			continue;
+		}
+		bool closing = i + 1 < html.size() && html[i + 1] == '/';
+		size_t at = i + (closing ? 2 : 1);
+		if (at + name.size() > html.size() || FindLower(html.substr(at, name.size()), name, 0) != 0 ||
+		    !boundary(at + name.size())) {
+			continue;
+		}
+		if (!closing) {
+			if (nests) {
+				depth++;
+			}
+			continue;
+		}
+		if (--depth == 0) {
+			auto gt = html.find('>', at);
+			return gt == std::string::npos ? html.size() : gt + 1;
+		}
+	}
+	return html.size();
+}
+
 std::string HtmlToText(const std::string &html, size_t max_output) {
 	Writer w(max_output);
-	std::vector<std::string> open;   // open elements (bounded by kMaxDepth)
-	size_t hidden_depth = 0;         // > 0: inside a hidden element, which is open[hidden_depth - 1]
-	size_t pre_depth = 0;            // > 0: inside <pre>
+	std::vector<std::string> open; // open elements, at most kMaxDepth
+	size_t untracked = 0;          // elements opened beyond kMaxDepth and not closed yet
+	size_t hidden_depth = 0;       // > 0: inside a hidden element, which is open[hidden_depth - 1]
+	bool hide_rest = false;        // a hidden element beyond the depth limit: nothing after it is shown
+	size_t pre_depth = 0;          // > 0: inside <pre>
 	size_t i = 0;
 	std::string text;
+	auto hidden = [&]() {
+		return hide_rest || hidden_depth > 0;
+	};
 	auto flush_text = [&]() {
 		if (!text.empty()) {
-			if (!hidden_depth) {
+			if (!hidden()) {
 				std::string decoded;
 				for (size_t k = 0; k < text.size();) {
 					if (text[k] == '&') {
@@ -347,13 +428,15 @@ std::string HtmlToText(const std::string &html, size_t max_output) {
 			i = end == std::string::npos ? html.size() : end + 3;
 			continue;
 		}
-		if (i + 1 < html.size() && (html[i + 1] == '!' || html[i + 1] == '?')) {
+		bool closing = i + 1 < html.size() && html[i + 1] == '/';
+		if (i + 1 < html.size() && (html[i + 1] == '!' || html[i + 1] == '?' ||
+		                            (closing && (i + 2 >= html.size() || !std::isalpha(static_cast<unsigned char>(html[i + 2])))))) {
+			// also '</' without a name: a bogus comment up to the next '>'
 			flush_text();
 			auto end = html.find('>', i);
 			i = end == std::string::npos ? html.size() : end + 1;
 			continue;
 		}
-		bool closing = i + 1 < html.size() && html[i + 1] == '/';
 		size_t name_start = i + (closing ? 2 : 1);
 		if (name_start >= html.size() || !std::isalpha(static_cast<unsigned char>(html[name_start]))) {
 			text += c; // a lone '<' is text
@@ -385,38 +468,47 @@ std::string HtmlToText(const std::string &html, size_t max_output) {
 		i = end < html.size() ? end + 1 : html.size();
 		flush_text();
 		if (closing) {
+			if (IsVoid(name)) {
+				continue;
+			}
+			if (untracked > 0) {
+				untracked--; // closes one of the elements beyond the depth limit
+				continue;
+			}
 			for (size_t d = open.size(); d > 0; d--) {
-				if (open[d - 1] == name) {
-					for (size_t p = open.size(); p >= d; p--) {
-						if (open[p - 1] == "pre" && pre_depth) {
-							pre_depth--;
-						}
-						if (hidden_depth == p) {
-							hidden_depth = 0;
-						}
-					}
-					open.resize(d - 1);
+				if (open[d - 1] != name) {
+					continue;
+				}
+				bool children_open = false; // elements in it still open that only their own end tag closes
+				for (size_t p = d; p < open.size(); p++) {
+					children_open = children_open || !EndsImplicitly(open[p]);
+				}
+				if (hidden_depth > 0 && (d < hidden_depth || (d == hidden_depth && children_open))) {
+					// it would end the hidden element from outside, or with elements in it still open: ignored, the text
+					// stays hidden (a browser may show some of it; this fails closed)
 					break;
 				}
+				for (size_t p = open.size(); p >= d; p--) {
+					if (open[p - 1] == "pre" && pre_depth) {
+						pre_depth--;
+					}
+					if (hidden_depth == p) {
+						hidden_depth = 0;
+					}
+				}
+				open.resize(d - 1);
+				break;
 			}
-			if (!hidden_depth && IsBlock(name)) {
+			if (!hidden() && IsBlock(name)) {
 				w.Break();
 			}
 			continue;
 		}
-		bool self_closing = !attributes.empty() && attributes.back() == '/';
 		if (IsRawSkipped(name)) {
-			// skip up to the matching end tag; without one, the rest of the input
-			auto close = FindLower(html, "</" + name, i);
-			if (close == std::string::npos) {
-				i = html.size();
-			} else {
-				auto gt = html.find('>', close);
-				i = gt == std::string::npos ? html.size() : gt + 1;
-			}
+			i = SkipRaw(html, name, i);
 			continue;
 		}
-		if (!hidden_depth) {
+		if (!hidden()) {
 			if (name == "li") {
 				w.Bullet();
 			} else if (name == "td" || name == "th") {
@@ -425,20 +517,23 @@ std::string HtmlToText(const std::string &html, size_t max_output) {
 				w.Break();
 			}
 		}
-		if (IsVoid(name) || self_closing) {
+		if (IsVoid(name)) {
+			continue; // '/>' closes only void elements, as in HTML
+		}
+		const bool hides = IsHidden(attributes);
+		if (open.size() >= kMaxDepth) {
+			untracked++;
+			if (hides) {
+				hide_rest = true; // its end cannot be tracked: hide the rest
+			}
 			continue;
 		}
-		if (open.size() < kMaxDepth) {
-			open.push_back(name);
-			if (!hidden_depth && IsHidden(attributes)) {
-				hidden_depth = open.size();
-			}
-			if (name == "pre") {
-				pre_depth++;
-			}
-		} else if (!hidden_depth && IsHidden(attributes)) {
-			// too deep to track its end: hide the rest, as a hidden element would
+		open.push_back(name);
+		if (!hidden_depth && hides) {
 			hidden_depth = open.size();
+		}
+		if (name == "pre") {
+			pre_depth++;
 		}
 	}
 	flush_text();

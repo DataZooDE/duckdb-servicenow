@@ -173,6 +173,13 @@ public:
 };
 
 //! HTTP 403.
+//! An answer longer than the request allowed (SnClient::Download's max_bytes); nothing more was received.
+class ResponseTooLong : public IOException {
+public:
+	explicit ResponseTooLong(const string &text) : IOException(text) {
+	}
+};
+
 class ForbiddenException : public IOException {
 public:
 	ForbiddenException(const string &text, string own_words_p) : IOException(text), own_words(std::move(own_words_p)) {

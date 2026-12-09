@@ -5,7 +5,10 @@
 #include "sn_catalog.hpp"
 #include "sn_encode.hpp"
 #include "sn_functions.hpp"
+#include "sn_error.hpp"
 #include "sn_http.hpp"
+
+#include "duckdb/common/error_data.hpp"
 
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
@@ -36,8 +39,11 @@ struct ContentState : public GlobalTableFunctionState {
 
 unique_ptr<FunctionData> ContentBindFn(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
                                        duckdb_compat::BindNames &names) {
-	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
-		ContentError("the catalog and the sys_id must not be NULL");
+	if (input.inputs[0].IsNull()) {
+		ContentError("the catalog is NULL");
+	}
+	if (input.inputs[1].IsNull()) {
+		ContentError("the sys_id is NULL: did the lookup of the attachment find nothing?");
 	}
 	auto bind = make_uniq<ContentBind>();
 	bind->creds = CredentialsOf(context, input.inputs[0].ToString());
@@ -48,7 +54,10 @@ unique_ptr<FunctionData> ContentBindFn(ClientContext &context, TableFunctionBind
 		given.push_back(input.inputs[1]);
 	}
 	for (auto &v : given) {
-		auto id = v.IsNull() ? string() : v.ToString();
+		if (v.IsNull()) {
+			ContentError("the list of sys_ids holds a NULL");
+		}
+		auto id = v.ToString();
 		if (!IsSysId(id)) {
 			ContentError("'" + id + "' is not the sys_id of an attachment (32 lowercase hex digits, from sys_attachment)");
 		}
@@ -69,12 +78,32 @@ string Text(yyjson_val *v) {
 	return v && yyjson_is_str(v) ? string(yyjson_get_str(v)) : string();
 }
 
+//! The limit, at least 1 byte and less than a BLOB's 4 GiB.
 int64_t MaxBytes(ClientContext &context) {
 	Value v;
 	if (duckdb_compat::TryGetContextSetting(context, "servicenow_max_attachment_bytes", v) && !v.IsNull()) {
-		return v.GetValue<int64_t>();
+		auto n = v.GetValue<int64_t>();
+		if (n < 1 || n >= (int64_t(1) << 32)) {
+			ContentError("servicenow_max_attachment_bytes must be between 1 and 4294967295, not " + std::to_string(n));
+		}
+		return n;
 	}
 	return 64LL << 20;
+}
+
+//! A file name for an error text: chosen by whoever uploaded the file, so without control characters and cut short.
+string Shown(const string &name) {
+	string out;
+	for (unsigned char c : name) {
+		if (c >= 0x20 && c != 0x7f) {
+			out += static_cast<char>(c);
+		}
+		if (out.size() >= 100) {
+			out += "...";
+			break;
+		}
+	}
+	return "'" + out + "'";
 }
 
 void ContentScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
@@ -93,7 +122,7 @@ void ContentScan(ClientContext &context, TableFunctionInput &input, DataChunk &o
 		             "belongs to (the Attachment API applies that record's rights)");
 	}
 	if (meta.status < 200 || meta.status >= 300) {
-		ContentError("ServiceNow answered " + std::to_string(meta.status) + " for attachment " + id);
+		ContentError(FormatError(ParseError(meta.status, client.Redact(meta.body)), "GET", "/api/now/attachment/" + id));
 	}
 	auto doc = yyjson_read(meta.body.data(), meta.body.size(), 0);
 	auto result = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "result") : nullptr;
@@ -112,19 +141,20 @@ void ContentScan(ClientContext &context, TableFunctionInput &input, DataChunk &o
 	const auto max = MaxBytes(context);
 	const int64_t size = size_text.empty() ? -1 : std::atoll(size_text.c_str());
 	if (size > max) {
-		ContentError("attachment " + id + " (" + file_name + ") has " + std::to_string(size) + " bytes, more than " +
+		ContentError("attachment " + id + " (" + Shown(file_name) + ") has " + std::to_string(size) + " bytes, more than " +
 		             "servicenow_max_attachment_bytes (" + std::to_string(max) + "): SET servicenow_max_attachment_bytes = " +
 		             std::to_string(size) + " to read it");
 	}
 	HttpResponse file;
 	try {
 		file = client.Download("/api/now/attachment/" + id + "/file", static_cast<size_t>(max));
-	} catch (IOException &e) {
-		if (StringUtil::Contains(e.what(), "longer than")) {
-			ContentError("attachment " + id + " (" + file_name + ") is longer than servicenow_max_attachment_bytes (" +
-			             std::to_string(max) + "); raise it to read it");
-		}
+	} catch (ResponseTooLong &) {
+		ContentError("attachment " + id + " (" + Shown(file_name) + ") is longer than servicenow_max_attachment_bytes (" +
+		             std::to_string(max) + "); raise it to read it");
+	} catch (ForbiddenException &) {
 		throw;
+	} catch (IOException &e) {
+		ContentError(ErrorData(e).RawMessage());
 	}
 	output.SetValue(0, 0, Value(id));
 	output.SetValue(1, 0, file_name.empty() ? Value(LogicalType::VARCHAR) : Value(file_name));

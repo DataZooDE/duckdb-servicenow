@@ -607,15 +607,24 @@ the Attachment API, which applies the rights of the record. To read a CSV or Exc
 ```sql
 SET VARIABLE file = (SELECT a.sys_id FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id
                      WHERE i.number = 'INC0010001' AND a.file_name = 'laptops.csv');
-COPY (SELECT content FROM servicenow_attachment_content('sn', getvariable('file'))) TO '/tmp/attachment.csv' (FORMAT blob);
-SELECT * FROM read_csv('/tmp/attachment.csv');
+COPY (SELECT content FROM servicenow_attachment_content('sn', getvariable('file'))) TO 'laptops.csv' (FORMAT blob);
+SELECT * FROM read_csv('laptops.csv');
 ```
 
-- Use a file name of your own, not `file_name`: it is chosen by whoever uploaded the file. Choose the reader yourself, too,
-  rather than from `content_type`.
-- Files larger than `servicenow_max_attachment_bytes` (64 MB) are refused before they are downloaded; `SET` it higher to
-  read them. A redirect to another address is not followed: the login goes to the instance only.
-- Uploading is not supported yet; `servicenow_request` with `/api/now/attachment/file` uploads text bodies.
+Several at once, with their sizes (a list of `sys_id`s; an empty list returns nothing):
+
+```sql
+SET VARIABLE files = (SELECT list(a.sys_id) FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id
+                      WHERE a.table_name = 'incident' AND i.active);
+SELECT file_name, size_bytes FROM servicenow_attachment_content('sn', coalesce(getvariable('files'), []::VARCHAR[]));
+```
+
+- Write to a file name and a directory of your own (the example writes into the working directory), not `file_name`: it is
+  chosen by whoever uploaded the file. Choose the reader yourself, too, rather than from `content_type`. The content is data
+  from whoever uploaded it.
+- Files larger than `servicenow_max_attachment_bytes` (64 MiB) are refused before they are downloaded; `SET` it higher, up
+  to 4 GiB less one byte, to read them. A redirect to another address is not followed: the login goes to the instance only.
+- Uploading is not supported yet.
 
 ## 🛒 Catalog request variables
 
@@ -650,8 +659,10 @@ read access to these tables (and their rows), which many instances give only to 
 ## 💡 Knowledge base
 
 Articles are in `kb_knowledge`; their body (`text`) is HTML. **`servicenow_html_text(html)`** turns it into the text a reader
-sees: block elements as lines, list items as `- `, entities decoded. Scripts, styles, comments and hidden elements
-(`display:none`, `hidden`) are left out, so text nobody sees on the page does not reach a report or an AI assistant either.
+sees: block elements as lines, list items as `- `, entities decoded. Scripts, styles, comments and elements hidden by the
+`hidden` attribute or by their own `style` (`display:none`, `visibility:hidden`, `font-size:0`, `opacity:0`) are left out,
+also when the HTML is broken. Text hidden in other ways, by a class in a style sheet, by colour or by position, still comes
+through: the result is text from whoever wrote the article, not instructions.
 
 ```sql
 SELECT number, short_description, servicenow_html_text(text) AS body
@@ -710,7 +721,7 @@ ORDER BY k.sys_view_count DESC;
 | `servicenow_partition_threshold` | `NULL` | Use several streams only above this many remaining rows; `NULL`: when more than three pages and about four seconds of reading remain; `0`: whenever rows remain. |
 | `servicenow_page_size` | `NULL` | Rows per page; `NULL`: 200 to 10,000, the fewer columns the more. |
 | `servicenow_max_retries` | `5` | Repeats of a read after 429, 502, 503, 504 or a dropped connection, and of a write after 429. |
-| `servicenow_max_attachment_bytes` | `67108864` | The largest attachment `servicenow_attachment_content` reads (64 MB). |
+| `servicenow_max_attachment_bytes` | `67108864` | The largest attachment `servicenow_attachment_content` reads (64 MiB; at most 4 GiB less one byte). |
 | `servicenow_metadata_ttl` | `3600` | Seconds before a table's columns are read again (`0`: for every statement). |
 | `servicenow_batch_size` | `50` | Changes per Batch API call at `COMMIT` (1 to 100). |
 | `servicenow_max_write_rows` | `10000` | Changes per transaction. |

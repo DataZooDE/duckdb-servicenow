@@ -88,7 +88,7 @@ SET servicenow_max_attachment_bytes = 100;
 statement error
 SELECT * FROM servicenow_attachment_content('sn', getvariable('bytes'));
 ----
-<REGEX>:(?s).*servicenow_attachment_content: attachment [0-9a-f]+ \(all\.bin\) has 256 bytes, more than servicenow_max_attachment_bytes \(100\): SET servicenow_max_attachment_bytes = 256 to read it.*
+<REGEX>:(?s).*servicenow_attachment_content: attachment [0-9a-f]+ \('all\.bin'\) has 256 bytes, more than servicenow_max_attachment_bytes \(100\): SET servicenow_max_attachment_bytes = 256 to read it.*
 
 statement ok
 SET VARIABLE liar = (SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment',
@@ -97,7 +97,23 @@ SET VARIABLE liar = (SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}
 statement error
 SELECT * FROM servicenow_attachment_content('sn', getvariable('liar'));
 ----
-<REGEX>:(?s).*servicenow_attachment_content: attachment [0-9a-f]+ \(liar\.bin\) is longer than servicenow_max_attachment_bytes \(100\); raise it to read it.*
+<REGEX>:(?s).*servicenow_attachment_content: attachment [0-9a-f]+ \('liar\.bin'\) is longer than servicenow_max_attachment_bytes \(100\); raise it to read it.*
+
+statement ok
+SET servicenow_max_attachment_bytes = 0;
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', getvariable('csv'));
+----
+servicenow_attachment_content: servicenow_max_attachment_bytes must be between 1 and 4294967295, not 0
+
+statement ok
+SET servicenow_max_attachment_bytes = -1;
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', getvariable('csv'));
+----
+servicenow_attachment_content: servicenow_max_attachment_bytes must be between 1 and 4294967295, not -1
 
 statement ok
 RESET servicenow_max_attachment_bytes;
@@ -111,6 +127,18 @@ SELECT * FROM servicenow_attachment_content('sn', getvariable('csv'));
 ----
 <REGEX>:(?s).*servicenow_attachment_content: no attachment [0-9a-f]+ that you may read: it does not exist, or you may not read the record it belongs to \(the Attachment API applies that record's rights\).*
 
+# sys_attachment itself still lists the file (the Table API does not apply the record's rights); found through the
+# record, as the README does, it is not
+query I
+SELECT count(*) FROM sn.sys_attachment WHERE sys_id = getvariable('csv');
+----
+1
+
+query I
+SELECT count(*) FROM sn.sys_attachment a JOIN sn.incident i ON a.table_sys_id = i.sys_id WHERE a.sys_id = getvariable('csv');
+----
+0
+
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/row_acls', '[]');
 
@@ -121,7 +149,7 @@ SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment_re
 statement error
 SELECT * FROM servicenow_attachment_content('sn', getvariable('csv'));
 ----
-<REGEX>:(?s).*ServiceNow answered GET /api/now/attachment/[0-9a-f]+/file with 302, a redirect to another address; it is not followed, so that the login goes to the instance only.*
+<REGEX>:(?s).*servicenow_attachment_content: ServiceNow answered GET /api/now/attachment/[0-9a-f]+/file with 302, a redirect to another address; it is not followed, so that the login goes to the instance only.*
 
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/attachment_redirect', '{"on": false}');
@@ -135,4 +163,9 @@ servicenow_attachment_content: '../../table/sys_user' is not the sys_id of an at
 statement error
 SELECT * FROM servicenow_attachment_content('sn', NULL);
 ----
-servicenow_attachment_content: the catalog and the sys_id must not be NULL
+servicenow_attachment_content: the sys_id is NULL: did the lookup of the attachment find nothing?
+
+statement error
+SELECT * FROM servicenow_attachment_content('sn', [getvariable('csv'), NULL]);
+----
+servicenow_attachment_content: the list of sys_ids holds a NULL
