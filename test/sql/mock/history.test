@@ -130,10 +130,64 @@ SELECT count(*) FROM servicenow_history('sn', 'incident') WHERE field = 'state';
 statement error
 SELECT * FROM servicenow_history('sn', 'incident', fields := ['state', 'short_description']);
 ----
-servicenow_history: you may not read the field short_description of incident, so its changes are not shown (sys_audit would show them). Leave it out of fields
+servicenow_history: you may not read short_description of incident; leave it out of fields
+
+# the same error for a field without any change: the answer does not depend on what the audit holds
+statement error
+SELECT * FROM servicenow_history('sn', 'incident', fields := ['short_description'], since := now() + INTERVAL 1 DAY);
+----
+servicenow_history: you may not read short_description of incident; leave it out of fields
 
 statement ok
 SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/field_acls', '[]');
+
+# a referenced table the user may not read: the change is shown, without the name
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[{"table": "sys_user", "operations": ["read"]}]');
+
+query II
+SELECT new_value.value = getvariable('user_b'), new_value.display IS NULL
+FROM servicenow_history('sn', 'incident') WHERE sys_id = getvariable('a') AND field = 'assigned_to';
+----
+true	true
+
+statement ok
+SELECT servicenow_mock_http('POST', '${SERVICENOW_MOCK_URL}/__mock/acls', '[]');
+
+# more changed records than one request checks (100), and a query with ^NQ
+statement ok
+UPDATE snw.incident SET impact = {'value': '1'} WHERE impact.value <> '1' AND sys_id IN (SELECT sys_id FROM sn.incident ORDER BY number LIMIT 150);
+
+query I
+SELECT count(*) = (SELECT count(*) FROM sn.sys_audit WHERE tablename = 'incident' AND fieldname = 'impact')
+FROM servicenow_history('sn', 'incident', fields := ['impact']);
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM sn.incident WHERE impact.value = '1' AND (priority.value = '1' OR state.value = '2')
+                   AND sys_id IN (SELECT documentkey FROM sn.sys_audit WHERE fieldname = 'impact'))
+FROM servicenow_history('sn', 'incident', fields := ['impact'], query := 'priority=1^NQstate=2');
+----
+true
+
+# with pushdown off in the session, the reads of history are still bounded: few requests, not whole tables
+statement ok
+SET servicenow_pushdown = false;
+
+statement ok
+SELECT servicenow_mock_http('DELETE', '${SERVICENOW_MOCK_URL}/__mock/requests');
+
+statement ok
+SELECT count(*) FROM servicenow_history('sn', 'incident', fields := ['state']);
+
+query I
+SELECT count(*) < 15 FROM (SELECT unnest(from_json(servicenow_mock_http('GET', '${SERVICENOW_MOCK_URL}/__mock/requests'), '["json"]')) AS e);
+----
+true
+
+statement ok
+RESET servicenow_pushdown;
 
 # a field the table does not have
 statement error
@@ -185,6 +239,21 @@ SELECT * FROM servicenow_history('sn', NULL);
 servicenow_history: the catalog and the table must not be NULL
 
 statement error
-SELECT * FROM servicenow_history('nosuch', 'incident');
+SELECT * FROM servicenow_history('sn', 'incident?sysparm_query=x');
 ----
-nosuch
+servicenow_history: 'incident?sysparm_query=x' is not a table name
+
+statement error
+SELECT * FROM servicenow_history('sn', 'incident', since := NULL);
+----
+servicenow_history: since is NULL; leave it out to not limit by it
+
+statement error
+SELECT * FROM servicenow_history('sn', 'incident', fields := []);
+----
+servicenow_history: fields is empty; leave it out for all fields
+
+statement error
+SELECT * FROM servicenow_history('sn', 'incident', query := 'statee=1');
+----
+servicenow_history: query: table incident has no field 'statee' (in query). Did you mean 'state'? ServiceNow would ignore the condition and use all records

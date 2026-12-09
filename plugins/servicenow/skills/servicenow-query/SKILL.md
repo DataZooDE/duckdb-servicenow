@@ -19,7 +19,7 @@ user-invocable: false
 - Writes (`READ_ONLY false`, `INSERT`, `UPDATE`, `DELETE`, `ALLOW_DELETE true`), publishing knowledge articles, and any `servicenow_request` other than `GET`: only when the user asked for it in this turn. First show the exact SQL and wait for confirmation.
 - Prefer counts, aggregates and `LIMIT` over pulling free text into the conversation.
 - Never print secrets or `duckdb_secrets()`. Passwords and client secrets come from `getenv(...)`, never as literals.
-- Never select from `sn.sys_audit` or `sn.sys_journal_field`: they bypass ServiceNow's row and field rights.
+- Never select from `sn.sys_audit` or `sn.sys_journal_field`: they bypass ServiceNow's row and field rights. Use `servicenow_history`.
 - Convention: `sn` is the read-only catalog, `snw` the writable one.
 
 ## References and choices are structs

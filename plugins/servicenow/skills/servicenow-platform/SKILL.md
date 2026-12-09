@@ -6,7 +6,8 @@ description: >
   login (servicenow_request: params, headers, body, write gating, retries), and SQL recipes over the platform's own
   tables: role and ACL governance (sys_user_has_role, sys_security_acl), scoped-app inventory and a configuration diff
   between two instances (sys_app, sys_metadata, sys_update_xml), flow-run health (sys_flow_context), SLA and approval
-  analytics (task_sla, sysapproval_approver). Use when the user pastes an encoded query, needs choice labels, calls a
+  analytics (task_sla, sysapproval_approver), and record history: field changes from the audit (servicenow_history),
+  time in state, handoffs between groups, who changed what. Use when the user pastes an encoded query, needs choice labels, calls a
   scripted or other REST API, or analyses apps, configuration, flows, SLAs or approvals built on ServiceNow.
 version: 2026.12.09
 user-invocable: false
@@ -74,12 +75,12 @@ FROM servicenow_request('sn', 'GET', '/api/now/table/sys_user_group',
 
 ## Record history: servicenow_history(catalog, table, fields := [...], query := ..., since := ..., until := ...)
 
-Needs an extension newer than 2026.12.09 (`SELECT servicenow_version()`). One row per changed field: `sys_id`, `field`,
+One row per changed field: `sys_id`, `field`,
 `old_value` and `new_value` (`STRUCT(value, display)`: `value` as stored, `display` as a form shows it), `changed_at`,
 `changed_by` (a `user_name`: join `sys_user` on `user_name`), `seq` (the record's update number; order by it).
 
-- Shows a change only if the user may read the record on the table (checked per record, with `query`) and the field;
-  password fields never. A field in `fields` the user may not read is an error; without `fields` it is left out.
+- Shows a change only if the table returns that field of that record to the user now (asked per record); password
+  fields never. A field in `fields` the user may not read is an error; without `fields` it is left out.
 - `query` is an encoded query on the table (records that match it now); `since`/`until` bound the time of the change.
 - Ask for the record's own table (`incident`, not `task`). Inserts are not changes; deleted records are left out.
 - Values: times as UTC text, references as sys_id (display: the name), choices as codes (display: the label), booleans
@@ -87,13 +88,13 @@ Needs an extension newer than 2026.12.09 (`SELECT servicenow_version()`). One ro
 - Needs read access to `sys_audit` (role `audit_viewer`).
 
 ```sql
--- time in each state, a start for process analysis
+-- time in a state before leaving it (the state at creation is no change; states not left yet are not counted)
 WITH t AS (
   SELECT new_value.display AS state, changed_at,
          lead(changed_at) OVER (PARTITION BY sys_id ORDER BY seq) AS left_at
   FROM servicenow_history('sn', 'incident', fields := ['state'], since := now() - INTERVAL 90 DAY))
-SELECT state, count(*) AS entered, round(median(epoch(coalesce(left_at, now()) - changed_at)) / 3600, 1) AS median_hours
-FROM t GROUP BY state ORDER BY entered DESC;
+SELECT state, count(*) AS left, round(median(epoch(left_at - changed_at)) / 3600, 1) AS median_hours
+FROM t WHERE left_at IS NOT NULL GROUP BY state ORDER BY left DESC;
 ```
 
 ```sql
@@ -101,6 +102,7 @@ FROM t GROUP BY state ORDER BY entered DESC;
 SELECT i.number, count(*) AS handoffs
 FROM servicenow_history('sn', 'incident', fields := ['assignment_group'], since := now() - INTERVAL 30 DAY) h
 JOIN sn.incident i USING (sys_id)
+WHERE h.old_value.value IS NOT NULL                                  -- the first assignment is no handoff
 GROUP BY i.number HAVING count(*) > 2 ORDER BY handoffs DESC;
 ```
 

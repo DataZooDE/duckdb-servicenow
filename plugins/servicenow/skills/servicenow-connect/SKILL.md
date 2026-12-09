@@ -22,7 +22,7 @@ DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64).
 - Writes (`READ_ONLY false`, `INSERT`, `UPDATE`, `DELETE`, `ALLOW_DELETE true`), publishing knowledge articles, and any `servicenow_request` other than `GET`: only when the user asked for it in this turn. First show the exact SQL and wait for confirmation.
 - Prefer counts, aggregates and `LIMIT` over pulling free text into the conversation.
 - Never print secrets or `duckdb_secrets()`. Passwords and client secrets come from `getenv(...)`, never as literals.
-- Never select from `sn.sys_audit` or `sn.sys_journal_field`: they bypass ServiceNow's row and field rights.
+- Never select from `sn.sys_audit` or `sn.sys_journal_field`: they bypass ServiceNow's row and field rights. Use `servicenow_history`.
 - Convention: `sn` is the read-only catalog, `snw` the writable one.
 
 ## Step 1: check the version
@@ -118,6 +118,7 @@ look like missing rows or NULL columns.
 | `servicenow_aggregate` | the right to aggregate the table |
 | writes | create/write/delete on the tables and fields; reading them back |
 | mirror deletes, cheaply | read `sys_audit_delete` |
+| `servicenow_history` | read `sys_audit` (role `audit_viewer`); whoever has it can see every change with raw SQL, so give it only to users who may see everything or whose queries you control |
 | import sets | `import_set_loader`, `import_transformer` |
 
 ## Errors

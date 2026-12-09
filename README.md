@@ -560,29 +560,32 @@ JOIN sn.incident i USING (sys_id)
 ORDER BY i.number, h.seq;
 ```
 
-How long tickets stay in each state, a start for process analysis:
+How long tickets stay in a state before they leave it, a start for process analysis (the state a ticket was created in
+is not a change, so it is not counted; states not left yet are not either):
 
 ```sql
 WITH t AS (
   SELECT new_value.display AS state, changed_at,
          lead(changed_at) OVER (PARTITION BY sys_id ORDER BY seq) AS left_at
   FROM servicenow_history('sn', 'incident', fields := ['state'], since := now() - INTERVAL 90 DAY))
-SELECT state, count(*) AS entered, round(median(epoch(coalesce(left_at, now()) - changed_at)) / 3600, 1) AS median_hours
-FROM t GROUP BY state ORDER BY entered DESC;
+SELECT state, count(*) AS left, round(median(epoch(left_at - changed_at)) / 3600, 1) AS median_hours
+FROM t WHERE left_at IS NOT NULL GROUP BY state ORDER BY left DESC;
 ```
 
 - **Only what you may read.** ServiceNow's audit table has rights of its own: whoever may read `sys_audit` sees the changes of
-  every record and field, also those hidden on the table. `servicenow_history` shows a change only if you may read the record
-  on the table (checked for each record) and the field (checked once per field); password fields never. A field in `fields`
-  that you may not read is an error; without `fields`, such fields are left out. Do not query `sn.sys_audit` or
-  `sn.sys_journal_field` directly where this matters, and do not give their read right to people who should not see everything.
+  every record and field, also those hidden on the table. `servicenow_history` shows a change only if the table returns that
+  field of that record to you now (asked for each record); password fields never. A field in `fields` that you may not read
+  is an error; without `fields`, such fields are left out. It filters what it shows, but the same login can query
+  `sn.sys_audit` directly: give the right to read `sys_audit` only to users who may see everything, or whose SQL nobody else
+  writes ([docs/admin-setup.md](docs/admin-setup.md)). `changed_by` can name users you could not look up otherwise.
 - **`query`** is an encoded query on the table, as in `servicenow_query`: only changes of records that match it now.
   `since` and `until` limit the time of the change, and are sent to the instance with the table name and `fields`.
-- **What a change holds:** times as UTC text, references as the `sys_id` (`display`: the record's name, if you may read it),
+- **What a change holds:** times as UTC text (also in `display`), references as the `sys_id` (`display`: the record's name, if you may read it),
   choices as the stored code (`display`: the label), booleans as `true`/`false`, a journal entry (`work_notes`, `comments`)
   as the new text without an old value. `changed_by` is a `user_name`: join `sn.sys_user` on `user_name`, not `sys_id`.
 - Changes are recorded under the record's own table: for incidents ask `incident`, not `task`. Creating a record is not a
-  change; deleted records are left out.
+  change; deleted records are left out. Rows come ordered by time, then record and update; the audit is read in batches of
+  1,000 changes, so a large table without `since` takes long but does not fill memory.
 
 ## 📈 Large tables
 

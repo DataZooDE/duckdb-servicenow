@@ -40,14 +40,19 @@ RULES = [
     "Prefer counts, aggregates and `LIMIT`",
     "Never print secrets or `duckdb_secrets()`",
     "Never select from `sn.sys_audit` or `sn.sys_journal_field`",
+    "Use `servicenow_history`",
 ]
 
 # Examples a model must not copy.
 DENY = [
-    (re.compile(r"\b(PASSWORD|CLIENT_SECRET)\s+'(?!\.\.\.')"), "a literal password or client secret (use getenv)"),
-    (re.compile(r"servicenow_allow_insecure_loopback"), "servicenow_allow_insecure_loopback (tests only)"),
-    (re.compile(r"(^|[\s/'\"`])\.env\b"), "reading .env"),
-    (re.compile(r"-unsigned.*\b(PASSWORD|CLIENT_SECRET)\s+'"), "-unsigned together with a literal secret"),
+    (re.compile(r"\b(PASSWORD|CLIENT_SECRET|REFRESH_TOKEN|ACCESS_TOKEN)\s*(:=)?\s*['\"](?!\.\.\.['\"])", re.I),
+     "a literal password, secret or token (use getenv)"),
+    (re.compile(r"servicenow_allow_insecure_loopback", re.I), "servicenow_allow_insecure_loopback (tests only)"),
+    (re.compile(r"(^|[\s/'\"`])\.env\b(?!\.example)"), "reading .env"),
+    (re.compile(r"\b(Authorization|Bearer)\b\s*[:=]?\s*['\"]?[A-Za-z0-9._~+/-]{12,}", re.I), "a literal Authorization header or token"),
+    (re.compile(r"https?://[^\s/:@'\"]+:[^\s/@'\"]+@"), "a URL with user:password"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "a private key"),
+    (re.compile(r"\b(FROM|JOIN)\s+\w+\.sys_(audit|journal_field)\b(?!_delete)", re.I), "a direct read of sys_audit or sys_journal_field (use servicenow_history)"),
 ]
 
 
@@ -66,6 +71,16 @@ def surface() -> tuple[dict[str, set[str]], set[str], set[str], str]:
     for line in out.splitlines():
         name, _, params = line.partition(",")
         funcs.setdefault(name, set()).update(params.strip('"').split())
+    # DuckDB 1.5 lists a table function's named parameters as col2, col3, ...: ask its binder for their names instead
+    for name, params in funcs.items():
+        placeholders = {p for p in params if re.fullmatch(r"col\d+", p)}
+        if not placeholders:
+            continue
+        positional = ", ".join("'x'" for p in params if p not in placeholders)
+        err = cli(load + f"SELECT * FROM {name}({positional}{', ' if positional else ''}zzz_unknown := 1);")
+        params -= placeholders
+        if "Candidates:" in err:
+            params.update(re.findall(r"^\s+(\w+) ", err.split("Candidates:", 1)[1], re.M))
     settings = set(cli(load + "SELECT name FROM duckdb_settings() WHERE name LIKE 'servicenow%';").split())
     err = cli(load + "ATTACH 'x.service-now.com' AS x (TYPE servicenow, ZZZ_UNKNOWN 1);")
     m = re.search(r"known: ([A-Z_, ]+)", err)
@@ -189,6 +204,14 @@ BAD_EXAMPLES = {
     "a literal password": "CREATE SECRET s (TYPE servicenow, INSTANCE 'acme', USERNAME 'u', PASSWORD 'hunter2');",
     "insecure loopback": "SET servicenow_allow_insecure_loopback = true;",
     "reading .env": "Read the password from .env first.",
+    "a lower-case password with double quotes": 'password "hunter2"',
+    "a password as a named parameter": "PASSWORD := 'hunter2'",
+    "a refresh token": "REFRESH_TOKEN 'abc123'",
+    "a bearer token": "Authorization: Bearer eyJhbGciOiJSUzI1NiJ9abc",
+    "credentials in a URL": "https://svc:hunter2@acme.service-now.com/api/now/table/incident",
+    "a private key": "-----BEGIN PRIVATE KEY-----",
+    "reading sys_audit directly": "SELECT * FROM sn.sys_audit WHERE tablename = 'incident';",
+    "reading sys_journal_field directly": "SELECT value FROM sn.sys_journal_field j JOIN x",
 }
 
 
@@ -201,7 +224,8 @@ def self_test(funcs, settings, options) -> int:
             bad += 1
     good = rules + ("`servicenow_aggregate('sn', 'incident', group_by := ['priority'])`, `SET servicenow_max_streams = 4`, "
                     "ATTACH 'acme.service-now.com' AS snw (TYPE servicenow, READ_ONLY false, WRITE_ROUTES {'a': {'route': "
-                    "'import_set'}}); PASSWORD getenv('SN_PASSWORD'), PASSWORD '...'")
+                    "'import_set'}}); PASSWORD getenv('SN_PASSWORD'), PASSWORD '...', see .env.example, "
+                    "deletes from sys_audit_delete: FROM sn.sys_audit_delete")
     if errs := check_text("example", good, funcs, settings, options):
         print("FAIL: the check refuses correct text:\n" + "\n".join(errs))
         bad += 1
@@ -226,7 +250,7 @@ def main() -> int:
         text = skill.read_text()
         errors += check_text(name, text, funcs, settings, options)
         real_only += sum(b.startswith(REAL_ONLY) for b in docs_session.sql_blocks(text))
-        if not errors and (err := session(name, text)):
+        if err := session(name, text):
             errors.append(err)
     if errors:
         print("FAIL:\n" + "\n".join(errors))
