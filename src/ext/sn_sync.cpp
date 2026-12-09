@@ -2,6 +2,8 @@
 // (docs/design/mirror-governed-writes.md). One run = SQL on an internal connection, one transaction on the target.
 #include "sn_sync.hpp"
 
+#include "sn_internal.hpp"
+
 #include "sn_catalog.hpp"
 #include "sn_encode.hpp"
 #include "sn_functions.hpp"
@@ -41,13 +43,6 @@ namespace {
 
 const char *const kSync = "servicenow_sync";
 
-string Quote(const string &identifier) {
-	return "\"" + StringUtil::Replace(identifier, "\"", "\"\"") + "\"";
-}
-
-string Literal(const string &text) {
-	return "'" + StringUtil::Replace(text, "'", "''") + "'";
-}
 
 [[noreturn]] void SyncError(const string &text) {
 	throw InvalidInputException("%s: %s", kSync, text);
@@ -76,98 +71,6 @@ struct SyncState : public GlobalTableFunctionState {
 	bool done = false;
 };
 
-//! The settings of the caller that a run must see on its internal connection.
-const char *const kCopied[] = {"servicenow_allow_insecure_loopback", "servicenow_max_retries", "servicenow_ca_cert_file",
-                               "servicenow_page_size", "servicenow_max_streams", "servicenow_partition_threshold",
-                               "servicenow_metadata_ttl", "servicenow_pushdown", "TimeZone"};
-
-//! Runs SQL on the internal connection; the caller's Ctrl-C interrupts it.
-class Internal {
-public:
-	explicit Internal(ClientContext &caller_p) : caller(caller_p), con(*caller_p.db) {
-		for (auto name : kCopied) {
-			Value v;
-			if (duckdb_compat::TryGetContextSetting(caller, name, v) && !v.IsNull()) {
-				Run("SET " + string(name) + " = " + v.ToSQLString());
-			}
-		}
-	}
-	using Rows = std::vector<std::vector<Value>>;
-	//! Whether db.schema.table exists, looked up in that catalog only: duckdb_tables() would list every attached catalog's
-	//! tables, a ServiceNow catalog's names included (one more request on DuckDB 1.5).
-	bool TableExists(const string &db, const string &schema, const string &table) {
-		bool found = false;
-		con.context->RunFunctionInTransaction([&]() {
-			auto catalog = Catalog::GetCatalogEntry(*con.context, duckdb_compat::Ident(db));
-			found = catalog && duckdb_compat::GetEntry<TableCatalogEntry>(*catalog, *con.context, schema, table) != nullptr;
-		});
-		return found;
-	}
-	//! The columns (name, type) of db.schema.table, from that catalog only (see TableExists).
-	std::map<string, string> TableColumns(const string &db, const string &schema, const string &table) {
-		std::map<string, string> out;
-		con.context->RunFunctionInTransaction([&]() {
-			auto catalog = Catalog::GetCatalogEntry(*con.context, duckdb_compat::Ident(db));
-			auto entry = catalog ? duckdb_compat::GetEntry<TableCatalogEntry>(*catalog, *con.context, schema, table) : nullptr;
-			if (entry) {
-				for (auto &col : entry->GetColumns().Logical()) {
-					out[duckdb_compat::Str(col.GetName())] = col.Type().ToString();
-				}
-			}
-		});
-		return out;
-	}
-	//! `forward_interrupt` false: cleanup after a failure, which must run although the caller was cancelled.
-	Rows Run(const string &sql, bool forward_interrupt = true) {
-		if (!forward_interrupt) {
-			auto result = con.Query(sql);
-			if (result->HasError()) {
-				result->ThrowError();
-			}
-			return duckdb_compat::FetchRows(*result);
-		}
-		std::atomic<bool> finished {false};
-		std::mutex m;
-		std::condition_variable cv;
-		std::thread watcher([&] {
-			std::unique_lock<std::mutex> lock(m);
-			while (!finished) {
-				if (caller.IsInterrupted()) {
-					con.Interrupt();
-				}
-				cv.wait_for(lock, std::chrono::milliseconds(100));
-			}
-		});
-		unique_ptr<QueryResult> result;
-		try {
-			result = con.Query(sql);
-		} catch (...) {
-			Stop(finished, m, cv, watcher);
-			throw;
-		}
-		Stop(finished, m, cv, watcher);
-		if (result->HasError()) {
-			result->ThrowError();
-		}
-		return duckdb_compat::FetchRows(*result);
-	}
-	Value One(const string &sql) {
-		auto r = Run(sql);
-		return r.empty() || r[0].empty() ? Value() : r[0][0];
-	}
-
-private:
-	static void Stop(std::atomic<bool> &finished, std::mutex &m, std::condition_variable &cv, std::thread &watcher) {
-		{
-			std::lock_guard<std::mutex> lock(m);
-			finished = true;
-		}
-		cv.notify_all();
-		watcher.join();
-	}
-	ClientContext &caller;
-	Connection con;
-};
 
 string NewRunId() {
 	std::random_device device;
@@ -286,16 +189,6 @@ vector<Value> Column(const std::vector<std::vector<Value>> &rows) {
 	return out;
 }
 
-//! 'a', 'b', ... as an SQL list, only of well-formed sys_ids.
-string InList(const vector<string> &ids) {
-	string in;
-	for (auto &id : ids) {
-		if (IsSysId(id)) {
-			in += (in.empty() ? "" : ", ") + Literal(id);
-		}
-	}
-	return in.empty() ? "NULL" : in;
-}
 
 //! The instance's clock: the Date header of a small answer (the HTTP date of RFC 9110). NULL if it cannot be read.
 Value ServerTime(Internal &sql, const string &catalog) {
@@ -334,47 +227,6 @@ struct Removals {
 	}
 };
 
-std::set<string> Strings(const std::vector<std::vector<Value>> &rows);
-
-//! The ids among `ids` that `from` (a ServiceNow table or query) has, 100 at a time: one IN list longer than the share of a URL
-//! a filter may take would not be sent, and the whole table would be read.
-//! `query`: the encoded query `from` runs. Each of its ^NQ groups carries the list, and all must fit the URL share a
-//! pushed filter has: the chunks shrink with it. If not even one id fits, the query result is read once.
-std::set<string> Present(Internal &sql, const string &from, const vector<string> &ids, const string &query = string(),
-                         bool *read_once = nullptr) {
-	std::set<string> out;
-	const size_t groups = query.empty() ? 1 : MaxValue<size_t>(1, QueryGroups(query).size());
-	const size_t per_id = UrlEncode("," + string(32, 'f')).size() * groups;
-	const size_t fixed = UrlEncode(query).size() + (UrlEncode("^sys_idIN").size() + 8) * groups + 64; // and ORDERBY, keys
-	if (fixed + per_id > kMaxQueryBytes) {
-		if (read_once) {
-			*read_once = true;
-		}
-		std::set<string> wanted(ids.begin(), ids.end());
-		for (auto &id : Strings(sql.Run("SELECT sys_id FROM " + from))) {
-			if (wanted.count(id)) {
-				out.insert(id);
-			}
-		}
-		return out;
-	}
-	const size_t step = MinValue<size_t>(100, (kMaxQueryBytes - fixed) / per_id);
-	for (size_t i = 0; i < ids.size(); i += step) {
-		vector<string> chunk(ids.begin() + i, ids.begin() + MinValue<size_t>(ids.size(), i + step));
-		for (auto &id : Strings(sql.Run("SELECT sys_id FROM " + from + " WHERE sys_id IN (" + InList(chunk) + ")"))) {
-			out.insert(id);
-		}
-	}
-	return out;
-}
-
-std::set<string> Strings(const std::vector<std::vector<Value>> &rows) {
-	std::set<string> out;
-	for (auto &r : rows) {
-		out.insert(r[0].ToString());
-	}
-	return out;
-}
 
 //! The audit, if the user can read all of it since `from`: the deleted ids. Throws nothing; false if unreadable, with why.
 bool ReadAudit(Internal &sql, const string &catalog, const Value &from, string &why) {
