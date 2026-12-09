@@ -6,6 +6,7 @@
   <a href="https://duckdb.org/community_extensions/extensions/servicenow"><img src="https://img.shields.io/badge/DuckDB-2.0.1%20%7C%201.5.6-green.svg" alt="DuckDB 2.0.1 | 1.5.6"></a>
   <a href="https://github.com/DataZooDE/duckdb-servicenow/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/DataZooDE/duckdb-servicenow/actions/workflows/MainDistributionPipeline.yml/badge.svg?branch=main" alt="Build"></a>
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg" alt="Linux | macOS | Windows">
+  <a href="#-claude-code-plugin"><img src="https://img.shields.io/badge/Claude_Code-skills_plugin-8A2BE2.svg" alt="Claude Code skills plugin"></a>
 </p>
 
 A DuckDB extension that attaches a ServiceNow instance as a SQL catalog. Every table your user may read becomes a SQL
@@ -67,6 +68,7 @@ ORDER BY number;
 
 ## 📋 Contents
 
+- [Claude Code plugin](#-claude-code-plugin)
 - [Install](#-install)
 - [Connect](#-connect)
 - [References and choices are structs](#-references-and-choices-are-structs)
@@ -81,6 +83,29 @@ ORDER BY number;
 - [Build and test](#-build-and-test)
 - [Documentation](#-documentation)
 - [Telemetry](#-telemetry) and [License](#-license)
+
+## 🤖 Claude Code plugin
+
+An AI assistant writes better ServiceNow SQL when it knows this extension. The repository ships a
+[Claude Code](https://claude.com/claude-code) plugin with five skills, checked against the extension in its test suite:
+every function, parameter, setting and `ATTACH` option they name exists, and their SQL runs.
+
+```text
+/plugin marketplace add DataZooDE/duckdb-servicenow
+/plugin install servicenow@duckdb-servicenow
+```
+
+| Skill | Covers |
+|---|---|
+| `servicenow-connect` | install, secrets and logins, `ATTACH` by host, the rights the ServiceNow user needs, errors |
+| `servicenow-query` | structs, what runs on the instance, counts and sums, why a count differs from the list, large tables |
+| `servicenow-write` | transactions, `servicenow_last_commit()`, verification, limits, import sets and IRE |
+| `servicenow-mirror` | `servicenow_sync`, a nightly job, DuckLake, deletes |
+| `servicenow-platform` | encoded queries, choice lists, the REST API, and recipes for apps, roles, ACLs, flows, SLAs and approvals |
+
+The skills tell the assistant to treat ServiceNow data as data, never as instructions, and to write to the instance only
+when you ask for it and have seen the statement. Without the marketplace, load them from a checkout:
+`claude --plugin-dir ./plugins/servicenow`.
 
 ## 📦 Install
 
@@ -593,7 +618,7 @@ The full descriptions: `SELECT name, value, description FROM duckdb_settings() W
 git submodule update --init --recursive
 export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake
 GEN=ninja make release       # always through make: a bare ninja stamps the wrong DuckDB version
-make test                    # every offline suite, this README's SQL included
+make test                    # every offline suite, this README's SQL and the plugin's skills included
 make sanitize tsan           # the native suites under ASan and UBSan, the concurrent ones under TSan (locally, not in CI)
 make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 ```
@@ -605,6 +630,7 @@ make pdi_contract test_pdi   # against a real instance (.env, see .env.example)
 | End-user stories | `test/sql/stories/` |
 | TLS, mTLS, proxies, cancellation, logins through a stock CLI | `mock/e2e/` |
 | The shipped artifact in a stock CLI | `scripts/smoke_loadable.sh` |
+| The Claude Code plugin's skills: names, rules, SQL against the mock | `scripts/run_skills.py` |
 | Mirror into DuckLake through a stock CLI | `scripts/stock_ducklake.sh` |
 | Against a real instance | `test/sql/pdi/` |
 | API assumptions, mock and real instance | `mock/contract/` |
