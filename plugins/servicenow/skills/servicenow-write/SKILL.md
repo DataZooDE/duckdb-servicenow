@@ -7,7 +7,7 @@ description: >
   with status and verification, servicenow_strict_writes, limits per transaction, bulk updates from a local table, and
   writes through import sets and IRE with WRITE_ROUTES. Use when the user asks to create, update, close, reassign or
   delete ServiceNow records, load data through a transform map or into the CMDB, or asks what a COMMIT did.
-version: 2026.12.09
+version: 2026.12.10
 user-invocable: false
 ---
 

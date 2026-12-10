@@ -7,7 +7,7 @@ description: >
   servicenow_aggregate_pushdown, missing rows and NULLs from rights, SHOW TABLES and the __ column, metadata refresh,
   speed on large tables (fields, display values, streams, joins). Use when writing a SELECT against an attached
   ServiceNow catalog, when a query is slow or returns too few rows, or when a count differs from the ServiceNow list.
-version: 2026.12.09
+version: 2026.12.10
 user-invocable: false
 ---
 

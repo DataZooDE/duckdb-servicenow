@@ -10,7 +10,7 @@ description: >
   time in state, handoffs between groups, who changed what; attachments (servicenow_attachment_content, on to read_csv),
   catalog request variables (sc_item_option), knowledge articles as text (servicenow_html_text). Use when the user pastes an encoded query, needs choice labels, calls a
   scripted or other REST API, or analyses apps, configuration, flows, SLAs or approvals built on ServiceNow.
-version: 2026.12.09
+version: 2026.12.10
 user-invocable: false
 ---
 

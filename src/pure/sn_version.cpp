@@ -5,7 +5,7 @@ namespace servicenow {
 
 const char *ServiceNowVersionCString() {
 	// CalVer YYYY.MM.DD, matching the release tag and the sibling DataZoo extensions.
-	return "2026.12.09";
+	return "2026.12.10";
 }
 
 std::string ServiceNowVersion() {

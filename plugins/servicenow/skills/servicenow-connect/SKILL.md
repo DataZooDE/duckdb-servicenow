@@ -7,7 +7,7 @@ description: >
   SECRET, READ_ONLY, ALLOW_DELETE, INCLUDE and WRITE_ROUTES, servicenow_ping, the rights the ServiceNow user needs, proxies
   and CAs, telemetry. Use when someone installs the extension, connects DuckDB to ServiceNow for the first time, gets a
   401, "no ServiceNow secret" or "several ServiceNow secrets" error, or asks which roles or secret options to set.
-version: 2026.12.09
+version: 2026.12.10
 user-invocable: false
 ---
 
@@ -31,7 +31,7 @@ DuckDB 2.0.1 and 1.5.6 (Linux x86-64 and ARM, macOS ARM, Windows x86-64).
 SELECT servicenow_version();
 ```
 
-These skills describe version 2026.12.09. If the function does not exist or the version is older, update:
+These skills describe version 2026.12.10. If the function does not exist or the version is older, update:
 `FORCE INSTALL servicenow FROM community;` and restart DuckDB.
 
 ## Install

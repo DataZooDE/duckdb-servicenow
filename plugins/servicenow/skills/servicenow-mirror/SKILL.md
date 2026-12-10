@@ -7,7 +7,7 @@ description: >
   max_delete, schema changes, the state tables _servicenow.sync_state and _servicenow.sync_runs, a nightly cron job, and
   what the mirror exposes. Use when the user wants a nightly load, a local copy for reporting, a data lake feed from
   ServiceNow, or asks why a mirror run was refused or removed records.
-version: 2026.12.09
+version: 2026.12.10
 user-invocable: false
 ---
 

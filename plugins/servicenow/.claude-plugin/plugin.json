@@ -1,7 +1,7 @@
 {
   "name": "servicenow",
   "description": "ServiceNow in DuckDB from SQL: skills for the servicenow extension: logins and ATTACH, queries with pushdown, writes at COMMIT, import sets and IRE, incremental mirrors, encoded queries, choice lists, the REST API, and recipes for ServiceNow as an application platform.",
-  "version": "2026.12.09",
+  "version": "2026.12.10",
   "author": {
     "name": "DataZoo GmbH",
     "url": "https://github.com/DataZooDE"
