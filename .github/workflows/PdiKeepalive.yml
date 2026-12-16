@@ -1,0 +1,33 @@
+# Keeps the PDI from being reclaimed: ServiceNow reclaims a PDI after 10 days without an explicit login,
+# and REST calls do not count. A headless-browser login as the instance admin, twice a week.
+# The only scheduled job in CI (seconds, no build; see docs/decisions.md). A failure here means: log in by hand.
+name: PDI keepalive
+on:
+  schedule:
+    - cron: '17 6 * * 1,4' # Monday and Thursday: at most 4 days between logins
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pdi-keepalive
+  cancel-in-progress: false
+
+jobs:
+  login:
+    name: Browser login to the PDI
+    if: github.repository == 'DataZooDE/duckdb-servicenow' # forks have no instance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      - name: Log in as the instance admin
+        env: # step-scoped
+          SERVICENOW_PDI_URL: ${{ secrets.SERVICENOW_PDI_URL }}
+          SERVICENOW_PDI_USER: ${{ secrets.SERVICENOW_PDI_USER }}
+          SERVICENOW_PDI_PASSWORD: ${{ secrets.SERVICENOW_PDI_PASSWORD }}
+          SERVICENOW_PDI_ADMIN_USER: ${{ secrets.SERVICENOW_PDI_ADMIN_USER }}
+          SERVICENOW_PDI_ADMIN_PASSWORD: ${{ secrets.SERVICENOW_PDI_ADMIN_PASSWORD }}
+        run: scripts/pdi_keepalive.sh

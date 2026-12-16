@@ -43,7 +43,8 @@
   tests.
 - Any bug found by the PDI, a sanitizer, fuzzing or a review gets a red test first.
 - Sanitizers (`make sanitize`, `make tsan`) and fuzzing (`scripts/run_fuzz.sh`) run locally before a feature is done and
-  before a release. CI has no scheduled runs and no sanitizers: CI minutes cost money.
+  before a release. CI has no sanitizers and no scheduled runs except the PDI keepalive login (`PdiKeepalive.yml`, seconds):
+  CI minutes cost money.
 
 ## Reviews
 - Larger features get a design review before code and a review of the code before they are done, from several angles
