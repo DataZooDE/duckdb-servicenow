@@ -2,3 +2,4 @@ ncr.duckdb
 ncr.duckdb.wal
 # trace file the SAP NW RFC SDK writes into the working directory
 dev_rfc.log
+dashboard/site/

@@ -28,9 +28,10 @@ JOIN fc ON fc.route = a.route AND fc.week::DATE = a.week
 JOIN naive n ON n.route = a.route
 GROUP BY a.route;
 
--- 1b. the forecast for the next quarter, with its 90 % upper bound for the capacity check
+-- 1b. the forecast for the next quarter, with its 90 % interval
 CREATE OR REPLACE TABLE volume_forecast AS
-SELECT route, week::DATE AS week, greatest(yhat, 0) AS deliveries, greatest(yhat_upper, 0) AS deliveries_high
+SELECT route, week::DATE AS week, greatest(yhat, 0) AS deliveries, greatest(yhat_lower, 0) AS deliveries_low,
+       greatest(yhat_upper, 0) AS deliveries_high
 FROM ts_forecast_by(route_week, route, week, deliveries, 'AutoETS', 13, '1w', MAP{});
 
 -- 2. late share per carrier on the road routes, not forecast but counted: weekly late shares come in bursts

@@ -175,6 +175,34 @@ The problem's description carries the late shares, the expected saving, the flow
 proposal, this week's four truck options. The evidence incidents go to In Progress with a work note naming their
 problem; `first_reported_by_task` points to the most expensive one.
 
+## The dashboard
+
+`dashboard/carrier-decision.sql` shows the run to the planner who signs the problems off, built with
+[anofox-visualization](https://github.com/DataZooDE/anofox-visualization) in the ERPL design system
+(`dashboard/erpl-theme.json`, inline in the script). Six tabs, one question each:
+
+| Tab | What it answers |
+|---|---|
+| Decision | the case in five numbers, the loop from ServiceNow to ServiceNow, the penalty per freight euro, the saving per proposal |
+| Complaints | what SAP found for each complaint; a click on a finding lists its incidents |
+| Carriers | Łyczek's late share over two years, DE0001 before and after its carrier change, what each carrier costs |
+| Forecast | volume per route with the AutoETS forecast and its interval (route buttons), the forecast's error, the planning late shares |
+| Next quarter | the knapsack's proposal: capacity per carrier before and after, which flows pay for the move, the 18 flows |
+| This week's truck | the four strategies as buttons; who rides on the free truck and what each strategy avoids |
+
+Step `09` writes its data, eleven small Parquet files in `dashboard/data` (committed, so the dashboard builds without SAP
+or ServiceNow). It reads nothing else. Check it, or publish it as a static site that runs entirely in the browser
+(DuckDB-Wasm; filters, tabs and clicks work without a server):
+
+```sh
+cd examples/shipment-ncr/dashboard
+dashboard --check carrier-decision.sql --data data --strict
+dashboard --site . site --data data          # serve site/ from any web server, e.g. python3 -m http.server -d site
+```
+
+`dashboard` is the anofox-visualization CLI; `--site` takes the web app from the release asset next to the binary, or
+`--app <anofox-visualization>/web` from a checkout.
+
 ## Notes
 
 - **Linking incidents to the problem.** The usual field, `incident.problem_id`, is not readable for the integration user
