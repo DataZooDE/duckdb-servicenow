@@ -208,6 +208,21 @@ def test_a_secure_connection_that_closes_before_the_answer_names_the_client_cert
 
 # --- proxy -----------------------------------------------------------------------------------------------------------------------
 
+def test_a_proxy_that_refuses(tls, run, raw):
+    s = tls()
+
+    def refuse(self, sock):
+        self.head(sock)
+        sock.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+    p = raw(refuse)
+    rc, _, err = run(PING, s.url, f"SET servicenow_ca_cert_file = '{s.ca_file}';", {"HTTPS_PROXY": f"http://u:hunter2@127.0.0.1:{p.port}"})
+    assert rc != 0 and "hunter2" not in err
+    where = s.url.split("//")[1]
+    assert error(err) == (f"IO Error: ServiceNow request GET {TABLE} failed: the proxy 127.0.0.1 refused to connect to {where} (status 407). "
+                          + READ_ADVICE)
+    assert len(p.received) == 1  # it would refuse again
+
+
 def test_a_proxy_that_is_not_there(tls, run):
     s = tls()
     rc, _, err = run(NO_RETRY + PING, s.url, f"SET servicenow_ca_cert_file = '{s.ca_file}';", {"HTTPS_PROXY": f"http://127.0.0.1:{free_port()}"})
@@ -234,7 +249,7 @@ def test_the_request_as_it_is_sent(run, raw):
     assert rc == 0, err
     head = r.received[-1].decode()
     lines = head.split("\r\n")
-    assert lines[0] == "GET /api/x/a%20b%2Cc?q=a%3D1%5Eb%3E2+%C3%A9/?%26%2B&sysparm_fields=a,b HTTP/1.1"
+    assert lines[0] == "GET /api/x/a%20b,c?q=a%3D1%5Eb%3E2%20%C3%A9%2F%3F%26%2B&sysparm_fields=a,b HTTP/1.1"
     names = sorted(line.split(":")[0].lower() for line in lines[1:] if line)
     assert [n for n in names if n not in ("connection", "accept-encoding")] == ["accept", "authorization", "host", "user-agent", "x-useragent"]
     assert "Authorization: Basic " + base64.b64encode(b"admin:mockpass").decode() in lines
@@ -254,10 +269,10 @@ def test_a_redirect_is_not_followed(server, run, raw):
 def test_an_echoed_secret_is_removed_in_every_form(server, run):
     secret = 'mock"/sec ret+1'
     server.control.post("/__mock/config", json={"clients": {"mock-client": secret}})
-    forms = [secret, "mock%22%2Fsec%20ret%2B1", 'mock\\"/sec ret+1']
+    forms = [secret, "mock%22%2Fsec%20ret%2B1", 'mock\\"/sec ret+1', 'mock\\"\\/sec ret+1']
     server.faults({"path": TABLE, "status": 403, "text": "echo " + " | ".join(forms), "times": 1})
     rc, _, err = run(oauth(server, secret=secret) + " SELECT ok FROM servicenow_ping('o');", server.url)
-    assert rc != 0 and "echo *** | *** | ***. " in error(err), err
+    assert rc != 0 and "echo *** | *** | *** | ***. " in error(err), err
     basic = base64.b64encode(b"admin:mockpass").decode()
     server.faults({"path": TABLE, "status": 403, "text": f"echo {basic} mockpass", "times": 1})
     rc, _, err = run(PING, server.url)

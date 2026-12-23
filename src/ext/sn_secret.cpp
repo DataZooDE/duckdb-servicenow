@@ -159,7 +159,7 @@ static unique_ptr<BaseSecret> CreateAuthorizationCode(ClientContext &context, Cr
 		redirect = "http://localhost:65000/";
 	}
 	try {
-		ParseRedirect(redirect);
+		CheckRedirect(redirect);
 	} catch (std::invalid_argument &e) {
 		throw InvalidInputException(string("servicenow: ") + e.what());
 	}

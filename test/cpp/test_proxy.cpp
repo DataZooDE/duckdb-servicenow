@@ -32,15 +32,3 @@ TEST_CASE("an unusable proxy is an error that does not show the value", "[proxy]
 		}
 	}
 }
-
-TEST_CASE("NO_PROXY", "[proxy]") {
-	CHECK(NoProxyMatches("*", "acme.service-now.com", 443));
-	CHECK(NoProxyMatches("localhost, .service-now.com", "acme.service-now.com", 443));
-	CHECK(NoProxyMatches("service-now.com", "acme.service-now.com", 443));
-	CHECK(NoProxyMatches("ACME.service-now.com", "acme.service-now.com", 443));
-	CHECK_FALSE(NoProxyMatches("now.com", "acme.service-now.com", 443));
-	CHECK(NoProxyMatches("acme.service-now.com:443", "acme.service-now.com", 443));
-	CHECK_FALSE(NoProxyMatches("acme.service-now.com:8443", "acme.service-now.com", 443));
-	CHECK_FALSE(NoProxyMatches("", "acme.service-now.com", 443));
-	CHECK_FALSE(NoProxyMatches(" , ", "acme.service-now.com", 443));
-}

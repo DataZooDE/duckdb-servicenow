@@ -87,21 +87,6 @@ std::string FormatError(const SnError &error, const std::string &method, const s
 	return out;
 }
 
-std::string RedactSecrets(std::string text, const std::vector<std::string> &secrets) {
-	auto ordered = secrets; // longest first: one secret may contain another
-	std::sort(ordered.begin(), ordered.end(),
-	          [](const std::string &a, const std::string &b) { return a.size() > b.size(); });
-	for (auto &secret : ordered) {
-		if (secret.size() < 4) {
-			continue;
-		}
-		for (size_t at = 0; (at = text.find(secret, at)) != std::string::npos; at += 3) {
-			text.replace(at, secret.size(), "***");
-		}
-	}
-	return text;
-}
-
 std::string JsonEscaped(const std::string &text) {
 	std::string out;
 	for (unsigned char c : text) {
@@ -139,29 +124,6 @@ std::string JsonEscaped(const std::string &text) {
 		}
 	}
 	return out;
-}
-
-bool IsRetryable(ErrorKind kind) {
-	return kind == ErrorKind::RATE_LIMITED || kind == ErrorKind::TRANSIENT;
-}
-
-} // namespace servicenow
-} // namespace duckdb
-
-namespace duckdb {
-namespace servicenow {
-
-long RetryDelayMs(const std::string &retry_after, int attempt) {
-	if (!retry_after.empty() && retry_after.find_first_not_of("0123456789") == std::string::npos &&
-	    retry_after.size() <= 9) {
-		long seconds = std::stol(retry_after);
-		return seconds > 60 ? 60000 : seconds * 1000;
-	}
-	long delay = 500;
-	for (int i = 0; i < attempt && delay < 30000; i++) {
-		delay *= 2;
-	}
-	return delay > 30000 ? 30000 : delay;
 }
 
 } // namespace servicenow
