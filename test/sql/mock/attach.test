@@ -130,6 +130,17 @@ SELECT * FROM servicenow_describe('memory', 'incident');
 ----
 is not a ServiceNow catalog
 
+# DuckDB's own binder would write into the scan's bind data, which it takes for that of one of its tables
+statement error
+CREATE INDEX i ON sn.incident(number);
+----
+CREATE INDEX is not supported on an attached ServiceNow instance; change the data model in ServiceNow
+
+statement error
+ALTER TABLE sn.incident ADD PRIMARY KEY (sys_id);
+----
+ALTER TABLE ... ADD PRIMARY KEY is not supported on an attached ServiceNow instance; change the data model in ServiceNow
+
 statement ok
 DETACH sn;
 

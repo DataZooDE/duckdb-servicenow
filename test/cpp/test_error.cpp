@@ -35,9 +35,6 @@ TEST_CASE("status classes", "[error]") {
 	REQUIRE(ParseError(429, "{}").kind == ErrorKind::RATE_LIMITED);
 	REQUIRE(ParseError(503, "").kind == ErrorKind::TRANSIENT);
 	REQUIRE(ParseError(500, "").kind == ErrorKind::SERVER);
-	REQUIRE(IsRetryable(ErrorKind::RATE_LIMITED));
-	REQUIRE(IsRetryable(ErrorKind::TRANSIENT));
-	REQUIRE(!IsRetryable(ErrorKind::REJECTED));
 }
 
 TEST_CASE("non-JSON bodies: hibernating PDI and HTML login page", "[error]") {
@@ -56,29 +53,10 @@ TEST_CASE("long bodies are truncated in messages", "[error]") {
 	REQUIRE(e.message.size() <= 220);
 }
 
-TEST_CASE("retry delay honours Retry-After, else exponential backoff with a cap", "[error]") {
-	REQUIRE(RetryDelayMs("0", 0) == 0);
-	REQUIRE(RetryDelayMs("2", 5) == 2000);
-	REQUIRE(RetryDelayMs("", 0) == 500);
-	REQUIRE(RetryDelayMs("", 1) == 1000);
-	REQUIRE(RetryDelayMs("", 3) == 4000);
-	REQUIRE(RetryDelayMs("", 20) == 30000);
-	REQUIRE(RetryDelayMs("junk", 0) == 500);
-	REQUIRE(RetryDelayMs("100000", 0) == 60000);
-}
-
-TEST_CASE("secrets are cut out of server text", "[error][security]") {
-	CHECK(RedactSecrets("a hunter2 b hunter2", {"hunter2"}) == "a *** b ***");
-	CHECK(RedactSecrets("token hunter2hunter2x", {"hunter2", "hunter2x"}) == "token ******");
-	CHECK(RedactSecrets("abc", {"", "abc"}) == "abc");
-	CHECK(RedactSecrets("*** stays", {"****"}) == "*** stays");
-}
-
 TEST_CASE("a secret as it appears inside a JSON string", "[error]") {
 	// servicenow_request returns bodies as they came: an instance that echoes a password escapes it
 	CHECK(JsonEscaped("plain") == "plain");
 	CHECK(JsonEscaped("pa\"ss\\word") == "pa\\\"ss\\\\word");
 	CHECK(JsonEscaped("a\nb\tc") == "a\\nb\\tc");
 	CHECK(JsonEscaped(std::string("x\x01y", 3)) == "x\\u0001y");
-	CHECK(RedactSecrets("{\"echo\": \"pa\\\"ss\\\\word\"}", {JsonEscaped("pa\"ss\\word")}) == "{\"echo\": \"***\"}");
 }

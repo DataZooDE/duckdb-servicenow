@@ -64,17 +64,6 @@ TEST_CASE("base64url: no padding, URL alphabet, round trip", "[oauth]") {
 	REQUIRE_THROWS(Base64UrlDecode("ab=="));  // no padding
 }
 
-TEST_CASE("login identity: SHA-256 over length-prefixed parts", "[oauth]") {
-	auto a = LoginIdentity({"authorization_code", "https://acme.service-now.com", "client", "login-alice", ""});
-	auto b = LoginIdentity({"authorization_code", "https://acme.service-now.com", "client", "login-bob", ""});
-	REQUIRE(a.size() == 64); // hex
-	REQUIRE(a != b);         // two users of one OAuth app never share a token
-	REQUIRE(a == LoginIdentity({"authorization_code", "https://acme.service-now.com", "client", "login-alice", ""}));
-	// length prefixes: moving a character between parts changes the key
-	REQUIRE(LoginIdentity({"ab", "c"}) != LoginIdentity({"a", "bc"}));
-	REQUIRE(LoginIdentity({"a", ""}) != LoginIdentity({"a"}));
-}
-
 TEST_CASE("JWT assertion: header, claims, RS256 signature, a new jti each time", "[oauth]") {
 	auto key = MakeKey();
 	JwtRequest req;
@@ -137,70 +126,14 @@ TEST_CASE("private keys: an encrypted, broken or non-RSA key is refused with adv
 	REQUIRE_THROWS_WITH(CheckPrivateKey(std::string(data, static_cast<size_t>(n))), ContainsSubstring("is not an RSA key"));
 }
 
-TEST_CASE("token answers: access token, refresh token, expiry; a missing refresh token stays missing", "[oauth]") {
-	auto a = ParseTokenAnswer(R"({"access_token":"AT1","refresh_token":"RT2","scope":"useraccount","token_type":"Bearer","expires_in":1799})");
-	REQUIRE(a.access_token == "AT1");
-	REQUIRE(a.refresh_token == "RT2");
-	REQUIRE(a.expires_in == 1799);
-	auto b = ParseTokenAnswer(R"({"access_token":"AT1","expires_in":"1800"})");
-	REQUIRE(b.refresh_token.empty());
-	REQUIRE(b.expires_in == 1800);
-	REQUIRE(ParseTokenAnswer(R"({"access_token":"AT1"})").expires_in == 1800);
-	REQUIRE(ParseTokenAnswer("not json").access_token.empty());
-}
-
-TEST_CASE("OAuth errors: only known codes, the description bounded, nothing else echoed", "[oauth]") {
-	REQUIRE(DescribeOAuthError(R"({"error":"invalid_grant","error_description":"refresh token expired"})") ==
-	        "invalid_grant: refresh token expired");
-	REQUIRE(DescribeOAuthError(R"({"error":"access_denied"})") == "access_denied");
-	REQUIRE(OAuthErrorCode(R"({"error":"invalid_grant"})") == "invalid_grant");
-	// an unknown code is not repeated (it may carry anything)
-	REQUIRE(DescribeOAuthError(R"({"error":"RT-abc123secret"})") == "an OAuth error");
-	REQUIRE(OAuthErrorCode(R"({"error":"RT-abc123secret"})").empty());
-	REQUIRE(DescribeOAuthError("<html>login</html>") == "an OAuth error");
-	auto long_text = std::string(2000, 'x');
-	REQUIRE(DescribeOAuthError("{\"error\":\"invalid_client\",\"error_description\":\"" + long_text + "\"}").size() < 300);
-}
-
-TEST_CASE("redaction registry: raw, URL-encoded and JSON-escaped forms, bounded", "[oauth]") {
-	SecretRegistry reg(4);
-	reg.Add("a+b/c=d\"e");
-	auto text = std::string("raw a+b/c=d\"e url a%2Bb%2Fc%3Dd%22e json a+b\\/c=d\\\"e or a+b/c=d\\\"e");
-	auto out = reg.Redact(text);
-	REQUIRE(out.find("a+b/c=d") == std::string::npos);
-	REQUIRE(out.find("a%2Bb") == std::string::npos);
-	REQUIRE_THAT(out, ContainsSubstring("raw *** url *** json"));
-	reg.Add(""); // never redacts everything
-	REQUIRE(reg.Redact("abc") == "abc");
-	reg.Add("ab"); // too short to be a secret worth a registry entry
-	REQUIRE(reg.Redact("abc") == "abc");
-	for (int i = 0; i < 10; i++) {
-		reg.Add("secret-number-" + std::to_string(i));
-	}
-	REQUIRE(reg.Size() <= 4);
-	REQUIRE(reg.Redact("x secret-number-9 y") == "x *** y"); // the newest stay
-}
-
 TEST_CASE("redirect URIs: loopback http with a port only", "[oauth]") {
-	auto r = ParseRedirect("http://localhost:65000/");
-	REQUIRE(r.host == "localhost");
-	REQUIRE(r.port == 65000);
-	REQUIRE(r.path == "/");
-	REQUIRE(ParseRedirect("http://127.0.0.1:8080/callback").path == "/callback");
-	REQUIRE(ParseRedirect("http://localhost:8080").path == "/");
-	for (auto bad : {"https://localhost:1/", "http://example.com:80/", "http://localhost/", "http://localhost:0/", "http://localhost:99999/",
-	                 "http://localhost:80x/", "ftp://localhost:1/", "http://localhost:1/a?b=c"}) {
-		REQUIRE_THROWS_WITH(ParseRedirect(bad), ContainsSubstring("must be an http://localhost or http://127.0.0.1 address with a port"));
+	for (auto good : {"http://localhost:65000/", "http://127.0.0.1:8080/callback", "http://localhost:8080"}) {
+		REQUIRE_NOTHROW(CheckRedirect(good));
 	}
-}
-
-TEST_CASE("redirect parameters: the query of the address a browser ended on, decoded", "[oauth]") {
-	auto p = RedirectParams("http://localhost:65000/?code=a%2Bb&state=x%3Dy&error_description=The+user+said+no");
-	REQUIRE(p["code"] == "a+b");
-	REQUIRE(p["state"] == "x=y");
-	REQUIRE(p["error_description"] == "The user said no");
-	REQUIRE(RedirectParams("http://localhost:65000/").empty());
-	REQUIRE(RedirectParams("http://localhost:65000/?code=1#frag")["code"] == "1");
+	for (auto bad : {"https://localhost:1/", "http://example.com:80/", "http://localhost/", "http://localhost:0/", "http://localhost:99999/",
+	                 "http://localhost:80x/", "ftp://localhost:1/", "http://localhost:1/a?b=c", "http://[::1]:65000/"}) {
+		REQUIRE_THROWS_WITH(CheckRedirect(bad), ContainsSubstring("must be an http://localhost or http://127.0.0.1 address with a port"));
+	}
 }
 
 namespace {
@@ -234,20 +167,6 @@ TEST_CASE("client certificates: a PEM certificate and the key that belongs to it
 	REQUIRE_THROWS_WITH(CheckClientCertificate(cert, other.private_pem), ContainsSubstring("CLIENT_KEY_PATH does not belong to CLIENT_CERT_PATH"));
 	REQUIRE_THROWS_WITH(CheckClientCertificate("junk", key.private_pem), ContainsSubstring("CLIENT_CERT_PATH is not a PEM certificate"));
 	REQUIRE_THROWS_WITH(CheckClientCertificate(cert, "junk"), ContainsSubstring("CLIENT_KEY_PATH is not a PEM private key"));
-}
-
-TEST_CASE("OAuth errors from a redirect: code and description as they come, no JSON involved", "[oauth]") {
-	REQUIRE(DescribeOAuthError("access_denied", "The user said \"no\" \\ twice\nreally") ==
-	        "access_denied: The user said \"no\" \\ twice really");
-	REQUIRE(DescribeOAuthError("access_denied\",\"error\":\"x", "") == "an OAuth error");
-	REQUIRE(DescribeOAuthError("invalid_scope", "") == "invalid_scope");
-}
-
-TEST_CASE("OAuth errors: a description that echoes a live secret is redacted", "[oauth]") {
-	LiveSecrets().Add("rt-1234567890-secret");
-	REQUIRE(DescribeOAuthError(R"({"error":"invalid_grant","error_description":"Rejected refresh_token=rt-1234567890-secret"})") ==
-	        "invalid_grant: Rejected refresh_token=***");
-	REQUIRE(DescribeOAuthError("invalid_grant", "token rt-1234567890-secret is old") == "invalid_grant: token *** is old");
 }
 
 TEST_CASE("token identity: one function for lookup and seeding; mTLS and the login matter, the refresh token does not", "[oauth]") {

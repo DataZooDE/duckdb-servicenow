@@ -1,8 +1,8 @@
 #include "sn_oauth.hpp"
 
 #include "sn_error.hpp"
-#include "sn_url.hpp"
-#include "yyjson.hpp"
+
+#include "datazoo/oauth2/loopback.hpp"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -10,15 +10,10 @@
 #include <openssl/sha.h>
 #include <openssl/x509.h>
 
-#include <algorithm>
-#include <cctype>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
-
-using namespace duckdb_yyjson; // NOLINT
 
 namespace duckdb {
 namespace servicenow {
@@ -37,32 +32,6 @@ std::string Hex(const unsigned char *bytes, size_t n) {
 	}
 	return out;
 }
-
-std::string Str(yyjson_val *v) {
-	return v && yyjson_is_str(v) ? std::string(yyjson_get_str(v), yyjson_get_len(v)) : std::string();
-}
-
-struct Doc {
-	yyjson_doc *doc;
-	explicit Doc(const std::string &body) : doc(yyjson_read(body.data(), body.size(), 0)) {
-	}
-	~Doc() {
-		if (doc) {
-			yyjson_doc_free(doc);
-		}
-	}
-	Doc(const Doc &) = delete;
-	Doc &operator=(const Doc &) = delete;
-	yyjson_val *Get(const char *key) const {
-		auto root = doc ? yyjson_doc_get_root(doc) : nullptr;
-		return root && yyjson_is_obj(root) ? yyjson_obj_get(root, key) : nullptr;
-	}
-};
-
-//! RFC 6749 §5.2 and §4.1.2.1: the only codes repeated in a message.
-const char *const kKnownErrors[] = {"invalid_request",        "invalid_client", "invalid_grant", "unauthorized_client",
-                                    "unsupported_grant_type", "invalid_scope",  "access_denied", "unsupported_response_type",
-                                    "server_error",           "temporarily_unavailable"};
 
 using KeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 
@@ -141,24 +110,26 @@ std::string Sha256Hex(const std::string &bytes) {
 	return Hex(digest, sizeof(digest));
 }
 
-std::string LoginIdentity(const std::vector<std::string> &parts) {
-	std::string text = std::to_string(parts.size()) + "#";
-	for (auto &part : parts) {
-		text += std::to_string(part.size()) + ":" + part;
-	}
-	return Sha256Hex(text);
-}
-
 std::string TokenIdentity(const IdentityInput &in) {
-	std::vector<std::string> parts = {in.provider, in.instance, in.client_id, in.scope, in.client_cert_sha256};
+	datazoo::oauth2::LoginParts parts;
+	parts.provider = in.provider;
+	parts.site = in.instance;
+	parts.client_id = in.client_id;
+	parts.scope = in.scope;
+	parts.certificate = in.client_cert_sha256;
 	if (in.provider == "authorization_code") {
-		parts.push_back(in.login_id); // the login, not its refresh token: rotations keep the identity
+		parts.login = in.login_id; // the login, not its refresh token: rotations keep the identity
 	} else if (in.provider == "jwt_bearer") {
-		parts.insert(parts.end(), {Sha256Hex(in.client_secret), in.jwt_subject, in.jwt_key_id, in.private_key_sha256});
+		datazoo::oauth2::LoginParts user;
+		user.provider = in.client_secret;
+		user.site = in.jwt_subject;
+		user.client_id = in.jwt_key_id;
+		user.certificate = in.private_key_sha256;
+		parts.login = datazoo::oauth2::LoginIdentity(user);
 	} else {
-		parts.push_back(Sha256Hex(in.client_secret));
+		parts.login = in.client_secret;
 	}
-	return LoginIdentity(parts);
+	return datazoo::oauth2::LoginIdentity(parts);
 }
 
 void CheckPrivateKey(const std::string &private_pem) {
@@ -201,109 +172,6 @@ std::string MakeAssertion(const JwtRequest &req, const std::string &private_pem)
 	return input + "." + Base64Url(signature);
 }
 
-TokenAnswer ParseTokenAnswer(const std::string &body) {
-	TokenAnswer a;
-	Doc doc(body);
-	a.access_token = Str(doc.Get("access_token"));
-	a.refresh_token = Str(doc.Get("refresh_token"));
-	auto e = doc.Get("expires_in");
-	if (e && yyjson_is_num(e)) {
-		a.expires_in = static_cast<int64_t>(yyjson_get_num(e));
-	} else if (e && yyjson_is_str(e)) {
-		a.expires_in = std::atoll(yyjson_get_str(e));
-	}
-	if (a.expires_in <= 0) {
-		a.expires_in = 1800;
-	}
-	return a;
-}
-
-std::string OAuthErrorCode(const std::string &body) {
-	Doc doc(body);
-	auto code = Str(doc.Get("error"));
-	for (auto known : kKnownErrors) {
-		if (code == known) {
-			return code;
-		}
-	}
-	return std::string();
-}
-
-std::string DescribeOAuthError(const std::string &code, const std::string &description) {
-	bool known = false;
-	for (auto k : kKnownErrors) {
-		known = known || code == k;
-	}
-	if (!known) {
-		return "an OAuth error"; // an unknown code may carry anything
-	}
-	// redacted before it is shortened: a server may echo a token
-	std::string text = LiveSecrets().Redact(description);
-	for (auto &c : text) {
-		if (c == '\n' || c == '\r' || c == '\t') {
-			c = ' ';
-		}
-	}
-	if (text.size() > 200) {
-		text = text.substr(0, 200) + "...";
-	}
-	return text.empty() ? code : code + ": " + text;
-}
-
-std::string DescribeOAuthError(const std::string &body) {
-	Doc doc(body);
-	return DescribeOAuthError(Str(doc.Get("error")), Str(doc.Get("error_description")));
-}
-
-void SecretRegistry::Add(const std::string &secret) {
-	if (secret.size() < 6) { // short values would redact ordinary words
-		return;
-	}
-	std::string slashed;
-	for (char c : JsonEscaped(secret)) {
-		slashed += c == '/' ? std::string("\\/") : std::string(1, c);
-	}
-	const std::vector<std::string> variants = {secret, UrlEncode(secret), JsonEscaped(secret), slashed};
-	std::lock_guard<std::mutex> guard(mutex);
-	size_t added = 0;
-	for (auto &v : variants) {
-		if (std::find(forms.begin(), forms.end(), v) == forms.end()) {
-			forms.push_back(v);
-			added++;
-		}
-	}
-	if (added) {
-		counts.push_back(added);
-	}
-	while (counts.size() > capacity) {
-		for (size_t i = 0; i < counts.front(); i++) {
-			forms.pop_front();
-		}
-		counts.pop_front();
-	}
-}
-
-std::string SecretRegistry::Redact(std::string text) const {
-	std::lock_guard<std::mutex> guard(mutex);
-	// longest first: an escaped form contains a prefix of the raw one
-	std::vector<const std::string *> sorted;
-	for (auto &f : forms) {
-		sorted.push_back(&f);
-	}
-	std::sort(sorted.begin(), sorted.end(), [](const std::string *a, const std::string *b) { return a->size() > b->size(); });
-	for (auto f : sorted) {
-		for (size_t at = text.find(*f); at != std::string::npos; at = text.find(*f, at + 3)) {
-			text.replace(at, f->size(), "***");
-		}
-	}
-	return text;
-}
-
-size_t SecretRegistry::Size() const {
-	std::lock_guard<std::mutex> guard(mutex);
-	return counts.size();
-}
-
 std::string CheckClientCertificate(const std::string &cert_pem, const std::string &key_pem) {
 	std::unique_ptr<BIO, decltype(&BIO_free)> cbio(BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size())), BIO_free);
 	std::unique_ptr<X509, decltype(&X509_free)> cert(cbio ? PEM_read_bio_X509(cbio.get(), nullptr, NoPassphrase, nullptr) : nullptr,
@@ -328,79 +196,15 @@ std::string CheckClientCertificate(const std::string &cert_pem, const std::strin
 	return Hex(digest, length);
 }
 
-Redirect ParseRedirect(const std::string &uri) {
-	auto bad = [&]() {
-		return std::invalid_argument("REDIRECT_URI must be an http://localhost or http://127.0.0.1 address with a port (got '" + uri +
-		                             "')");
-	};
-	const std::string scheme = "http://";
-	if (uri.compare(0, scheme.size(), scheme) != 0 || uri.find_first_of("?#") != std::string::npos) {
-		throw bad();
-	}
-	auto rest = uri.substr(scheme.size());
-	auto slash = rest.find('/');
-	auto authority = rest.substr(0, slash);
-	Redirect r;
-	r.path = slash == std::string::npos ? "/" : rest.substr(slash);
-	auto colon = authority.rfind(':');
-	if (colon == std::string::npos) {
-		throw bad();
-	}
-	r.host = authority.substr(0, colon);
-	auto port = authority.substr(colon + 1);
-	if ((r.host != "localhost" && r.host != "127.0.0.1") || port.empty() || port.size() > 5 ||
-	    port.find_first_not_of("0123456789") != std::string::npos) {
-		throw bad();
-	}
-	r.port = std::stoi(port);
-	if (r.port < 1 || r.port > 65535) {
-		throw bad();
-	}
-	return r;
-}
-
-std::map<std::string, std::string> RedirectParams(const std::string &url) {
-	std::map<std::string, std::string> out;
-	auto q = url.find('?');
-	if (q == std::string::npos) {
-		return out;
-	}
-	auto query = url.substr(q + 1);
-	query = query.substr(0, query.find('#'));
-	auto decode = [](const std::string &s) {
-		std::string d;
-		for (size_t i = 0; i < s.size(); i++) {
-			if (s[i] == '+') {
-				d += ' ';
-			} else if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
-			           std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-				d += static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16));
-				i += 2;
-			} else {
-				d += s[i];
-			}
+void CheckRedirect(const std::string &uri) {
+	try {
+		const auto r = datazoo::oauth2::ParseRedirect(uri);
+		if (r.host != "[::1]" && r.port != 0) { // an OAuth application is registered with one exact address
+			return;
 		}
-		return d;
-	};
-	size_t start = 0;
-	while (start <= query.size()) {
-		auto end = query.find('&', start);
-		auto pair = query.substr(start, end == std::string::npos ? std::string::npos : end - start);
-		if (!pair.empty()) {
-			auto eq = pair.find('=');
-			out[decode(pair.substr(0, eq))] = eq == std::string::npos ? std::string() : decode(pair.substr(eq + 1));
-		}
-		if (end == std::string::npos) {
-			break;
-		}
-		start = end + 1;
+	} catch (std::invalid_argument &) {
 	}
-	return out;
-}
-
-SecretRegistry &LiveSecrets() {
-	static SecretRegistry registry;
-	return registry;
+	throw std::invalid_argument("REDIRECT_URI must be an http://localhost or http://127.0.0.1 address with a port (got '" + uri + "')");
 }
 
 } // namespace servicenow

@@ -12,10 +12,10 @@ set(CMAKE_CXX_STANDARD "17" CACHE STRING "C++ standard to enforce")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include_directories(src/include)
-# DuckDB's bundled yyjson (namespace duckdb_yyjson) and httplib
-# (duckdb_httplib_openssl): no extra dependencies.
+# DuckDB's bundled yyjson (namespace duckdb_yyjson): no extra dependency.
 set(SN_YYJSON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/yyjson)
 include_directories(${SN_YYJSON_DIR}/include)
+# for datazoo-oauth2's older sources; its HTTP transport picks its own
 include_directories(./duckdb/third_party/httplib)
 
 if(NOT EMSCRIPTEN)
@@ -35,7 +35,10 @@ endif()
 add_subdirectory(duckdb-compat)
 include_directories(duckdb-compat/include)
 
+# Logins and all of HTTP: datazoo_oauth2 (requests, retries, pool, governor, tokens) over datazoo_http_transport (TLS, sockets).
 if(NOT EMSCRIPTEN)
+    set(DATAZOO_HTTP_TRANSPORT ON CACHE BOOL "" FORCE)
+    set(DATAZOO_OAUTH2_OLD_CLIENT OFF) # everything goes over datazoo_http
     add_subdirectory(datazoo-oauth2)
 endif()
 
@@ -54,7 +57,7 @@ foreach(t ${EXTENSION_NAME} ${LOADABLE_EXTENSION_NAME})
   target_compile_features(${t} PRIVATE cxx_std_17)
   target_link_libraries(${t} OpenSSL::SSL OpenSSL::Crypto)
   if(NOT EMSCRIPTEN)
-    target_link_libraries(${t} posthog_telemetry datazoo_oauth2)
+    target_link_libraries(${t} posthog_telemetry datazoo_http_transport datazoo_oauth2)
   endif()
   if(APPLE)
     target_link_libraries(${t} "-framework CoreFoundation" "-framework Security")
@@ -80,6 +83,6 @@ if(Catch2_FOUND AND NOT EMSCRIPTEN AND SERVICENOW_BUILD_UNIT_TESTS)
   add_executable(servicenow_unit_tests ${PURE_SOURCES} ${SN_UNIT_TEST_SOURCES} ${SN_YYJSON_DIR}/yyjson.cpp)
   target_include_directories(servicenow_unit_tests PRIVATE src/include ${SN_YYJSON_DIR}/include)
   target_compile_features(servicenow_unit_tests PRIVATE cxx_std_17)
-  target_link_libraries(servicenow_unit_tests PRIVATE Catch2::Catch2WithMain OpenSSL::SSL OpenSSL::Crypto)
+  target_link_libraries(servicenow_unit_tests PRIVATE datazoo_oauth2 Catch2::Catch2WithMain OpenSSL::SSL OpenSSL::Crypto)
   set_target_properties(servicenow_unit_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test")
 endif()

@@ -41,8 +41,8 @@ CALL servicenow_login('sn_me');
   `SO_REUSEADDR` only (`SO_EXCLUSIVEADDRUSE` on Windows), never `SO_REUSEPORT`, so no other program can share the port.
 - The listener accepts exactly one callback whose `state` matches in constant time, shows a static page that echoes
   nothing, and waits at most `servicenow_login_timeout` seconds (default 300), checking Ctrl-C.
-- PKCE, `state` and the authorization URL come from `datazoo-oauth2`. The listener lives in the extension, because the
-  library's listener waits 60 s and cannot be interrupted.
+- PKCE, `state`, the authorization URL and the listener come from `datazoo-oauth2`. The listener has no thread, also checks
+  the `Host` header, and answers a request that is not the redirect with 400, 404 or 405.
 - **Without a browser:** `open_browser := false` returns the URL (`url` column) at once and records a pending login in this
   process; it opens no browser and no listener. In a second step, within `servicenow_login_timeout` seconds and in the same
   process, `servicenow_login('sn_me', redirect_url := '<the address the browser ended on>')` takes the code from the pasted
@@ -83,9 +83,7 @@ certificate CLIENT_CERT_PATH ..."), not the CA advice. TLS 1.3 refuses a missing
 which reaches the client as a broken read, not a TLS error. So the advice for a failed HTTPS read also names
 `CLIENT_CERT_PATH` and `CLIENT_KEY_PATH`.
 
-Known limit: httplib gets the file paths after the extension has read the files through DuckDB's file system. A file
-swapped in between would be presented. Passing the parsed `X509`/`EVP_PKEY` needs httplib's SSL client in place of the
-universal one.
+The HTTP library gets the contents that were read through DuckDB's file system, not the paths.
 
 ### 1.4 Options per provider
 
@@ -108,8 +106,8 @@ An option that does not belong to the provider is an error naming the provider. 
 ### 2.1 Token state, outside the attach
 
 ATTACH copies the credentials once (`sn_catalog.cpp`, `config.creds`); scans, writes and sync use that copy. So **tokens
-never live in `Credentials`**. A process-wide `TokenState` per **login identity** holds the access token, its expiry and
-(authorization code) the refresh token, under its own mutex; every client asks it for a header.
+never live in `Credentials`**. The library's `TokenStore` holds, per **login identity** and for the whole process, the access
+token, its expiry and (authorization code) the refresh token; `SecretGrant` (`src/ext/sn_token.cpp`) gets new ones.
 
 - Identity = SHA-256 over length-prefixed fields, computed by one function in the pure layer: provider, instance, client id,
   and
@@ -121,7 +119,7 @@ never live in `Credentials`**. A process-wide `TokenState` per **login identity*
   Two secrets for two users of one OAuth app therefore never share a token.
 - The secret seeds the state on first use (the refresh token as stored). Refreshes are serialized per identity, a minute
   before expiry.
-- Bounded: expired entries are dropped, at most 256 identities. `DROP SECRET` or replacing a secret starts a new
+- Bounded: at most 256 identities, the one used longest ago goes first. `DROP SECRET` or replacing a secret starts a new
   generation.
 - An attached catalog reads its secret again by name only for the same login: kind, instance, client and client
   certificate must match (`CheckSameLogin`). Otherwise the error says "DETACH and ATTACH it again", so a replaced secret
@@ -131,11 +129,11 @@ never live in `Credentials`**. A process-wide `TokenState` per **login identity*
 
 | Event | What happens |
 |---|---|
-| access token expires within a minute | one refresh per identity; other threads wait for it |
+| access token expires within a minute | one refresh per identity; other threads wait for it and share its failure |
 | a GET gets 401 | refresh once, forced with the rejected token (a token another thread already renewed is used instead), resend once |
 | refresh answered `invalid_grant` | re-read the persisted secret once (within this process); else "Run CALL servicenow_login('sn_me')" |
 | refresh answered 429 | retried (it did not run) |
-| refresh answered 5xx | "try again later", not reported as an expired login |
+| refresh answered 5xx, or with a page instead of tokens | "try again later", not reported as an expired login; the next statement sends the same token again |
 | refresh answer lost | never resent (a rotated token may be dead); the used refresh token is marked as spent and never sent again; a new login is asked for |
 
 ### 2.3 Writing the refresh token back
@@ -143,7 +141,7 @@ never live in `Credentials`**. A process-wide `TokenState` per **login identity*
 - `servicenow_login` writes the secret synchronously through the secret manager (`CREATE OR REPLACE` with the **same
   storage and scope**: a temporary secret stays in memory, a persistent one on disk) and reports `persisted` only after the
   write succeeded.
-- A rotation during a query goes into `TokenState`. It is persisted best-effort after the statement (never from a scan
+- A rotation during a query goes into the `TokenStore`. It is persisted best-effort after the statement (never from a scan
   thread, never failing the query), with one warning if that fails. If the refresh answer has no new refresh token, the old
   one stays.
 - The write-back is version-dependent in DuckDB. DuckDB 2.0 runs only the client-context hooks that a statement started
@@ -161,9 +159,9 @@ never live in `Credentials`**. A process-wide `TokenState` per **login identity*
 
 ### 2.4 Which requests may be repeated
 
-`Exchange` takes an explicit `Repeat` (`SAFE`, `NEVER`, or by method) instead of guessing from the path. `NEVER` applies
-to the `authorization_code` and `refresh_token` grants, and `Exchange` never repeats such a request, also not after a 429.
-JWT retries sign a new assertion; client credentials stay `SAFE`. After a 401, only OAuth providers and only GET requests
+Every request says whether it may be repeated (`http::Repeat`); nothing is guessed from the path. `NEVER` applies to the
+grants whose content works once. `RefreshGrant` sends a refresh again only if the instance cannot have acted on it (429, or no
+connection); a code is sent once. JWT retries sign a new assertion; client credentials stay `SAFE`. After a 401, only OAuth providers and only GET requests
 are sent again, with the forced refresh. A write, a batch call, and a 401 inside a batch answer are never resent.
 
 ### 2.5 Who is logged in
@@ -185,7 +183,7 @@ mirror never mixes two users' visibility.
 | client certificate refused | names `CLIENT_CERT_PATH` and the instance's mTLS profile |
 
 Redaction: a process-wide, bounded registry of live secret strings (tokens, codes, verifiers, assertions, client secrets)
-in raw, URL-encoded and JSON-escaped forms. Raw token answers, callback queries and request forms never enter an error, and
+in raw, URL-encoded, JSON-escaped and base64 forms. Raw token answers, callback queries and request forms never enter an error, and
 no JSON is built from these strings by hand.
 
 ## 4. Mock
@@ -198,7 +196,7 @@ batch 401; and a TLS listener that requires a client certificate.
 ## 5. Tests
 
 - Catch2: claims, base64url (also negative cases) and signing of the assertion; identity keys (two users of one app
-  differ; rotation keeps the key); the redaction registry with `+ / =` tokens.
+  differ; rotation keeps the key). Token answers, the token store, redaction and the listener are tested in the library.
 - Mock SQL and end-to-end: login through the browser-command hook; pasted redirect; wrong or missing `state`, wrong
   redirect, busy port (also another program on `127.0.0.1` or `::1` only), Ctrl-C, denied consent; refresh and rotation
   persisted, then used by a **second process** without login, and by **two processes at once**; a lost refresh answer;

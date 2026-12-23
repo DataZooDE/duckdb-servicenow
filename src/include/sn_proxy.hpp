@@ -1,5 +1,5 @@
 #pragma once
-// Pure: HTTPS_PROXY / NO_PROXY, as curl reads them.
+// Pure: HTTPS_PROXY as curl reads it. NO_PROXY is datazoo-http's TransportConfig::no_proxy.
 #include <string>
 
 namespace duckdb {
@@ -14,9 +14,6 @@ struct ProxyConfig {
 //! http://[user[:password]@]host[:port][/] or host[:port]; port defaults to 80 for http, 443 for https,
 //! 1080 without a scheme. Throws std::invalid_argument (never echoing the value) for anything else.
 ProxyConfig ParseProxy(const std::string &value);
-
-//! NO_PROXY: comma-separated hosts and domain suffixes, each with an optional :port, or '*'.
-bool NoProxyMatches(const std::string &list, const std::string &host, int port);
 
 } // namespace servicenow
 } // namespace duckdb

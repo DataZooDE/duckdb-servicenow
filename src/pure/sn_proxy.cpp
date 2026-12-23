@@ -77,40 +77,5 @@ ProxyConfig ParseProxy(const std::string &value) {
 	return p;
 }
 
-bool NoProxyMatches(const std::string &list, const std::string &host_p, int port) {
-	auto host = Lower(host_p);
-	size_t start = 0;
-	while (start <= list.size()) {
-		auto end = list.find(',', start);
-		auto item = Lower(list.substr(start, end == std::string::npos ? std::string::npos : end - start));
-		auto b = item.find_first_not_of(" \t"), e = item.find_last_not_of(" \t");
-		item = b == std::string::npos ? "" : item.substr(b, e - b + 1);
-		if (item == "*") {
-			return true;
-		}
-		auto colon = item.rfind(':');
-		if (colon != std::string::npos) {
-			if (item.substr(colon + 1) == std::to_string(port)) {
-				item.resize(colon);
-			} else {
-				item.clear();
-			}
-		}
-		if (!item.empty() && item[0] == '.') {
-			item.erase(0, 1);
-		}
-		if (!item.empty() &&
-		    (host == item || (host.size() > item.size() && host.compare(host.size() - item.size(), item.size(), item) == 0 &&
-		                      host[host.size() - item.size() - 1] == '.'))) {
-			return true;
-		}
-		if (end == std::string::npos) {
-			return false;
-		}
-		start = end + 1;
-	}
-	return false;
-}
-
 } // namespace servicenow
 } // namespace duckdb

@@ -1,13 +1,14 @@
 #pragma once
 #include "duckdb.hpp"
 #include "sn_error.hpp"
-#include "sn_governor.hpp"
 #include "sn_secret.hpp"
+#include "sn_wire.hpp"
+
+#include "datazoo/oauth2/grants.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <map>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -27,10 +28,7 @@ struct HttpResponse {
 };
 
 //! The governor of one instance, shared by everything in this process that talks to it.
-struct SharedGovernor {
-	std::mutex lock;
-	Governor governor;
-};
+using SharedGovernor = http::SharedGovernor;
 
 //! Another stream of the same scan failed, or the scan is over: not an error of its own.
 struct StreamStopped {};
@@ -111,46 +109,43 @@ public:
 	//! The text without this client's password, secret or token (a server may echo them).
 	string Redact(const string &text) const;
 
-private:
-	//! What to do about a 401 or 403, to append to the instance's own words.
-	string Advice(int status) const;
-	Governor::Permit Acquire(const string &method, const string &target, bool login);
-	string AuthorizationHeader(bool force_refresh);
-	//! Whether a request may be sent again after a dropped connection or a 429/502/503/504. By the method: only GET.
-	enum class Repeat { BY_METHOD, SAFE, NEVER };
-	//! `accept`: the Accept header; `max_bytes`: the most a GET may receive (0: the default limit).
-	HttpResponse Exchange(const string &method, const string &target, const string &body,
-	                      const string &content_type, const string &authorization, Repeat repeat = Repeat::BY_METHOD,
-	                      const string &accept = "application/json", size_t max_bytes = 0);
-	//! A token from the instance for these credentials (not cached here).
-	struct Token {
-		string access_token;
-		string refresh_token;
-		int64_t expires_in;
-	};
-	Token FetchToken(const Credentials &live);
-
-public:
 	//! servicenow_login: the authorization code for tokens; once, never resent.
-	Token ExchangeCode(const string &code, const string &code_verifier, const string &redirect_uri);
+	datazoo::oauth2::TokenAnswer ExchangeCode(const datazoo::oauth2::PendingLogin &login, const string &code);
 	//! The user_name a token belongs to (javascript:gs.getUserID(), which the instance evaluates); empty when not readable.
 	string UserOf(const string &access_token);
 
 private:
+	struct TokenTrace;
+	class SecretGrant;
+	class SecretLogin;
+
+	//! What to do about a 401 or 403, to append to the instance's own words. `tried`: how often.
+	string Advice(int status, int tried) const;
+	//! `accept`: the Accept header; `max_bytes`: the most a GET may receive (0: the default limit).
+	HttpResponse Exchange(const string &method, const string &target, const string &body, const string &content_type,
+	                      http::Authenticator &login, const string &accept = "application/json", size_t max_bytes = 0);
+	//! What a request of ours goes through. `method` and `target` are for the error text if TLS cannot be set up.
+	http::ExchangeParts Parts(const string &method, const string &target);
+	//! Until the query is cancelled, the scan over, or the time of BeQuick up.
+	http::Canceller Until() const;
+	//! The secret's login, in sn_token.cpp.
+	unique_ptr<http::Authenticator> Login();
+	datazoo::oauth2::TokenAccess AccessTokens(TokenTrace &trace, const string &identity);
 
 	ClientContext &context;
 	Credentials creds;
 	InstanceUrl instance;
+	http::Origin origin;
+	std::shared_ptr<http::Transport> transport; // made by the first request
 	int max_retries;
 	bool report_heavy = false;
 	const std::atomic<bool> *stop = nullptr;
 	shared_ptr<SharedGovernor> governor;
-	Governor::Permit last_permit;
+	http::Governor::Permit last_permit;
 	double last_ms = 0;
 	int attempts = 1; // for the last answer
 	std::chrono::steady_clock::time_point deadline; // the epoch: none
 	string ca_file;
-	string last_token;
 };
 
 //! Makes sure refresh tokens that rotate in this context's queries are written back when each statement ends. Call it
@@ -161,18 +156,6 @@ void WatchRotations(ClientContext &context);
 //! credentials would go to the attached instance. Throws with the advice to ATTACH again.
 void CheckSameLogin(const Credentials &attached, const Credentials &now);
 
-//! After servicenow_login: the tokens of the new login, so every client of this process uses them at once.
-void SeedLogin(const Credentials &creds, const string &access_token, const string &refresh_token, int64_t expires_in);
-
-//! A request that got no answer. nothing_sent: the connection failed before the request went out.
-class TransportException : public IOException {
-public:
-	TransportException(const string &text, bool nothing_sent_p) : IOException(text), nothing_sent(nothing_sent_p) {
-	}
-	bool nothing_sent;
-};
-
-//! HTTP 403.
 //! An answer longer than the request allowed (SnClient::Download's max_bytes); nothing more was received.
 class ResponseTooLong : public IOException {
 public:
@@ -180,6 +163,7 @@ public:
 	}
 };
 
+//! HTTP 403.
 class ForbiddenException : public IOException {
 public:
 	ForbiddenException(const string &text, string own_words_p) : IOException(text), own_words(std::move(own_words_p)) {
