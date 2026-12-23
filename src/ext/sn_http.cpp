@@ -17,6 +17,8 @@
 
 #include <openssl/sha.h>
 #ifndef _WIN32
+#include <cerrno>
+#include <csignal>
 #include <pthread.h>
 #include <sys/socket.h>
 #endif
@@ -157,12 +159,66 @@ string EnvOr(const char *name) {
 	return v ? string(v) : string();
 }
 
-unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instance, const string &ca_file,
+//! Holds SIGPIPE back in this thread. OpenSSL writes without MSG_NOSIGNAL, so a connection that broke raises it, and that
+//! ends every program that does not ignore it: the DuckDB CLI, for one. A signal that was already waiting stays.
+class HoldSigpipe {
+public:
+#ifdef _WIN32
+	HoldSigpipe() = default;
+#else
+	HoldSigpipe() {
+		sigset_t waiting;
+		sigemptyset(&waiting);
+		sigpending(&waiting);
+		was_waiting = sigismember(&waiting, SIGPIPE) == 1;
+		sigemptyset(&sigpipe);
+		sigaddset(&sigpipe, SIGPIPE);
+		pthread_sigmask(SIG_BLOCK, &sigpipe, &before);
+	}
+	~HoldSigpipe() {
+		const auto saved_errno = errno;
+		sigset_t waiting;
+		sigemptyset(&waiting);
+		sigpending(&waiting);
+		if (!was_waiting && sigismember(&waiting, SIGPIPE) == 1) {
+			int which;
+			sigwait(&sigpipe, &which); // ours: taken out before the mask is as it was
+		}
+		pthread_sigmask(SIG_SETMASK, &before, nullptr);
+		errno = saved_errno;
+	}
+
+private:
+	sigset_t sigpipe, before;
+	bool was_waiting;
+#endif
+	HoldSigpipe(const HoldSigpipe &) = delete;
+	HoldSigpipe &operator=(const HoldSigpipe &) = delete;
+};
+
+//! httplib ends a TLS session politely: it writes, and waits for the other side up to the read time-out. Whoever discards a
+//! connection must not wait for a peer that is gone: with the read side shut, there is nothing to wait for.
+struct CloseConnection {
+	void operator()(duckdb_httplib_openssl::Client *client) const {
+		HoldSigpipe hold;
+		if (client->is_socket_open()) {
+#ifdef _WIN32
+			::shutdown(client->socket(), SD_RECEIVE);
+#else
+			::shutdown(client->socket(), SHUT_RD);
+#endif
+		}
+		delete client;
+	}
+};
+using ClientPtr = std::unique_ptr<duckdb_httplib_openssl::Client, CloseConnection>;
+
+ClientPtr MakeClient(const InstanceUrl &instance, const string &ca_file,
                                                       const string &client_cert = string(), const string &client_key = string()) {
 	// mTLS: the certificate on every connection (checked at CREATE SECRET, and read through DuckDB's file system before)
-	auto client = client_cert.empty() || !instance.secure
-	                  ? make_uniq<duckdb_httplib_openssl::Client>(instance.base.c_str())
-	                  : make_uniq<duckdb_httplib_openssl::Client>(instance.base, client_cert, client_key);
+	ClientPtr client(client_cert.empty() || !instance.secure
+	                     ? new duckdb_httplib_openssl::Client(instance.base.c_str())
+	                     : new duckdb_httplib_openssl::Client(instance.base, client_cert, client_key));
 	client->set_follow_location(false);
 	client->set_keep_alive(true);
 	if (instance.secure) {
@@ -190,27 +246,14 @@ unique_ptr<duckdb_httplib_openssl::Client> MakeClient(const InstanceUrl &instanc
 	return client;
 }
 
-//! httplib ends a TLS session politely and waits for the other side, up to the read time-out. Whoever discards a
-//! connection must not wait for a peer that is gone: with the read side shut, there is nothing to wait for.
-void Discard(unique_ptr<duckdb_httplib_openssl::Client> client) {
-	if (client && client->is_socket_open()) {
-#ifdef _WIN32
-		::shutdown(client->socket(), SD_RECEIVE);
-#else
-		::shutdown(client->socket(), SHUT_RD);
-#endif
-	}
-}
-
 //! Open connections, process-wide. A connection belongs to one set of credentials and one way of reaching the
 //! instance, and to one thread while it is lent out. No cookies are kept: an instance processes requests of one
 //! session one after the other.
 class ConnectionPool {
 public:
-	using Client = duckdb_httplib_openssl::Client;
 	using Clock = std::chrono::steady_clock;
 	struct Lease {
-		unique_ptr<Client> client;
+		ClientPtr client;
 		Clock::time_point opened;
 	};
 
@@ -239,7 +282,7 @@ public:
 	}
 
 	Lease Take(const string &key) {
-		vector<Lease> expired;
+		vector<Lease> expired; // closed after the lock is released
 		Lease found;
 		{
 			std::lock_guard<std::mutex> guard(lock);
@@ -251,7 +294,6 @@ public:
 				count--;
 			}
 		}
-		DiscardAll(expired);
 		return found;
 	}
 
@@ -265,8 +307,6 @@ public:
 				count++;
 			}
 		}
-		Discard(std::move(lease.client));
-		DiscardAll(expired);
 	}
 
 private:
@@ -301,12 +341,6 @@ private:
 			it = list.empty() ? idle.erase(it) : std::next(it);
 		}
 		return out;
-	}
-
-	static void DiscardAll(vector<Lease> &leases) {
-		for (auto &l : leases) {
-			Discard(std::move(l.client));
-		}
 	}
 
 	std::mutex lock;
@@ -376,6 +410,7 @@ size_t MaxPageBytes() {
 HttpResponse Do(duckdb_httplib_openssl::Client &client, const string &method, const string &target,
                 const string &body, const string &content_type, const duckdb_httplib_openssl::Headers &headers,
                 size_t max_bytes, Failure &failure) {
+	HoldSigpipe hold;
 	string received;
 	duckdb_httplib_openssl::Result res = [&]() {
 		if (method == "GET") {
@@ -438,6 +473,7 @@ void RunAbortable(duckdb_httplib_openssl::Client &client, const std::function<bo
 		while (!finished.wait_for(guard, std::chrono::milliseconds(50), [&] { return done; })) {
 			if (cancelled()) {
 				guard.unlock();
+				HoldSigpipe hold;
 				client.stop(); // again if it came before the request had started
 				guard.lock();
 			}
@@ -592,7 +628,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 	auto lease = repeatable ? ConnectionPool::Get().Take(key) : ConnectionPool::Lease();
 	bool reused = lease.client != nullptr;
 	auto open = [&]() {
-		Discard(std::move(lease.client));
+		lease.client.reset();
 		if (!creds.client_cert_path.empty()) { // DuckDB's file access rules apply to the certificate and its key
 			ReadCredentialFile(context, "CLIENT_CERT_PATH", creds.client_cert_path);
 			ReadCredentialFile(context, "CLIENT_KEY_PATH", creds.client_key_path);
@@ -639,11 +675,11 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 					CheckInterrupt(); // we may have ended it ourselves; a write is never ended by us, and its loss is what matters
 				}
 			} catch (...) {
-				Discard(std::move(lease.client));
+				lease.client.reset();
 				throw;
 			}
 			if (failure.too_long) {
-				Discard(std::move(lease.client));
+				lease.client.reset();
 				auto text = "ServiceNow request " + method + " " + PathOnlyTarget(target) + " stopped: " + failure.error;
 				if (page) {
 					throw PageTooHeavy {text, PageTooHeavy::BYTES};
@@ -660,13 +696,13 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 				continue;
 			}
 			if (page && !failure.connect && took > kSlowFailure) {
-				Discard(std::move(lease.client));
+				lease.client.reset();
 				throw PageTooHeavy {"ServiceNow request " + method + " " + PathOnlyTarget(target) + " failed: " + failure.error,
 				                    PageTooHeavy::TIMEOUT};
 			}
 			// a read can be repeated; whether a write arrived is unknown
 			if (!repeatable || failure.tls || attempt >= max_retries) {
-				Discard(std::move(lease.client));
+				lease.client.reset();
 				ThrowTransport(method, target, failure.error, failure.tls, attempt + 1, instance.secure && !failure.connect,
 				               failure.connect);
 			}
@@ -693,7 +729,7 @@ HttpResponse SnClient::Exchange(const string &method, const string &target, cons
 		if (repeatable) {
 			ConnectionPool::Get().Return(key, std::move(lease));
 		} else {
-			Discard(std::move(lease.client));
+			lease.client.reset();
 		}
 		return r;
 	}
