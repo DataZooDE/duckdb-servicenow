@@ -38,6 +38,7 @@ include_directories(duckdb-compat/include)
 # Logins and all of HTTP: datazoo_oauth2 (requests, retries, pool, governor, tokens) over datazoo_http_transport (TLS, sockets).
 if(NOT EMSCRIPTEN)
     set(DATAZOO_HTTP_TRANSPORT ON CACHE BOOL "" FORCE)
+    set(DATAZOO_OAUTH2_OLD_CLIENT OFF) # everything goes over datazoo_http
     add_subdirectory(datazoo-oauth2)
 endif()
 
