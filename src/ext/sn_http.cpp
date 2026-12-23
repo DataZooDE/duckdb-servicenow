@@ -161,6 +161,7 @@ string EnvOr(const char *name) {
 
 //! Holds SIGPIPE back in this thread. OpenSSL writes without MSG_NOSIGNAL, so a connection that broke raises it, and that
 //! ends every program that does not ignore it: the DuckDB CLI, for one. A signal that was already waiting stays.
+//! macOS sends it to the whole process, whatever this thread blocks: there MakeClient tells the sockets to raise none.
 class HoldSigpipe {
 public:
 #ifdef _WIN32
@@ -214,13 +215,16 @@ struct CloseConnection {
 using ClientPtr = std::unique_ptr<duckdb_httplib_openssl::Client, CloseConnection>;
 
 ClientPtr MakeClient(const InstanceUrl &instance, const string &ca_file,
-                                                      const string &client_cert = string(), const string &client_key = string()) {
+                     const string &client_cert = string(), const string &client_key = string()) {
 	// mTLS: the certificate on every connection (checked at CREATE SECRET, and read through DuckDB's file system before)
 	ClientPtr client(client_cert.empty() || !instance.secure
 	                     ? new duckdb_httplib_openssl::Client(instance.base.c_str())
 	                     : new duckdb_httplib_openssl::Client(instance.base, client_cert, client_key));
 	client->set_follow_location(false);
 	client->set_keep_alive(true);
+#ifdef SO_NOSIGPIPE
+	client->set_socket_options([](socket_t sock) { duckdb_httplib_openssl::set_socket_opt(sock, SOL_SOCKET, SO_NOSIGPIPE, 1); });
+#endif
 	if (instance.secure) {
 		auto ca = ca_file.empty() ? EnvOr("SSL_CERT_FILE") : ca_file;
 		if (!ca.empty()) {

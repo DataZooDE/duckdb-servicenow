@@ -113,3 +113,15 @@ jobs:
         run: |
           $ext = Join-Path $PWD "extension_artifact\${{ inputs.extension_name }}.duckdb_extension"
           python scripts/smoke_test.py "$ext" "${{ inputs.duckdb_version }}" "${{ matrix.arch }}"
+
+      # macOS sends SIGPIPE to the process, not to the thread that wrote: the one platform where the Linux suites prove nothing.
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        if: steps.gate.outputs.skip != 'true' && runner.os == 'macOS'
+
+      - name: Broken TLS connections (macOS)
+        if: steps.gate.outputs.skip != 'true' && runner.os == 'macOS'
+        run: |
+          EXT="$(pwd)/extension_artifact/${{ inputs.extension_name }}.duckdb_extension"
+          CLI="$(cd scripts && python3 -c 'import sys, smoke_test; print(smoke_test._download_duckdb_cli(*sys.argv[1:]))' "${{ inputs.duckdb_version }}" "${{ matrix.arch }}" "$RUNNER_TEMP" | tail -1)"
+          export EXT CLI DATAZOO_DISABLE_TELEMETRY=1
+          cd mock && uv run --locked pytest -q e2e/test_broken_tls.py
