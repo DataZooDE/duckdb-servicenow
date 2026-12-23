@@ -101,7 +101,8 @@ def test_the_pause_an_instance_asks_for_holds_for_every_stream(server, run):
     at = next(r["ts"] for r in log if r["status"] == 429)
     assert [r for r in log if at + 0.3 < r["ts"] < at + 1.9] == []
     after = [r["active"] for r in log if r["ts"] > at + 1.9]
-    assert max(after[:20]) <= 2  # half of the four streams
+    # half of the four streams at first; one refusal alone is soon forgiven
+    assert max(after[:2]) <= 2 and max(after[:20]) == 4
 
 
 def test_an_abandoned_limit_returns_soon(server, run):

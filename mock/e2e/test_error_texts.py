@@ -192,7 +192,8 @@ def test_the_setting_wins_over_the_environment_and_may_be_relative(tls, run, tmp
 
 def test_a_server_that_speaks_no_tls(server, run):
     rc, _, err = run(PING, server.url.replace("http:", "https:"))
-    assert rc != 0 and error(err) == tls_error("SSL connection failed")
+    # nothing went out, so it is tried again; a refused certificate is not
+    assert rc != 0 and error(err) == tls_error("SSL connection failed").replace(" failed: ", " failed after 3 attempts: ", 1)
 
 
 def test_a_secure_connection_that_closes_before_the_answer_names_the_client_certificate(run, raw, ca, tmp_path):

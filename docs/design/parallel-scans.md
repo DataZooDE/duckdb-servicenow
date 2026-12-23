@@ -67,7 +67,7 @@ One governor per instance and process, shared by all connections. It is a pure s
   a token refresh at limit 1 would wait for itself).
 - Two limits: each scan is bounded by its own `max_streams`; the shared **window** exists only after the first 429 or 503,
   or after slow answers (below). Effective limit: `min(window, largest max_streams among active scans)`.
-- 429 or 503: `window = max(1, min(window, in_flight) / 2)`. Permits carry an epoch; answers to requests from before the
+- 429 or 503: `window = max(1, min(window, peak) / 2)`, `peak` being the most requests in flight in the last 10 to 20 s. Permits carry an epoch; answers to requests from before the
   last cut do not cut again. `Retry-After` extends `not_before` for the whole instance and never shortens it; without the
   header, a shared exponential backoff applies. The pause holds for all logins of this process on that instance.
 - **Slow answers:** two large pages in a row that take more than 2 s and 3 times as long per row as the first page halve the
@@ -75,8 +75,9 @@ One governor per instance and process, shared by all connections. It is a pure s
   successful HTTP attempt counts, not time spent waiting in our own queue.
 - Metadata and token requests are governed too, but they wait only for a throttled instance, never for the streams of a
   scan. A window that comes from slow answers does not bind them; a window from a 429 or 503 does.
-- **Recovery:** the window grows by one stream after 50 successes of the current epoch or after a minute, whichever comes
-  first, also while nothing runs. Otherwise the throttle of one night's load would slow down the next night's load.
+- **Recovery:** after one 429 every success adds a stream, so the scan is soon back at full speed. Every further 429 makes that four times
+  slower, and a calm minute undoes one step; slow answers start at the fourth step. The window also grows by one stream a minute without
+  any success. The rule and its simulation are in the library: `datazoo-oauth2/docs/design/http-core.md`, Governor.
 - No token bucket: the instance's limits are unknown, and AIMD finds them.
 - **Page size:** calculated from the columns a query reads (200 to 10,000 rows) unless `servicenow_page_size` is set. A page
   is also bounded to 64 MB. After a time-out or a cancelled transaction (a transaction quota), the page size is halved.
