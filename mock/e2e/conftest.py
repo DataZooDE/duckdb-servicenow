@@ -90,7 +90,7 @@ def popen(sql: str, url: str, pre: str = "", env: dict[str, str] | None = None) 
     clean = {k: v for k, v in os.environ.items() if "proxy" not in k.lower() and k != "SSL_CERT_FILE"}
     return subprocess.Popen([os.environ["CLI"], "-unsigned", "-noheader", "-list", "-bail", "-c", session(sql, url, pre)],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            env=clean | {"DATAZOO_DISABLE_TELEMETRY": "1"} | (env or {}))
+                            env=clean | {"DATAZOO_DISABLE_TELEMETRY": "1", "DUCKDB_AGENT_MODE": "0"} | (env or {}))
 
 
 @pytest.fixture

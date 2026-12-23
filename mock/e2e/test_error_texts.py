@@ -412,7 +412,7 @@ def test_a_refresh_that_was_answered_without_tokens_keeps_the_login(server, pers
     """Sent once per statement; the next statement works without a new login."""
     server.faults({"path": OAUTH, "skip": 1, "times": 1} | fault)
     r = subprocess.run([os.environ["CLI"], "-unsigned", "-noheader", "-list"], input=session(person + LOGIN + PING_O + "\n" + PING_O, server.url),
-                       capture_output=True, text=True, timeout=60, env=os.environ | {"DATAZOO_DISABLE_TELEMETRY": "1"})
+                       capture_output=True, text=True, timeout=60, env=os.environ | {"DATAZOO_DISABLE_TELEMETRY": "1", "DUCKDB_AGENT_MODE": "0"})
     assert text in error(r.stderr), r.stderr
     assert r.stdout.split()[-2:] == ["true", "true"], r.stdout
     assert by_grant(server, "authorization_code") == 1 and by_grant(server, "refresh_token") == 2
