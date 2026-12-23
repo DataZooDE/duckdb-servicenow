@@ -317,7 +317,7 @@ void ExplainForbiddenField(const ForbiddenException &e, const Credentials &creds
 HttpResponse GetRows(SnClient &client, const string &path, const QueryParams &query_p, ResultDoc &doc, bool one_object) {
 	// Paging ends on X-Total-Count or an empty page, never on the Link header. The instance builds that header from the
 	// whole URL three times and refuses a long query with 400 "Pagination not supported" (measured: from about 2,350
-	// bytes); DuckDB 1.5's HTTP client cannot read a header line over 8 KB either.
+	// bytes).
 	auto query = query_p;
 	bool asked = false;
 	for (auto &kv : query) {
