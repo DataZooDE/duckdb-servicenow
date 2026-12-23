@@ -152,13 +152,14 @@ def test_waiting_for_other_scans_is_not_a_slow_instance(server, run):
 
 
 def test_an_instance_that_gets_slow_is_asked_for_less(server, run):
-    server.synthetic("u_synth_big", 30000)
-    server.faults({"path": BIG, "delay_ms": 50, "times": 10000}, {"path": BIG, "delay_ms": 350, "skip": 12, "times": 10000})
+    """Slow is three times the first page, which takes 50 ms here and well over 100 on a busy machine: hence a whole second."""
+    server.synthetic("u_synth_big", 15000)
+    server.faults({"path": BIG, "delay_ms": 50, "times": 10000}, {"path": BIG, "delay_ms": 1000, "skip": 12, "times": 10000})
     rc, out, err = run(PARALLEL + "SELECT count(*) FROM sn.u_synth_big;", server.url, env={"SERVICENOW_SLOW_PAGE_MS": "100"})
     assert rc == 0, err
-    assert out.strip().endswith("30000")
+    assert out.strip().endswith("15000")
     active = [r["active"] for r in server.requests() if r["path"] == BIG]
-    assert max(active[:12]) == 4 and max(active[-15:]) <= 2
+    assert max(active[:12]) == 4 and max(active[-8:]) <= 2
 
 
 def test_a_pause_is_not_mistaken_for_a_large_table(server, run):
