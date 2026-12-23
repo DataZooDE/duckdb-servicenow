@@ -223,7 +223,10 @@ ClientPtr MakeClient(const InstanceUrl &instance, const string &ca_file,
 	client->set_follow_location(false);
 	client->set_keep_alive(true);
 #ifdef SO_NOSIGPIPE
-	client->set_socket_options([](socket_t sock) { duckdb_httplib_openssl::set_socket_opt(sock, SOL_SOCKET, SO_NOSIGPIPE, 1); });
+	client->set_socket_options([](socket_t sock) {
+		int on = 1;
+		::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+	});
 #endif
 	if (instance.secure) {
 		auto ca = ca_file.empty() ? EnvOr("SSL_CERT_FILE") : ca_file;
