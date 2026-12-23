@@ -733,6 +733,15 @@ public:
 	void DropSchema(ClientContext &, DropInfo &) override {
 		NotSupported("DROP SCHEMA");
 	}
+	//! Not left to CreateIndex: on the way there DuckDB writes into the bind data as if it were that of its own scan.
+	unique_ptr<LogicalOperator> BindCreateIndex(Binder &, CreateStatement &, TableCatalogEntry &,
+	                                            unique_ptr<LogicalOperator>) override {
+		NotSupported("CREATE INDEX");
+	}
+	unique_ptr<LogicalOperator> BindAlterAddIndex(Binder &, TableCatalogEntry &, unique_ptr<LogicalOperator>,
+	                                              unique_ptr<CreateIndexInfo>, unique_ptr<AlterTableInfo>) override {
+		NotSupported("ALTER TABLE ... ADD PRIMARY KEY");
+	}
 
 	//! What a write to `table` needs: the login, the table's schema, and what the ATTACH allows.
 	shared_ptr<WriteTarget> Target(TableCatalogEntry &table) {
