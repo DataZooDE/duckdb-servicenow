@@ -15,7 +15,7 @@
 
 #ifndef EMSCRIPTEN
 #include "sn_telemetry.hpp"
-#include "telemetry.hpp"
+#include "telemetry_duckdb.hpp"
 #endif
 
 #include "duckdb.hpp"
@@ -40,6 +40,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 #ifndef EMSCRIPTEN
 	// Pseudonymous usage telemetry, as in the sibling DataZoo extensions: the events at load below, nothing later.
 	// DATAZOO_DISABLE_TELEMETRY, set before DuckDB starts, prevents them; the setting comes too late for them.
+	// Before any event: none is sent while enable_external_access is false.
+	FollowExternalAccess(loader.GetDatabaseInstance());
 	servicenow::StartTelemetry(PostHogTelemetry::Instance(), servicenow::ServiceNowVersion(), DuckDB::LibraryVersion());
 	loader.GetDatabaseInstance().config.AddExtensionOption(
 	    "servicenow_telemetry_enabled", "Pseudonymous usage telemetry of the servicenow extension. Its events are sent when it loads, before this "
