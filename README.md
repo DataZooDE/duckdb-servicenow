@@ -802,7 +802,8 @@ They never hold instance addresses, table names, queries or credentials, and not
 the shared DataZoo schema (`posthog-telemetry/TELEMETRY-SCHEMA.md`).
 
 To prevent it, set the environment variable `DATAZOO_DISABLE_TELEMETRY=1` before DuckDB starts. The setting
-`servicenow_telemetry_enabled` comes too late for these events.
+`servicenow_telemetry_enabled` comes too late for these events. A database opened with `enable_external_access = false`
+sends none either.
 
 ## 📄 License
 
