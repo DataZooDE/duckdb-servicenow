@@ -102,9 +102,9 @@ SELECT 'Complaints'::TAB;
 SELECT 12::COL; SELECT 250::HEIGHT;
 SELECT 'finding'::SELECT_AS;
 SELECT finding::XAXIS, count(*)::BARCHART, ''::DATALABELS, 1::FLIP,
-       CASE WHEN finding LIKE 'late: carrier%' THEN 'carrier' WHEN finding = 'on time per SAP' THEN 'disproved'
-            WHEN finding LIKE 'damage%' THEN 'damage' ELSE 'other' END::CATEGORY,
-       'carrier:bad; damage:warn; disproved:good; other:#adb5bd'::COLORS, 'none'::LEGEND,
+       finding::CATEGORY,   -- what a click sets, and what the table below filters by
+       'late: carrier:bad; late: carrier and dispatch:bad; damage claim against carrier:warn; on time per SAP:good; late: dispatched late:#adb5bd; no reference:#adb5bd'::COLORS,
+       'none'::LEGEND,
        '23 of 40 complaints are the carrier''s fault'::TITLE, 'Click a bar to list its complaints'::SUBTITLE
 FROM complaints GROUP BY ALL ORDER BY 2 DESC;
 
