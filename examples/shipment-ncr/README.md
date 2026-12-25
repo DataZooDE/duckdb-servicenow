@@ -203,6 +203,17 @@ dashboard --site . site --data data          # serve site/ from any web server, 
 `dashboard` is the anofox-visualization CLI; `--site` takes the web app from the release asset next to the binary, or
 `--app <anofox-visualization>/web` from a checkout.
 
+[flAPI](https://github.com/DataZooDE/flapi/blob/main/docs/guides/mcp-apps.md) can serve the same dashboard inside Claude
+or ChatGPT, with the first anofox-visualization release that supports it
+([#1580](https://github.com/DataZooDE/anofox-visualization/issues/1580)). flAPI doesn't set `anofox_data`, the folder
+`--data` names, but the static site needs it. So give flAPI a copy that names the folder itself, and start flAPI in
+`examples/shipment-ncr/dashboard`:
+
+```sh
+mkdir -p dashboards
+sed "s#getvariable('anofox_data') || '/#'data/#" carrier-decision.sql > dashboards/carrier-decision.sql
+```
+
 ## Notes
 
 - **Linking incidents to the problem.** The usual field, `incident.problem_id`, is not readable for the integration user
